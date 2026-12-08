@@ -69,7 +69,7 @@ pub(super) enum Target {
 pub(super) struct Hit {
     pub rect: Box2,
     pub target: Target,
-    pub slider_range: Option<(i64, i64, i64)>,
+    pub slider_range: Option<(i64, i64, i64, Option<i64>)>,
 }
 
 /// Active dropdown flyout menu state.
@@ -994,19 +994,23 @@ fn paint_row(
             );
             let mark = row.mark.map(|m| (m - *min) as f32 / span);
             let shown = format_num(n, row);
-            let val_txt_w = (52.0 * u).round();
-            let slider_w = (val_w - val_txt_w - 12.0 * u).max(60.0 * u);
+            let max_sample = format_num(*max, row);
+            let (mw, _) = c.gfx.measure(&max_sample, 13.0 * u, Font::Ui)?;
+            let (sw, _) = c.gfx.measure(&shown, 13.0 * u, Font::Ui)?;
+            let val_txt_w = mw.max(sw).ceil().clamp((24.0 * u).ceil(), (72.0 * u).ceil());
+            let gap = (10.0 * u).round();
+            let slider_w = (val_w - val_txt_w - gap).max(60.0 * u);
             let sy = if row.meter { b.y + 12.0 * u } else { cy };
             let sb = Box2::new(val_x, sy, slider_w, ch);
             paint_slider_anim(c, t, u, sb, SliderProps { fraction: frac, mark, thumb_k, state: st })?;
-            c.text(&shown, rect(val_x + slider_w + 12.0 * u, sy, val_txt_w, ch), 13.0 * u, t.text_2, Align::Trailing)?;
+            c.text(&shown, rect(val_x + slider_w + gap, sy, val_txt_w, ch), 13.0 * u, t.text_2, Align::Trailing)?;
             if row.meter {
                 let lv = anim.target("mic:level", inp.mic_level, 80, Ease::Out, inp.now);
                 let mb = Box2::new(val_x, sy + ch + 6.0 * u, val_w, 6.0 * u);
                 paint_progress_bar(c, t, u, mb, lv)?;
             }
             if enabled {
-                hits.push(Hit { rect: sb, target, slider_range: Some((*min, *max, *step)) });
+                hits.push(Hit { rect: sb, target, slider_range: Some((*min, *max, *step, row.mark)) });
             }
         }
         Kind::Number { .. } => {

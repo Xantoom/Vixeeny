@@ -263,7 +263,7 @@ struct Inner {
     hover: Option<Target>,
     pressed: Option<Target>,
     pointer: (f32, f32),
-    dragging_slider: Option<(String, Box2, i64, i64, i64)>,
+    dragging_slider: Option<(String, Box2, i64, i64, i64, Option<i64>)>,
     focused_text: Option<(String, String, usize)>,
     flyout: Option<Flyout>,
     recording_shortcut: Option<(ActionId, usize)>,
@@ -593,13 +593,14 @@ impl Inner {
     }
 
     fn update_slider_at(&mut self, x: f32) {
-        let Some((id, box2, min, max, step)) = self.dragging_slider.clone() else {
+        let Some((id, box2, min, max, step, mark)) = self.dragging_slider.clone() else {
             return;
         };
-        let frac = ((x - box2.x) / box2.w.max(1.0)).clamp(0.0, 1.0);
-        let raw = min as f64 + f64::from(frac) * (max - min) as f64;
-        let step = step.max(1);
-        let snapped = (((raw - min as f64) / step as f64).round() as i64 * step + min).clamp(min, max);
+        let thumb_pad = 8.5 * self.scale;
+        let track_x = box2.x + thumb_pad;
+        let track_w = (box2.w - 2.0 * thumb_pad).max(1.0);
+        let frac = ((x - track_x) / track_w).clamp(0.0, 1.0);
+        let snapped = snap_slider(frac, min, max, step, mark);
         if let Some(row) = find_row(&self.rows_cache, &id)
             && row.value(&self.config) != Value::Int(snapped)
             && row.apply(&mut self.config, Value::Int(snapped)).is_ok()
@@ -1045,6 +1046,18 @@ fn vk_to_key_name(vk: u16) -> Option<&'static str> {
         x if x == VK_TAB.0 => "Tab",
         _ => return None,
     })
+}
+
+fn snap_slider(frac: f32, min: i64, max: i64, step: i64, mark: Option<i64>) -> i64 {
+    let step = step.max(1);
+    let raw = min as f64 + f64::from(frac.clamp(0.0, 1.0)) * (max - min) as f64;
+    // Gentle detent around the recommended value: 1.7× a normal step so neighbours (`mark ± step`) stay easy to pick.
+    if let Some(m) = mark
+        && (raw - m as f64).abs() <= 0.85 * step as f64
+    {
+        return m.clamp(min, max);
+    }
+    (((raw - min as f64) / step as f64).round() as i64 * step + min).clamp(min, max)
 }
 
 fn find_row<'a>(rows: &'a [Row], id: &str) -> Option<&'a Row> {
@@ -1515,8 +1528,8 @@ impl SettingsPanel {
                             return Some(LRESULT(0));
                         }
                         if let Some(h) = s.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned() {
-                            if let (Target::RowSlider(id), Some((min, max, step))) = (&h.target, h.slider_range) {
-                                s.dragging_slider = Some((id.clone(), h.rect, min, max, step));
+                            if let (Target::RowSlider(id), Some((min, max, step, mark))) = (&h.target, h.slider_range) {
+                                s.dragging_slider = Some((id.clone(), h.rect, min, max, step, mark));
                                 s.pressed = Some(h.target);
                                 s.update_slider_at(x);
                             } else {
@@ -1606,6 +1619,14 @@ impl SettingsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_mark_is_gently_sticky_without_hiding_neighbours() {
+        assert_eq!(snap_slider(0.896, 0, 100, 1, Some(90)), 90);
+        assert_eq!(snap_slider(0.908, 0, 100, 1, Some(90)), 90);
+        assert_eq!(snap_slider(0.890, 0, 100, 1, Some(90)), 89);
+        assert_eq!(snap_slider(0.910, 0, 100, 1, Some(90)), 91);
+    }
 
     fn save_bgra_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) {
         let mut rgba = Vec::with_capacity(bgra.len());
