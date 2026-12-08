@@ -153,16 +153,26 @@ pub(crate) fn stage(
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc` is a valid out-pointer.
     unsafe { source.GetDesc(&mut desc) };
-    // The source may not be readable by shaders (a capture frame, a shared texture): its area is copied first, a cheap
-    // copy on the card.
-    let input = texture(device, size, desc.Format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, None)?;
+    // Reuse `source` directly when it is already shader-readable and `area` covers the full texture (skips allocating
+    // and copying a 66 MB full-screen float16 input texture).
+    let direct = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0
+        && area.x == 0
+        && area.y == 0
+        && area.width == desc.Width
+        && area.height == desc.Height;
+    let copied = if direct {
+        None
+    } else {
+        Some(texture(device, size, desc.Format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, None)?)
+    };
+    let srv_src = copied.as_ref().unwrap_or(source);
     let output = texture(device, size, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS.0 as u32, 0, None)?;
     let staging = texture(device, size, DXGI_FORMAT_R32_UINT, 0, 0, None)?;
     let mut view: Option<ID3D11ShaderResourceView> = None;
     let mut target: Option<ID3D11UnorderedAccessView> = None;
     // SAFETY: views of textures of this device, with their own formats.
     unsafe {
-        device.CreateShaderResourceView(&input, None, Some(&raw mut view)).map_err(os("CreateShaderResourceView"))?;
+        device.CreateShaderResourceView(srv_src, None, Some(&raw mut view)).map_err(os("CreateShaderResourceView"))?;
         device
             .CreateUnorderedAccessView(&output, None, Some(&raw mut target))
             .map_err(os("CreateUnorderedAccessView"))?;
@@ -184,7 +194,9 @@ pub(crate) fn stage(
     // SAFETY: every resource belongs to this device; the box lies inside the source (checked by the callers); the views
     // are unbound once dispatched.
     unsafe {
-        context.CopySubresourceRegion(&input, 0, 0, 0, 0, source, 0, Some(&from));
+        if let Some(input) = &copied {
+            context.CopySubresourceRegion(input, 0, 0, 0, 0, source, 0, Some(&from));
+        }
         context.UpdateSubresource(&card.params, 0, None, params.as_ptr().cast(), 0, 0);
         context.ClearUnorderedAccessViewUint(&card.brightest, &[0; 4]);
         context.CSSetShaderResources(0, Some(&[view]));

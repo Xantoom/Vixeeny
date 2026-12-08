@@ -33,11 +33,20 @@ impl<'a> Bgra<'a> {
 
     /// Tightly packed RGB.
     pub(crate) fn to_rgb(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.width as usize * self.height as usize * 3);
-        for row in self.rows() {
-            for px in row.as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0]]);
+        use rayon::prelude::*;
+        let (w, h, stride, data) = (self.width as usize, self.height as usize, self.stride, self.data);
+        let row_rgb = w * 3;
+        let mut out = vec![0u8; row_rgb * h];
+        let write_row = |(y, dst): (usize, &mut [u8])| {
+            let src = &data[y * stride..y * stride + w * 4];
+            for (o, px) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o = [px[2], px[1], px[0]];
             }
+        };
+        if w * h >= (1 << 16) {
+            out.par_chunks_mut(row_rgb).enumerate().for_each(write_row);
+        } else {
+            out.chunks_mut(row_rgb).enumerate().for_each(write_row);
         }
         out
     }

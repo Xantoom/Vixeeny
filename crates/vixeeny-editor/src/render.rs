@@ -113,9 +113,18 @@ impl RgbaImage {
     /// Converts to RGBA in place when stored as BGRA (no-op if already RGBA).
     pub fn into_rgba(mut self) -> Self {
         if self.bgra {
-            for px in self.data.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-                px[3] = 255;
+            if self.data.len() >= (1 << 18) {
+                self.data.par_chunks_mut(1 << 16).for_each(|chunk| {
+                    for px in chunk.as_chunks_mut::<4>().0 {
+                        px.swap(0, 2);
+                        px[3] = 255;
+                    }
+                });
+            } else {
+                for px in self.data.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
             }
             self.bgra = false;
         }
@@ -124,10 +133,25 @@ impl RgbaImage {
 
     /// Returns tightly packed opaque BGRA bytes (in-place alpha clamp when already BGRA; in-place swap otherwise).
     pub fn into_bgra(mut self) -> Vec<u8> {
+        let parallel = self.data.len() >= (1 << 18);
         if !self.bgra {
-            for px in self.data.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
+            if parallel {
+                self.data.par_chunks_mut(1 << 16).for_each(|chunk| {
+                    for px in chunk.as_chunks_mut::<4>().0 {
+                        px.swap(0, 2);
+                    }
+                });
+            } else {
+                for px in self.data.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
             }
+        } else if parallel {
+            self.data.par_chunks_mut(1 << 16).for_each(|chunk| {
+                for px in chunk.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            });
         } else {
             for px in self.data.as_chunks_mut::<4>().0 {
                 px[3] = 255;

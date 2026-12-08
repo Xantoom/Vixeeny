@@ -220,9 +220,33 @@ impl WgcBackend {
             }
         }
     }
+    fn read_tonemapped_and_hdr(
+        &self,
+        texture: &ID3D11Texture2D,
+        info: &HdrInfo,
+        tonemap: ToneMapFn,
+    ) -> Result<(CpuFrame, HdrFrame), CaptureError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` is a valid out-pointer.
+        unsafe { texture.GetDesc(&mut desc) };
+        let whole = PhysicalRect::new(0, 0, desc.Width, desc.Height);
+        if let Ok(toned_staging) = card_tonemap::stage(&self.device, &self.context, texture, &whole, info) {
+            let hdr_staging = vixeeny_platform::d3d::staging_for(&self.device, texture, None)?;
+            // SAFETY: both textures belong to this device with matching dimensions and format.
+            unsafe { self.context.CopyResource(&hdr_staging, texture) };
+            let toned_raw = map(&self.context, &toned_staging, whole.width, whole.height)?;
+            let hdr_raw = map(&self.context, &hdr_staging, whole.width, whole.height)?;
+            let toned = CpuFrame::from_raw(toned_raw.width, toned_raw.height, toned_raw.stride, toned_raw.data)?;
+            let hdr = raw_hdr(&hdr_raw, None)?;
+            Ok((toned, hdr))
+        } else {
+            let raw = read_back(&self.device, &self.context, texture)?;
+            let hdr = raw_hdr(&raw, None)?;
+            let toned = tonemapped(&hdr, info, tonemap)?;
+            Ok((toned, hdr))
+        }
+    }
 }
-
-/// A capture session waiting for its first frame; closed when dropped.
 struct Started {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -245,8 +269,8 @@ impl Started {
         read(&self.content_of(texture, content)?)
     }
 
-    /// The `content` of a frame: the frame keeps the size of the pool, made a moment before, and a window that
-    /// shrank since leaves the rest of it undefined (garbage or black at the right and bottom).
+    /// The `content` of a frame: the frame keeps the size of the pool, made a moment before, and a window that shrank
+    /// since leaves the rest of it undefined (garbage or black at the right and bottom).
     fn content_of(&self, texture: ID3D11Texture2D, content: SizeInt32) -> Result<ID3D11Texture2D, CaptureError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desc` is a valid out-pointer.
@@ -500,9 +524,8 @@ impl StillBackend for WgcBackend {
             .zip(started)
             .map(|(m, started)| match m.hdr {
                 Some(info) => started.finish(|t| {
-                    let toned = self.read_tonemapped(t, None, &info, tonemap)?;
-                    let raw = read_back(&self.device, &self.context, t)?;
-                    Ok((toned, Some(raw_hdr(&raw, None)?)))
+                    let (toned, hdr) = self.read_tonemapped_and_hdr(t, &info, tonemap)?;
+                    Ok((toned, Some(hdr)))
                 }),
                 None => started.finish(|t| Ok((self.read_sdr(t)?, None))),
             })

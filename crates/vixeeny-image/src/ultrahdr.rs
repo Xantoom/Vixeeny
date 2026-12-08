@@ -43,15 +43,18 @@ pub(crate) fn encode(image: &Hdr<'_>, settings: &JpegSettings) -> Result<Vec<u8>
     let pixels = image.width as usize * image.height as usize;
     let scale = 80.0 / UHDR_WHITE_NITS;
     let top = 10_000.0 / UHDR_WHITE_NITS;
-    let halves: Vec<u16> = image.rgba[..pixels * 4]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|px| {
+    let halves: Vec<u16> = {
+        use rayon::prelude::*;
+        let mut out = vec![0u16; pixels * 4];
+        out.par_chunks_mut(4).zip(image.rgba[..pixels * 4].par_chunks_exact(4)).for_each(|(dst, px)| {
             let [r, g, b] = colour::scrgb_to_bt2020([px[0], px[1], px[2]]);
-            [r, g, b, 1.0].map(|c| half::from_f32((c * scale).clamp(0.0, top)))
-        })
-        .collect();
+            dst[0] = half::from_f32((r * scale).clamp(0.0, top));
+            dst[1] = half::from_f32((g * scale).clamp(0.0, top));
+            dst[2] = half::from_f32((b * scale).clamp(0.0, top));
+            dst[3] = half::from_f32(scale.clamp(0.0, top));
+        });
+        out
+    };
 
     // SAFETY: the encoder is released by its RAII wrapper; the images it is given point into `halves` and `base`, which
     // outlive `uhdr_encode`; the encoded stream belongs to the encoder and is copied out before it is released.

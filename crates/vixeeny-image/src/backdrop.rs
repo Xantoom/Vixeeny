@@ -114,17 +114,17 @@ pub fn set_on(window: &Linear, backdrop: &Backdrop, scale: f32, white: f32) -> L
         Backdrop::Picture(picture) => blurred_picture(picture, &layout, white),
     };
     // The shadow: the window's shape, wider, lower, softened, darkening what is under it.
-    let shape = rounded(window.width, window.height, radius);
     let spread = layout.spread.min(margin);
     let (sw, sh) = (window.width + 2 * spread, window.height + 2 * spread);
-    let caster = rounded(sw, sh, radius + spread as f32);
+    let caster_r = (radius + spread as f32).min(sw as f32 / 2.0).min(sh as f32 / 2.0);
     let (left, top) = ((margin - spread) as usize, (margin - spread + layout.offset) as usize);
     let softness = layout.softness as usize;
     let mut shadow = vec![0.0_f32; w as usize * h as usize];
     for y in 0..(sh as usize).min((h as usize).saturating_sub(top)) {
-        let dst = (y + top) * w as usize + left;
-        let src = y * sw as usize;
-        shadow[dst..dst + sw as usize].copy_from_slice(&caster[src..src + sw as usize]);
+        let dst = &mut shadow[(y + top) * w as usize + left..][..sw as usize];
+        for (x, px) in dst.iter_mut().enumerate() {
+            *px = corner_alpha(x as u32, y as u32, sw, sh, caster_r);
+        }
     }
     blur_plane(&mut shadow, w as usize, h as usize, softness);
     out.rgba.par_chunks_mut(4).zip(shadow.par_iter()).for_each(|(px, &s)| {
@@ -134,18 +134,23 @@ pub fn set_on(window: &Linear, backdrop: &Backdrop, scale: f32, white: f32) -> L
         px[2] *= keep;
     });
     // The window, its corners cut with anti-aliasing.
+    let win_r = radius.min(window.width as f32 / 2.0).min(window.height as f32 / 2.0);
     let row = w as usize * 4;
     out.rgba.par_chunks_mut(row).skip(margin as usize).take(window.height as usize).enumerate().for_each(
         |(y, out_row)| {
             let src_row = &window.rgba[y * window.width as usize * 4..][..window.width as usize * 4];
             for x in 0..window.width as usize {
-                let a = shape[y * window.width as usize + x];
+                let a = corner_alpha(x as u32, y as u32, window.width, window.height, win_r);
                 if a <= 0.0 {
                     continue;
                 }
                 let o = &mut out_row[(margin as usize + x) * 4..][..4];
-                for c in 0..3 {
-                    o[c] = o[c] * (1.0 - a) + src_row[x * 4 + c] * a;
+                if a >= 1.0 {
+                    o[..3].copy_from_slice(&src_row[x * 4..x * 4 + 3]);
+                } else {
+                    for c in 0..3 {
+                        o[c] = o[c] * (1.0 - a) + src_row[x * 4 + c] * a;
+                    }
                 }
                 o[3] = 1.0;
             }
@@ -154,25 +159,30 @@ pub fn set_on(window: &Linear, backdrop: &Backdrop, scale: f32, white: f32) -> L
     out
 }
 
-/// Coverage of a `w`×`h` rectangle with corners of `radius`: 1 inside, 0 outside, a pixel's share along the curve.
-fn rounded(w: u32, h: u32, radius: f32) -> Vec<f32> {
-    let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
-    let mut out = vec![1.0_f32; w as usize * h as usize];
+/// Anti-aliased corner coverage at `(x, y)` in a `w`×`h` rounded rectangle of radius `r` (fast path returns `1.0` for
+/// the >99% interior pixels without allocating a full-frame mask).
+#[inline]
+fn corner_alpha(x: u32, y: u32, w: u32, h: u32, r: f32) -> f32 {
     if r <= 0.0 {
-        return out;
+        return 1.0;
     }
     let reach = r.ceil() as u32;
-    for y in 0..reach.min(h) {
-        for x in 0..reach.min(w) {
-            // Distance from the corner circle's centre, at the pixel's centre.
-            let (dx, dy) = (r - (x as f32 + 0.5), r - (y as f32 + 0.5));
-            let a = (r + 0.5 - (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()).clamp(0.0, 1.0);
-            for (cx, cy) in [(x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)] {
-                out[(cy * w + cx) as usize] = a;
-            }
-        }
-    }
-    out
+    let cx = if x < reach {
+        x
+    } else if x >= w.saturating_sub(reach) {
+        w - 1 - x
+    } else {
+        return 1.0;
+    };
+    let cy = if y < reach {
+        y
+    } else if y >= h.saturating_sub(reach) {
+        h - 1 - y
+    } else {
+        return 1.0;
+    };
+    let (dx, dy) = (r - (cx as f32 + 0.5), r - (cy as f32 + 0.5));
+    (r + 0.5 - (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()).clamp(0.0, 1.0)
 }
 
 /// From `from` at the top left to `to` at the bottom right, mixed as the eye sees it (in sRGB), at `white`.
@@ -289,18 +299,17 @@ fn blur_plane(plane: &mut [f32], w: usize, h: usize, radius: usize) {
     if w == 0 || h == 0 || radius == 0 {
         return;
     }
-    let mut line = Vec::new();
     let (mut source, mut sums) = (Vec::new(), Vec::new());
     for _ in 0..3 {
-        for y in 0..h {
-            box_line(&mut plane[y * w..(y + 1) * w], radius, &mut line);
-        }
+        plane.par_chunks_mut(w).for_each_init(Vec::new, |line, row| {
+            box_line(row, radius, line);
+        });
         box_columns(plane, w, h, radius, &mut source, &mut sums);
     }
 }
 
-/// One box blur down every column at once: a running sum per column, kept row by row (the rows are read in order,
-/// not a column at a time across the whole plane).
+/// One box blur down every column at once: a running sum per column, kept row by row (the rows are read in order, not a
+/// column at a time across the whole plane).
 fn box_columns(plane: &mut [f32], w: usize, h: usize, radius: usize, source: &mut Vec<f32>, sums: &mut Vec<f32>) {
     source.clear();
     source.extend_from_slice(plane);
@@ -348,28 +357,47 @@ fn box_line(values: &mut [f32], radius: usize, scratch: &mut Vec<f32>) {
 
 /// SDR BGRA → linear light.
 pub fn linear_from_bgra(width: u32, height: u32, stride: usize, bgra: &[u8]) -> Linear {
-    let lut: Vec<f32> = (0..=255).map(|v| srgb_decode(v as f32 / 255.0)).collect();
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for y in 0..height as usize {
-        for px in bgra[y * stride..][..width as usize * 4].as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[lut[usize::from(px[2])], lut[usize::from(px[1])], lut[usize::from(px[0])], 1.0]);
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| std::array::from_fn(|v| srgb_decode(v as f32 / 255.0)));
+    let row_floats = width as usize * 4;
+    let mut rgba = vec![0.0_f32; row_floats * height as usize];
+    rgba.par_chunks_mut(row_floats).enumerate().for_each(|(y, dst)| {
+        let src = &bgra[y * stride..][..width as usize * 4];
+        for (o, px) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            *o = [lut[usize::from(px[2])], lut[usize::from(px[1])], lut[usize::from(px[0])], 1.0];
         }
-    }
+    });
     Linear { width, height, rgba }
 }
 
 /// Linear light → SDR BGRA, opaque.
 pub fn linear_to_bgra(picture: &Linear) -> Vec<u8> {
     // 4096 steps: finer than 8 bits everywhere on the sRGB curve.
-    let lut: Vec<u8> = (0..4096)
-        .map(|i| {
-            let v = i as f32 / 4095.0;
-            let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-            (s * 255.0).round() as u8
-        })
-        .collect();
+    static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        (0..4096)
+            .map(|i| {
+                let v = i as f32 / 4095.0;
+                let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+                (s * 255.0).round() as u8
+            })
+            .collect()
+    });
     let code = |v: f32| lut[(v.clamp(0.0, 1.0) * 4095.0).round() as usize];
-    picture.rgba.as_chunks::<4>().0.iter().flat_map(|p| [code(p[2]), code(p[1]), code(p[0]), 255]).collect()
+    let mut out = vec![0u8; picture.rgba.len()];
+    out.par_chunks_mut(4).zip(picture.rgba.par_chunks_exact(4)).for_each(|(o, p)| {
+        o[0] = code(p[2]);
+        o[1] = code(p[1]);
+        o[2] = code(p[0]);
+        o[3] = 255;
+    });
+    out
+}
+
+#[cfg(test)]
+fn rounded(w: u32, h: u32, radius: f32) -> Vec<f32> {
+    let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
+    (0..h).flat_map(|y| (0..w).map(move |x| corner_alpha(x, y, w, h, r))).collect()
 }
 
 #[cfg(test)]

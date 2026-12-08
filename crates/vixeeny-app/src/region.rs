@@ -721,7 +721,7 @@ fn pick(
         Mode::Text => ActionId::CaptureText,
         Mode::Pin => ActionId::CapturePin,
     });
-    let keep_hdr = crate::keep_hdr(image_settings);
+    let keep_hdr = mode == Mode::Editor && crate::keep_hdr(image_settings);
     let show_cursor = image_settings.show_cursor;
     let own_windows = image_settings.show_own_windows;
     let from_daemon = thaw.0.borrow().as_ref().and_then(|frozen| {

@@ -106,41 +106,56 @@ pub(crate) fn encode(image: &Bgra<'_>, settings: &AvifSettings) -> Result<Vec<u8
 /// 10-bit 4:2:0, BT.2020 / PQ, full range. The conversion to YCbCr is done here rather than by swscale, whose matrix
 /// choice follows the frame tags: BT.2020 non-constant luminance.
 pub(crate) fn encode_hdr(image: &Hdr<'_>, settings: &AvifSettings) -> Result<Vec<u8>, ImageError> {
+    use rayon::prelude::*;
+
     ffmpeg_next::init().map_err(err("init"))?;
     let (w, h) = (image.width as usize, image.height as usize);
-    let pq = image.to_pq();
     let mut yuv = frame::Video::new(Pixel::YUV420P10LE, image.width, image.height);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let mut cb = vec![0.0_f32; cw * ch];
-    let mut cr = vec![0.0_f32; cw * ch];
     let y_stride = yuv.stride(0);
-    let luma = yuv.data_mut(0);
-    for (y, row) in pq.chunks_exact(w * 3).enumerate() {
-        let out = &mut luma[y * y_stride..y * y_stride + w * 2];
-        let pixels = out.as_chunks_mut::<2>().0.iter_mut().zip(row.as_chunks::<3>().0).enumerate();
-        for (x, (o, px)) in pixels {
-            let [r, g, b] = px.map(|c| f32::from(c) / 65535.0);
-            let l = 0.2627 * r + 0.6780 * g + 0.0593 * b;
-            *o = code(l).to_le_bytes();
-            let i = (y / 2) * cw + x / 2;
-            cb[i] += (b - l) / 1.8814;
-            cr[i] += (r - l) / 1.4746;
-        }
-    }
-    // Each chroma sample is the mean of the (up to four) pixels it covers.
-    for (plane, sums) in [(1, &cb), (2, &cr)] {
-        let stride = yuv.stride(plane);
-        let data = yuv.data_mut(plane);
-        for cy in 0..ch {
-            let rows = (h - cy * 2).min(2);
+    let u_stride = yuv.stride(1);
+    let v_stride = yuv.stride(2);
+    // Process pairs of rows in parallel directly from linear scRGB into Y, Cb, Cr without intermediate PQ or chroma
+    // buffers.
+    let mut y_rows = vec![0u8; y_stride * h];
+    let mut u_rows = vec![0u8; u_stride * ch];
+    let mut v_rows = vec![0u8; v_stride * ch];
+    let src_row = w * 4;
+    y_rows
+        .par_chunks_mut(y_stride * 2)
+        .zip(u_rows.par_chunks_mut(u_stride))
+        .zip(v_rows.par_chunks_mut(v_stride))
+        .enumerate()
+        .for_each(|(cy, ((y_pair, u_row), v_row))| {
+            let y0 = cy * 2;
+            let rows = (h - y0).min(2);
             for cx in 0..cw {
-                let n = (rows * (w - cx * 2).min(2)) as f32;
-                let v = code(sums[cy * cw + cx] / n + 0.5);
-                let o = cy * stride + cx * 2;
-                data[o..o + 2].copy_from_slice(&v.to_le_bytes());
+                let x0 = cx * 2;
+                let cols = (w - x0).min(2);
+                let mut cb_sum = 0.0_f32;
+                let mut cr_sum = 0.0_f32;
+                for dy in 0..rows {
+                    let srow = &image.rgba[(y0 + dy) * src_row..][..src_row];
+                    let ydst = &mut y_pair[dy * y_stride..dy * y_stride + w * 2];
+                    for dx in 0..cols {
+                        let x = x0 + dx;
+                        let px = &srow[x * 4..x * 4 + 3];
+                        let [r, g, b] =
+                            vixeeny_common::colour::scrgb_to_pq([px[0], px[1], px[2]]).map(|c| f32::from(c) / 65535.0);
+                        let l = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+                        ydst[x * 2..x * 2 + 2].copy_from_slice(&code(l).to_le_bytes());
+                        cb_sum += (b - l) / 1.8814;
+                        cr_sum += (r - l) / 1.4746;
+                    }
+                }
+                let n = (rows * cols) as f32;
+                u_row[cx * 2..cx * 2 + 2].copy_from_slice(&code(cb_sum / n + 0.5).to_le_bytes());
+                v_row[cx * 2..cx * 2 + 2].copy_from_slice(&code(cr_sum / n + 0.5).to_le_bytes());
             }
-        }
-    }
+        });
+    yuv.data_mut(0)[..y_stride * h].copy_from_slice(&y_rows);
+    yuv.data_mut(1)[..u_stride * ch].copy_from_slice(&u_rows);
+    yuv.data_mut(2)[..v_stride * ch].copy_from_slice(&v_rows);
     yuv.set_color_space(Space::BT2020NCL);
     yuv.set_color_range(Range::JPEG);
     let colours = (Space::BT2020NCL, Primaries::BT2020, TransferCharacteristic::SMPTE2084);

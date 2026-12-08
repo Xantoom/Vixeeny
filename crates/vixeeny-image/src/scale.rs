@@ -52,22 +52,25 @@ fn area<'a, T: Sync + Send + Copy + Default + 'a>(
     let (across, down) = (taps(width, out_w), taps(height, out_h));
     let out_row = out_w as usize * channels;
     let mut out = vec![T::default(); out_row * out_h as usize];
-    out.par_chunks_mut(out_row).zip(down.par_iter()).for_each(|(dst, tap)| {
-        // The source rows of this output row, blended into one.
-        let mut line = vec![0.0f32; width as usize * channels];
-        for (k, w) in tap.weights.iter().enumerate() {
-            for (acc, v) in line.iter_mut().zip(row(tap.start + k)) {
-                *acc += load(*v) * w;
+    out.par_chunks_mut(out_row).zip(down.par_iter()).for_each_init(
+        || vec![0.0f32; width as usize * channels],
+        |line, (dst, tap)| {
+            // The source rows of this output row, blended into one.
+            line.fill(0.0);
+            for (k, w) in tap.weights.iter().enumerate() {
+                for (acc, v) in line.iter_mut().zip(row(tap.start + k)) {
+                    *acc += load(*v) * w;
+                }
             }
-        }
-        for (pixel, tap) in dst.chunks_exact_mut(channels).zip(&across) {
-            for (c, out) in pixel.iter_mut().enumerate() {
-                let sum: f32 =
-                    tap.weights.iter().enumerate().map(|(k, w)| line[(tap.start + k) * channels + c] * w).sum();
-                *out = store(sum);
+            for (pixel, tap) in dst.chunks_exact_mut(channels).zip(&across) {
+                for (c, out) in pixel.iter_mut().enumerate() {
+                    let sum: f32 =
+                        tap.weights.iter().enumerate().map(|(k, w)| line[(tap.start + k) * channels + c] * w).sum();
+                    *out = store(sum);
+                }
             }
-        }
-    });
+        },
+    );
     out
 }
 

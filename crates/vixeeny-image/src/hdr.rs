@@ -63,21 +63,8 @@ impl Hdr<'_> {
         }
     }
 
-    /// Tightly packed RGB, BT.2020 / PQ, full range 16 bits.
-    pub(crate) fn to_pq(self) -> Vec<u16> {
-        let w = self.width as usize;
-        let mut out = vec![0; w * self.height as usize * 3];
-        out.par_chunks_mut(w * 3).zip(self.rgba.par_chunks(w * 4)).for_each(|(out, row)| {
-            let pixels = out.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0);
-            for (o, px) in pixels {
-                *o = colour::scrgb_to_pq([px[0], px[1], px[2]]);
-            }
-        });
-        out
-    }
-
-    /// [`to_pq`](Self::to_pq) as bytes, each sample laid out by `bytes` (`u16::to_be_bytes` for PNG): written in place,
-    /// without a copy of the samples.
+    /// Tightly packed RGB, BT.2020 / PQ, full range 16 bits as bytes, each sample laid out by `bytes`
+    /// (`u16::to_be_bytes` for PNG): written in place, without a copy of the samples.
     pub(crate) fn to_pq_bytes(self, bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
         let w = self.width as usize;
         let mut out = vec![0; w * self.height as usize * 6];
