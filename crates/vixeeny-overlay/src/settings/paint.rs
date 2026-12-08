@@ -200,7 +200,13 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         let rb = Box2::new(col_x + col_w - rsz, title_y + ((tab_h - 2.0 * u) - rsz) * 0.5, rsz, rsz);
         let rt = Target::ResetPage;
         let st = ctrl_state(&rt, inp.hover, inp.pressed, inp.page_changed);
-        let rk = anim.target("reset:page", if st == ControlState::Idle { 0.0 } else { 1.0 }, 100, Ease::Out, inp.now);
+        let rk = anim.target(
+            "reset:page",
+            if matches!(st, ControlState::Hover | ControlState::Pressed) { 1.0 } else { 0.0 },
+            100,
+            Ease::Out,
+            inp.now,
+        );
         if rk > 0.01 {
             let base = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
             c.fill_round(rb.d2d(), 6.0 * u, base.with_alpha(base.0[3] * rk))?;
@@ -341,7 +347,7 @@ fn paint_sidebar(
 
     // Title bar: 20×20 app logo + "Vixeeny" (14px SemiBold).
     let logo_sz = (20.0 * u).round();
-    let logo_x = (16.0 * u).round();
+    let logo_x = (22.0 * u).round();
     let logo_y = ((44.0 * u - logo_sz) * 0.5).round();
     if let Some(bmp) = inp.logo {
         c.picture(bmp, rect(logo_x, logo_y, logo_sz, logo_sz))?;
@@ -826,7 +832,7 @@ fn paint_row(
                     let total_h = sh + (14.0 * u).round();
                     let sb = Box2::new(b.x + b.w - pad - sw, b.y + (b.h - total_h) * 0.5, sw, sh);
                     ctl_left = sb.x;
-                    c.fill_round(sb.d2d(), 8.0 * u, t.bg_deep)?;
+                    c.fill_round(sb.d2d(), 8.0 * u, t.control)?;
                     c.stroke_round(sb.inset(0.75, 0.75).d2d(), 8.0 * u, 1.5, t.stroke_strong)?;
                     // Neck & foot.
                     let neck_w = (16.0 * u).round();
@@ -869,7 +875,7 @@ fn paint_row(
                     let total_h = sh + (14.0 * u).round();
                     let sb = Box2::new(b.x + b.w - pad - sw, b.y + (b.h - total_h) * 0.5, sw, sh);
                     ctl_left = sb.x;
-                    c.fill_round(sb.d2d(), 8.0 * u, t.bg_deep)?;
+                    c.fill_round(sb.d2d(), 8.0 * u, t.control)?;
                     c.stroke_round(sb.inset(0.75, 0.75).d2d(), 8.0 * u, 1.5, t.stroke_strong)?;
                     let neck_w = (16.0 * u).round();
                     let neck_h = (10.0 * u).round();
@@ -1176,7 +1182,7 @@ fn paint_row(
         let st = ctrl_state(&target, inp.hover, inp.pressed, true);
         let pk = anim.target(
             &format!("prev:{}", row.preview),
-            if st == ControlState::Idle { 0.0 } else { 1.0 },
+            if matches!(st, ControlState::Hover | ControlState::Pressed) { 1.0 } else { 0.0 },
             100,
             Ease::Out,
             inp.now,
