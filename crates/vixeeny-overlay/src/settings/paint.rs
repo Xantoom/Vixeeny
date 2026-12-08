@@ -106,6 +106,7 @@ pub(super) struct PaintInput<'a> {
     pub search_caret: usize,
     pub search_hits: &'a [Found],
     pub scroll_y: f32,
+    pub sb_dragging: bool,
     pub hover: &'a Option<Target>,
     pub pressed: &'a Option<Target>,
     pub pointer: (f32, f32),
@@ -232,6 +233,8 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
     let view_box = Box2::new(page_x, body_top, page_w, view_h);
 
     c.push_round_clip(view_box.d2d(), 0.0)?;
+    let body_hits_start = hits.len();
+    let body_tips_start = tip_zones.len();
     let mut y = body_top + page_y_off - inp.scroll_y;
 
     if !inp.search_query.trim().is_empty() {
@@ -259,6 +262,12 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
             }
             Section::General => {
                 y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tip_zones)?;
+                if !inp.extra.is_empty() {
+                    y += 12.0 * u;
+                    let ep = c.gfx.paragraph(inp.extra, 12.0 * u, false, col_w)?;
+                    c.text_layout(&ep.layout, col_x, y, t.text_2)?;
+                    y += ep.height;
+                }
                 y += 28.0 * u;
                 y = paint_reset_all_card(c, inp, col_x, y, col_w, &mut hits)?;
             }
@@ -271,8 +280,33 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
     let content_h = (y - body_top + inp.scroll_y + 32.0 * u).max(view_h);
     c.pop_layer();
 
+    // Clip body hit targets and tooltip zones to the visible scroll viewport so scrolled-out rows cannot steal clicks
+    // or tooltips from the caption bar or reset button.
+    let mut write = body_hits_start;
+    for read in body_hits_start..hits.len() {
+        if let Some(clipped) = hits[read].rect.intersect(view_box) {
+            hits[read].rect = clipped;
+            if write != read {
+                hits.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    hits.truncate(write);
+    let mut twrite = body_tips_start;
+    for read in body_tips_start..tip_zones.len() {
+        if let Some(clipped) = tip_zones[read].0.intersect(view_box) {
+            tip_zones[read].0 = clipped;
+            if twrite != read {
+                tip_zones.swap(twrite, read);
+            }
+            twrite += 1;
+        }
+    }
+    tip_zones.truncate(twrite);
+
     let sb_track = Box2::new(wf - 12.0 * u, body_top + 4.0 * u, 10.0 * u, (view_h - 8.0 * u).max(10.0));
-    let sb_hover = sb_track.contains(inp.pointer.0, inp.pointer.1);
+    let sb_hover = inp.sb_dragging || sb_track.contains(inp.pointer.0, inp.pointer.1);
     paint_scrollbar(c, t, u, sb_track, ScrollMetrics { scroll_y: inp.scroll_y, view_h, content_h, hover: sb_hover })?;
 
     // Floating dropdown flyout menu with smooth open animation.
@@ -1569,7 +1603,13 @@ fn paint_about(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32,
     if let Some(log_dir) = vixeeny_common::paths::log_dir() {
         let ch = (64.0 * u).round();
         paint_card(c, t, u, Box2::new(x, y, w, ch))?;
-        c.text("Logs", rect(x + pad, y + 12.0 * u, w - 2.0 * pad, 20.0 * u), 14.0 * u, t.text, Align::Leading)?;
+        c.text(
+            tr(Key::UiLogs, inp.lang),
+            rect(x + pad, y + 12.0 * u, w - 2.0 * pad, 20.0 * u),
+            14.0 * u,
+            t.text,
+            Align::Leading,
+        )?;
         c.text(
             &log_dir.display().to_string(),
             rect(x + pad, y + 34.0 * u, w - 2.0 * pad, 16.0 * u),

@@ -5,13 +5,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vixeeny_platform::PhysicalRect;
-use windows::Win32::Foundation::LRESULT;
+use windows::Win32::Foundation::{LRESULT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostQuitMessage, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
-    WM_SIZE,
+    HTCLIENT, PostQuitMessage, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE, WM_CLOSE,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR, WM_SIZE,
 };
 use windows::core::Result;
 
@@ -97,6 +97,9 @@ impl State {
 
     fn paint(&mut self) -> Result<()> {
         let (w, h) = self.popup.client_size();
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         if self.surface_size != (w, h) || self.surface.is_none() {
             let s = self.gfx.surface(w, h)?;
             // SAFETY: live visual and surface of this device.
@@ -277,7 +280,34 @@ impl ScrollPanel {
                     return None;
                 };
                 match msg {
+                    WM_DPICHANGED => {
+                        let dpi = (wparam.0 & 0xffff) as f32;
+                        if dpi >= 96.0 {
+                            s.scale = dpi / 96.0;
+                        }
+                        let suggested = lparam.0 as *const RECT;
+                        if !suggested.is_null() {
+                            // SAFETY: `lparam` points to Windows' suggested DPI-scaled `RECT`.
+                            unsafe {
+                                let r = *suggested;
+                                let _ = SetWindowPos(
+                                    s.popup.hwnd,
+                                    None,
+                                    r.left,
+                                    r.top,
+                                    r.right - r.left,
+                                    r.bottom - r.top,
+                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        let _ = s.paint();
+                        Some(LRESULT(0))
+                    }
                     WM_SIZE => {
+                        if wparam.0 == SIZE_MINIMIZED as usize {
+                            return Some(LRESULT(0));
+                        }
                         let _ = s.paint();
                         Some(LRESULT(0))
                     }
@@ -308,6 +338,9 @@ impl ScrollPanel {
                         Some(LRESULT(0))
                     }
                     WM_SETCURSOR => {
+                        if (lparam.0 & 0xffff) as u32 != HTCLIENT {
+                            return None;
+                        }
                         let p = if s.hover.is_some() { Pointer::Hand } else { Pointer::Arrow };
                         popup::set_pointer(p);
                         Some(LRESULT(1))

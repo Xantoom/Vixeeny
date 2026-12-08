@@ -5,18 +5,19 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vixeeny_platform::PhysicalRect;
-use windows::Win32::Foundation::LRESULT;
+use windows::Win32::Foundation::{LRESULT, RECT};
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostQuitMessage, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    HTCLIENT, PostQuitMessage, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_SETCURSOR, WM_SIZE,
 };
 use windows::core::Result;
 
 use crate::controls::{
     Box2, ButtonProps, ButtonStyle, ControlState, NoteLine, ScrollMetrics, measure_button, measure_notes, paint_button,
-    paint_card, paint_notes, paint_scrollbar, paint_toggle,
+    paint_card, paint_notes, paint_scrollbar, paint_toggle, scrollbar_thumb,
 };
 use crate::gfx::{Gfx, rect};
 use crate::popup::{self, Mailbox, Popup, Sender, WM_MOUSELEAVE};
@@ -67,6 +68,11 @@ struct State {
     texts: WhatsNewTexts,
     scroll_y: f32,
     max_scroll: f32,
+    sb_track: Box2,
+    sb_view_h: f32,
+    sb_content_h: f32,
+    sb_hover: bool,
+    dragging_sb: Option<f32>,
     card_box: Box2,
     toggle_box: Box2,
     toggle_row: Box2,
@@ -83,6 +89,9 @@ impl State {
 
     fn paint(&mut self) -> Result<()> {
         let (w, h) = self.popup.client_size();
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         if self.surface_size != (w, h) || self.surface.is_none() {
             let s = self.gfx.surface(w, h)?;
             // SAFETY: live visual and surface of this device.
@@ -126,6 +135,15 @@ impl State {
         let total_h = inner_pad * 2.0 + msg_h + notes_h;
         self.max_scroll = (total_h - card_box.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+        let sb_track = Box2::new(
+            card_box.x + card_box.w - 12.0 * u,
+            card_box.y + 6.0 * u,
+            10.0 * u,
+            (card_box.h - 12.0 * u).max(10.0),
+        );
+        self.sb_track = sb_track;
+        self.sb_view_h = card_box.h;
+        self.sb_content_h = total_h;
 
         let show_p = self.gfx.paragraph(
             &self.texts.show_label,
@@ -145,6 +163,7 @@ impl State {
         let ok_state = self.state_of(Target::Ok);
         let tog_state = self.state_of(Target::Toggle);
         let scroll_y = self.scroll_y;
+        let sb_hover = self.sb_hover || self.dragging_sb.is_some();
         let show_again = self.texts.show_again;
         let ok_label = &self.texts.ok_label;
         let notes = &self.texts.notes;
@@ -167,8 +186,8 @@ impl State {
                 c,
                 &t,
                 u,
-                card_box.inset(2.0 * u, 6.0 * u),
-                ScrollMetrics { scroll_y, view_h: card_box.h, content_h: total_h, hover: false },
+                sb_track,
+                ScrollMetrics { scroll_y, view_h: card_box.h, content_h: total_h, hover: sb_hover },
             )?;
 
             paint_toggle(c, &t, u, toggle_box, show_again, tog_state)?;
@@ -234,6 +253,11 @@ impl WhatsNewPanel {
             texts,
             scroll_y: 0.0,
             max_scroll: 0.0,
+            sb_track: Box2::default(),
+            sb_view_h: 0.0,
+            sb_content_h: 0.0,
+            sb_hover: false,
+            dragging_sb: None,
             card_box: Box2::default(),
             toggle_box: Box2::default(),
             toggle_row: Box2::default(),
@@ -270,7 +294,34 @@ impl WhatsNewPanel {
                     return None;
                 };
                 match msg {
+                    WM_DPICHANGED => {
+                        let dpi = (wparam.0 & 0xffff) as f32;
+                        if dpi >= 96.0 {
+                            s.scale = dpi / 96.0;
+                        }
+                        let suggested = lparam.0 as *const RECT;
+                        if !suggested.is_null() {
+                            // SAFETY: `lparam` points to Windows' suggested DPI-scaled `RECT`.
+                            unsafe {
+                                let r = *suggested;
+                                let _ = SetWindowPos(
+                                    s.popup.hwnd,
+                                    None,
+                                    r.left,
+                                    r.top,
+                                    r.right - r.left,
+                                    r.bottom - r.top,
+                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        let _ = s.paint();
+                        Some(LRESULT(0))
+                    }
                     WM_SIZE => {
+                        if wparam.0 == SIZE_MINIMIZED as usize {
+                            return Some(LRESULT(0));
+                        }
                         let _ = s.paint();
                         Some(LRESULT(0))
                     }
@@ -295,33 +346,81 @@ impl WhatsNewPanel {
                     WM_MOUSEMOVE => {
                         s.popup.track_leave();
                         let (x, y) = popup::point(lparam);
+                        if let Some(grab) = s.dragging_sb {
+                            if let Some((_, thumb_h)) =
+                                scrollbar_thumb(s.scale, s.sb_track, s.sb_view_h, s.sb_content_h, s.scroll_y)
+                            {
+                                let usable = (s.sb_track.h - thumb_h).max(1.0);
+                                let ratio = ((y - grab - s.sb_track.y) / usable).clamp(0.0, 1.0);
+                                s.scroll_y = ratio * s.max_scroll;
+                                let _ = s.paint();
+                            }
+                            return Some(LRESULT(0));
+                        }
                         let hit = s.hit(x, y);
-                        if s.hover != hit {
+                        let sb_hov = s.max_scroll > 0.0 && s.sb_track.contains(x, y);
+                        if s.hover != hit || s.sb_hover != sb_hov {
                             s.hover = hit;
+                            s.sb_hover = sb_hov;
                             let _ = s.paint();
                         }
                         Some(LRESULT(0))
                     }
                     WM_MOUSELEAVE => {
-                        if s.hover.is_some() || s.pressed.is_some() {
+                        if s.dragging_sb.is_none() && (s.hover.is_some() || s.pressed.is_some() || s.sb_hover) {
                             s.hover = None;
                             s.pressed = None;
+                            s.sb_hover = false;
+                            let _ = s.paint();
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_CAPTURECHANGED => {
+                        if s.dragging_sb.take().is_some() || s.pressed.take().is_some() {
                             let _ = s.paint();
                         }
                         Some(LRESULT(0))
                     }
                     WM_SETCURSOR => {
+                        if (lparam.0 & 0xffff) as u32 != HTCLIENT {
+                            return None;
+                        }
                         let p = if s.hover.is_some() { Pointer::Hand } else { Pointer::Arrow };
                         popup::set_pointer(p);
                         Some(LRESULT(1))
                     }
                     WM_LBUTTONDOWN => {
                         let (x, y) = popup::point(lparam);
+                        if s.max_scroll > 0.0
+                            && s.sb_track.contains(x, y)
+                            && let Some((ty, thumb_h)) =
+                                scrollbar_thumb(s.scale, s.sb_track, s.sb_view_h, s.sb_content_h, s.scroll_y)
+                        {
+                            if y >= ty && y <= ty + thumb_h {
+                                s.dragging_sb = Some(y - ty);
+                            } else {
+                                let grab = thumb_h * 0.5;
+                                s.dragging_sb = Some(grab);
+                                let usable = (s.sb_track.h - thumb_h).max(1.0);
+                                let ratio = ((y - grab - s.sb_track.y) / usable).clamp(0.0, 1.0);
+                                s.scroll_y = ratio * s.max_scroll;
+                            }
+                            // SAFETY: live window of this thread; released on button up or capture change.
+                            unsafe { SetCapture(s.popup.hwnd) };
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
                         s.pressed = s.hit(x, y);
                         let _ = s.paint();
                         Some(LRESULT(0))
                     }
                     WM_LBUTTONUP => {
+                        if s.dragging_sb.take().is_some() {
+                            // SAFETY: balances `SetCapture` from `WM_LBUTTONDOWN`.
+                            let _ = unsafe { ReleaseCapture() };
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
                         let (x, y) = popup::point(lparam);
                         let hit = s.hit(x, y);
                         let was = s.pressed.take();

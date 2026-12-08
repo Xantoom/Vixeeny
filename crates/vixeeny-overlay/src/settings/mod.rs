@@ -17,7 +17,8 @@ use vixeeny_encode::probe::ProbeResult;
 use vixeeny_platform::PhysicalRect;
 use vixeeny_settings::machine::Overview;
 use vixeeny_settings::{
-    Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, rows, search, video_problems,
+    Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, replay_problems, rows, search,
+    video_problems,
 };
 use windows::Win32::Foundation::{LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -26,20 +27,20 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IsZoomed, KillTimer, MINMAXINFO, NCCALCSIZE_PARAMS, PostQuitMessage, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
-    ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER,
+    IsZoomed, KillTimer, MINMAXINFO, NCCALCSIZE_PARAMS, PostQuitMessage, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
+    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
+    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::Result;
 
-use crate::controls::{Box2, NoteLine};
+use crate::controls::{Box2, NoteLine, scrollbar_thumb};
 use crate::gfx::Gfx;
 use crate::popup::{self, Mailbox, Popup, Sender, WM_MOUSELEAVE};
 use crate::theme::{Look, Theme};
@@ -223,6 +224,13 @@ fn decode_logo(gfx: &Gfx) -> Option<ID2D1Bitmap1> {
     gfx.rgba_bitmap(info.width, info.height, &rgba).ok()
 }
 
+/// Callback action deferred until after `RefCell<Inner>` is released so modal dialogs or nested window messages can
+/// re-enter safely without panicking.
+enum Deferred {
+    Browse(String, String),
+    PageAction(Section, String, String),
+}
+
 struct Inner {
     gfx: Rc<Gfx>,
     popup: Popup,
@@ -260,7 +268,10 @@ struct Inner {
     tip_zones: Vec<(Box2, String)>,
     active_tip: Option<String>,
     sb_track: Box2,
+    sb_view_h: f32,
+    sb_content_h: f32,
     sb_hover: bool,
+    dragging_sb: Option<f32>,
     hover: Option<Target>,
     pressed: Option<Target>,
     pointer: (f32, f32),
@@ -353,19 +364,22 @@ impl Inner {
             self.overview = vixeeny_settings::machine::overview(&self.env);
         }
         let source = self.env.machine.screens.first().map_or((1920, 1080), |s| (s.width.max(1), s.height.max(1)));
-        self.notice = if self.section == Section::Recording {
-            video_problems(&self.config, source, self.env.lang).join(" · ")
-        } else {
-            String::new()
+        self.notice = match self.section {
+            Section::Recording => video_problems(&self.config, source, self.env.lang).join(" · "),
+            Section::Replay => replay_problems(&self.config, source, self.env.lang).join(" · "),
+            _ => String::new(),
         };
         let defaults = Config::default();
         self.page_changed = match self.section {
             Section::About => false,
             Section::Shortcuts => self.config.hotkeys != defaults.hotkeys,
             _ => self.rows_cache.iter().any(|r| {
-                r.enabled()
-                    && !matches!(r.kind, Kind::Button | Kind::Expander | Kind::Header | Kind::Info)
-                    && r.value(&self.config) != r.value(&defaults)
+                let row_diff = |row: &Row| {
+                    row.enabled()
+                        && !matches!(row.kind, Kind::Button | Kind::Expander | Kind::Header | Kind::Info)
+                        && row.value(&self.config) != row.value(&defaults)
+                };
+                row_diff(r) || r.unit_choice.as_deref().is_some_and(row_diff)
             }),
         };
         if !self.search_query.trim().is_empty() {
@@ -379,10 +393,14 @@ impl Inner {
         if self.look == look {
             return;
         }
+        let accent_changed = self.env.accent != look.accent;
         self.look = look;
         self.env.accent = look.accent;
         self.anim.enabled = look.animations;
         self.mica_avail = crate::window::apply_frameless_theme(self.popup.hwnd, look.dark);
+        if accent_changed {
+            self.rebuild_rows(false);
+        }
     }
 
     fn notify_change(&mut self) {
@@ -426,15 +444,18 @@ impl Inner {
         }
     }
 
-    fn commit_text_edit(&mut self) {
+    fn commit_text_edit(&mut self) -> bool {
         let Some((id, text, _)) = self.focused_text.take() else {
-            return;
+            return false;
         };
         if let Some(row) = find_row(&self.rows_cache, &id)
+            && row.value(&self.config) != Value::Text(text.clone())
             && row.apply(&mut self.config, Value::Text(text)).is_ok()
         {
             self.notify_change();
+            return true;
         }
+        false
     }
 
     fn reset_current_page(&mut self) {
@@ -445,12 +466,18 @@ impl Inner {
             return;
         }
         let mut changed = false;
-        for row in &self.rows_cache {
+        let mut reset_one = |row: &Row| {
             if row.enabled() && !matches!(row.kind, Kind::Button | Kind::Expander | Kind::Header | Kind::Info) {
                 let def = row.value(&defaults);
                 if row.value(&self.config) != def && row.apply(&mut self.config, def).is_ok() {
                     changed = true;
                 }
+            }
+        };
+        for row in &self.rows_cache {
+            reset_one(row);
+            if let Some(unit) = row.unit_choice.as_deref() {
+                reset_one(unit);
             }
         }
         if changed {
@@ -460,6 +487,9 @@ impl Inner {
 
     fn paint(&mut self) -> Result<()> {
         let (w, h) = self.popup.client_size();
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         if self.surface_size != (w, h) || self.surface.is_none() {
             let s = self.gfx.surface(w, h)?;
             // SAFETY: live visual and surface of this device.
@@ -508,6 +538,7 @@ impl Inner {
             search_caret: self.search_caret,
             search_hits: &self.search_hits,
             scroll_y: self.scroll_y,
+            sb_dragging: self.dragging_sb.is_some(),
             hover: &self.hover,
             pressed: &self.pressed,
             pointer: self.pointer,
@@ -534,6 +565,8 @@ impl Inner {
             self.flyout_hits = out.flyout_hits;
             self.tip_zones = out.tip_zones;
             self.sb_track = out.sb_track;
+            self.sb_view_h = out.view_h;
+            self.sb_content_h = out.content_h;
             self.max_scroll = (out.content_h - out.view_h).max(0.0);
             self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
@@ -578,8 +611,9 @@ impl Inner {
         self.scroll_y = 0.0;
         self.scroll_target = 0.0;
         self.highlight_id = None;
+        self.extra.clear();
         self.rebuild_rows(false);
-        if section == Section::Recording && !self.audio_loaded {
+        if matches!(section, Section::Recording | Section::Replay) && !self.audio_loaded {
             self.audio_loaded = true;
             if let (Some(src), Some(tx)) = (self.audio_source.clone(), self.mail_tx.clone()) {
                 std::thread::spawn(move || {
@@ -610,7 +644,7 @@ impl Inner {
         }
     }
 
-    fn activate(&mut self, target: Target, rect: Box2) {
+    fn activate(&mut self, target: Target, rect: Box2) -> Option<Deferred> {
         if !matches!(target, Target::RowText(_)) {
             self.commit_text_edit();
         }
@@ -752,6 +786,10 @@ impl Inner {
                 }
             }
             Target::RowText(id) => {
+                if self.focused_text.as_ref().is_some_and(|(cur_id, _, _)| cur_id == &id) {
+                    return None;
+                }
+                self.commit_text_edit();
                 if let Some(row) = find_row(&self.rows_cache, &id)
                     && let Value::Text(cur) = row.value(&self.config)
                 {
@@ -762,19 +800,15 @@ impl Inner {
             Target::RowBrowse(id) => {
                 if let Some(row) = find_row(&self.rows_cache, &id)
                     && let Value::Text(cur) = row.value(&self.config)
-                    && let Some(cb) = self.on_browse.clone()
-                    && let Some(chosen) = cb(&cur)
-                    && row.apply(&mut self.config, Value::Text(chosen)).is_ok()
                 {
-                    self.notify_change();
+                    return Some(Deferred::Browse(id, cur));
                 }
             }
             Target::RowOpenFolder(id) => {
                 if let Some(row) = find_row(&self.rows_cache, &id)
                     && let Value::Text(cur) = row.value(&self.config)
-                    && let Some(cb) = self.on_page_action.clone()
                 {
-                    cb(self.section, "open-folder", &cur);
+                    return Some(Deferred::PageAction(self.section, "open-folder".to_owned(), cur));
                 }
             }
             Target::RowExpander(id) => {
@@ -784,9 +818,7 @@ impl Inner {
                 self.rebuild_rows(true);
             }
             Target::RowButton(id) | Target::RowPreview(id) => {
-                if let Some(cb) = self.on_page_action.clone() {
-                    cb(self.section, &id, "");
-                }
+                return Some(Deferred::PageAction(self.section, id, String::new()));
             }
             Target::RowEdge(id, val) | Target::RowCorner(id, val) | Target::RowSwatch(id, val) => {
                 if let Some(row) = find_row(&self.rows_cache, &id)
@@ -812,20 +844,17 @@ impl Inner {
                     UpdateStage::Ready => "update-restart",
                     _ => "update-check",
                 };
-                if let Some(cb) = self.on_page_action.clone() {
-                    cb(Section::Updates, act, "");
-                }
+                return Some(Deferred::PageAction(Section::Updates, act.to_owned(), String::new()));
             }
             Target::UpdateNotesToggle => {
                 self.notes_open = !self.notes_open;
             }
             Target::AboutAction(act) => {
-                if let Some(cb) = self.on_page_action.clone() {
-                    cb(Section::About, act, "");
-                }
+                return Some(Deferred::PageAction(Section::About, act.to_owned(), String::new()));
             }
             Target::RowSlider(_) => {}
         }
+        None
     }
 
     fn handle_char(&mut self, ch: char) {
@@ -1130,7 +1159,10 @@ impl SettingsPanel {
             tip_zones: Vec::new(),
             active_tip: None,
             sb_track: Box2::default(),
+            sb_view_h: 0.0,
+            sb_content_h: 0.0,
             sb_hover: false,
+            dragging_sb: None,
             hover: None,
             pressed: None,
             pointer: (-1.0, -1.0),
@@ -1198,6 +1230,8 @@ impl SettingsPanel {
                     return;
                 }
                 Mail::Close => {
+                    s.commit_text_edit();
+                    s.set_recording(None);
                     // SAFETY: closes the message loop.
                     unsafe { PostQuitMessage(0) };
                     return;
@@ -1241,7 +1275,13 @@ impl SettingsPanel {
     }
 
     pub fn flush(&self) {
-        self.inner.borrow_mut().commit_text_edit();
+        let changed = {
+            let mut s = self.inner.borrow_mut();
+            if s.commit_text_edit() { Some((s.on_change.clone(), s.config.clone())) } else { None }
+        };
+        if let Some((Some(cb), cfg)) = changed {
+            cb(&cfg);
+        }
     }
 
     pub fn on_browse(&self, f: impl Fn(&str) -> Option<String> + 'static) {
@@ -1454,6 +1494,9 @@ impl SettingsPanel {
                         Some(LRESULT(0))
                     }
                     WM_SIZE => {
+                        if wparam.0 == SIZE_MINIMIZED as usize {
+                            return Some(LRESULT(0));
+                        }
                         let _ = s.paint();
                         Some(LRESULT(0))
                     }
@@ -1504,6 +1547,19 @@ impl SettingsPanel {
                         s.popup.track_leave();
                         let (x, y) = popup::point(lparam);
                         s.pointer = (x, y);
+                        if let Some(grab) = s.dragging_sb {
+                            if let Some((_, thumb_h)) =
+                                scrollbar_thumb(s.scale, s.sb_track, s.sb_view_h, s.sb_content_h, s.scroll_y)
+                            {
+                                let usable = (s.sb_track.h - thumb_h).max(1.0);
+                                let ratio = ((y - grab - s.sb_track.y) / usable).clamp(0.0, 1.0);
+                                let next = ratio * s.max_scroll;
+                                s.scroll_y = next;
+                                s.scroll_target = next;
+                                let _ = s.paint();
+                            }
+                            return Some(LRESULT(0));
+                        }
                         if s.dragging_slider.is_some() {
                             s.update_slider_at(x);
                             let _ = s.paint();
@@ -1511,7 +1567,7 @@ impl SettingsPanel {
                         }
                         let hit = s.hit_at(x, y);
                         let tip = s.tip_at(x, y);
-                        let sb_hov = s.sb_track.contains(x, y);
+                        let sb_hov = s.max_scroll > 0.0 && s.sb_track.contains(x, y);
                         if s.hover != hit || s.active_tip != tip || s.sb_hover != sb_hov {
                             s.hover = hit;
                             s.active_tip = tip;
@@ -1522,11 +1578,21 @@ impl SettingsPanel {
                     }
                     WM_MOUSELEAVE => {
                         s.pointer = (-1.0, -1.0);
-                        let changed = s.hover.is_some() || s.active_tip.is_some() || s.sb_hover;
-                        if changed && s.dragging_slider.is_none() {
+                        let changed = s.hover.is_some() || s.active_tip.is_some() || s.sb_hover || s.pressed.is_some();
+                        if changed && s.dragging_slider.is_none() && s.dragging_sb.is_none() {
                             s.hover = None;
                             s.active_tip = None;
                             s.sb_hover = false;
+                            s.pressed = None;
+                            let _ = s.paint();
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_CAPTURECHANGED => {
+                        if s.dragging_slider.take().is_some()
+                            || s.dragging_sb.take().is_some()
+                            || s.pressed.take().is_some()
+                        {
                             let _ = s.paint();
                         }
                         Some(LRESULT(0))
@@ -1555,10 +1621,33 @@ impl SettingsPanel {
                             let _ = s.paint();
                             return Some(LRESULT(0));
                         }
+                        if s.max_scroll > 0.0
+                            && s.sb_track.contains(x, y)
+                            && let Some((ty, thumb_h)) =
+                                scrollbar_thumb(s.scale, s.sb_track, s.sb_view_h, s.sb_content_h, s.scroll_y)
+                        {
+                            if y >= ty && y <= ty + thumb_h {
+                                s.dragging_sb = Some(y - ty);
+                            } else {
+                                let grab = thumb_h * 0.5;
+                                s.dragging_sb = Some(grab);
+                                let usable = (s.sb_track.h - thumb_h).max(1.0);
+                                let ratio = ((y - grab - s.sb_track.y) / usable).clamp(0.0, 1.0);
+                                let next = ratio * s.max_scroll;
+                                s.scroll_y = next;
+                                s.scroll_target = next;
+                            }
+                            // SAFETY: live window of this thread; released on button up or capture change.
+                            unsafe { SetCapture(s.popup.hwnd) };
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
                         if let Some(h) = s.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned() {
                             if let (Target::RowSlider(id), Some((min, max, step, mark))) = (&h.target, h.slider_range) {
                                 s.dragging_slider = Some((id.clone(), h.rect, min, max, step, mark));
                                 s.pressed = Some(h.target);
+                                // SAFETY: live window of this thread; released on button up or capture change.
+                                unsafe { SetCapture(s.popup.hwnd) };
                                 s.update_slider_at(x);
                             } else {
                                 s.pressed = Some(h.target);
@@ -1573,7 +1662,15 @@ impl SettingsPanel {
                     }
                     WM_LBUTTONUP => {
                         let (x, y) = popup::point(lparam);
+                        if s.dragging_sb.take().is_some() {
+                            // SAFETY: balances `SetCapture` from `WM_LBUTTONDOWN`.
+                            let _ = unsafe { ReleaseCapture() };
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
                         if s.dragging_slider.take().is_some() {
+                            // SAFETY: balances `SetCapture` from `WM_LBUTTONDOWN`.
+                            let _ = unsafe { ReleaseCapture() };
                             s.pressed = None;
                             let _ = s.paint();
                             return Some(LRESULT(0));
@@ -1584,13 +1681,42 @@ impl SettingsPanel {
                         } else {
                             s.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned()
                         };
-                        if let (Some(was_t), Some(h)) = (was, found)
+                        let deferred = if let (Some(was_t), Some(h)) = (was, found)
                             && was_t == h.target
                         {
-                            s.activate(h.target, h.rect);
-                        }
+                            s.activate(h.target, h.rect)
+                        } else {
+                            None
+                        };
                         s.pressed = None;
                         let _ = s.paint();
+                        if let Some(deferred) = deferred {
+                            match deferred {
+                                Deferred::Browse(id, cur) => {
+                                    let cb = s.on_browse.clone();
+                                    drop(s);
+                                    if let Some(cb) = cb
+                                        && let Some(chosen) = cb(&cur)
+                                        && let Ok(mut guard) = st.try_borrow_mut()
+                                    {
+                                        let s = &mut *guard;
+                                        if let Some(row) = find_row(&s.rows_cache, &id)
+                                            && row.apply(&mut s.config, Value::Text(chosen)).is_ok()
+                                        {
+                                            s.notify_change();
+                                            let _ = s.paint();
+                                        }
+                                    }
+                                }
+                                Deferred::PageAction(section, action, value) => {
+                                    let cb = s.on_page_action.clone();
+                                    drop(s);
+                                    if let Some(cb) = cb {
+                                        cb(section, &action, &value);
+                                    }
+                                }
+                            }
+                        }
                         Some(LRESULT(0))
                     }
                     WM_CHAR => {
@@ -1723,6 +1849,7 @@ mod tests {
                 search_caret: 0,
                 search_hits: &[],
                 scroll_y: 0.0,
+                sb_dragging: false,
                 hover: &None,
                 pressed: &None,
                 pointer: (-1.0, -1.0),

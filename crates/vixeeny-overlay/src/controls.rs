@@ -33,6 +33,14 @@ impl Box2 {
     pub fn inset(self, dx: f32, dy: f32) -> Self {
         Self::new(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
     }
+
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        (x1 > x0 && y1 > y0).then(|| Self::new(x0, y0, x1 - x0, y1 - y0))
+    }
 }
 
 /// Interactive state of a control.
@@ -291,17 +299,25 @@ pub struct ScrollMetrics {
     pub hover: bool,
 }
 
-/// Paints a slim vertical scrollbar thumb inside `track` when `content_h > view_h`.
-pub fn paint_scrollbar(c: &Canvas<'_>, t: &Theme, u: f32, track: Box2, m: ScrollMetrics) -> Result<()> {
-    let ScrollMetrics { scroll_y, view_h, content_h, hover } = m;
+/// Computes the scrollbar thumb `(y, h)` inside `track`, or `None` if no scrollbar is needed.
+pub fn scrollbar_thumb(u: f32, track: Box2, view_h: f32, content_h: f32, scroll_y: f32) -> Option<(f32, f32)> {
     if content_h <= view_h + 1.0 || track.h <= 4.0 {
-        return Ok(());
+        return None;
     }
-    let bar_w = if hover { 6.0 * u } else { 4.0 * u };
     let thumb_h = ((view_h / content_h) * track.h).max(28.0 * u).min(track.h);
     let max_scroll = (content_h - view_h).max(1.0);
     let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
     let ty = track.y + ratio * (track.h - thumb_h);
+    Some((ty, thumb_h))
+}
+
+/// Paints a slim vertical scrollbar thumb inside `track` when `content_h > view_h`.
+pub fn paint_scrollbar(c: &Canvas<'_>, t: &Theme, u: f32, track: Box2, m: ScrollMetrics) -> Result<()> {
+    let ScrollMetrics { scroll_y, view_h, content_h, hover } = m;
+    let Some((ty, thumb_h)) = scrollbar_thumb(u, track, view_h, content_h, scroll_y) else {
+        return Ok(());
+    };
+    let bar_w = if hover { 6.0 * u } else { 4.0 * u };
     let tx = track.x + track.w - bar_w - 2.0 * u;
     let color = if hover { t.text_2 } else { t.stroke_strong };
     c.fill_round(rect(tx, ty, bar_w, thumb_h), bar_w * 0.5, color)

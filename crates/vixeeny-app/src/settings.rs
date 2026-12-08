@@ -548,8 +548,10 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     {
         let handle = handle;
         let pending = Rc::clone(&unsaved);
+        let panel_ref = Rc::clone(&panel);
         panel.on_page_action(move |section, action, value| {
-            let lang = crate::lang(&Config::current().general.language);
+            let live = panel_ref.config();
+            let lang = crate::lang(&live.general.language);
             match (section, action) {
                 // The card's button: after a failed update, it tries that update again; otherwise it checks.
                 (Section::Updates, "update-check") if update_state().error_for(env!("CARGO_PKG_VERSION")).is_none() => {
@@ -583,7 +585,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                     let handle = handle.clone();
                     // The hardware probe may need a few seconds the first time.
                     std::thread::spawn(move || {
-                        let message = match crate::report::create(&Config::current()) {
+                        let message = match crate::report::create(&live) {
                             Ok(_) => tr(Key::AboutReportReady, lang).to_owned(),
                             Err(e) => format!("{e:#}"),
                         };
@@ -634,6 +636,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         let stamp = move || std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
         let mut last = stamp();
         let update_handle = panel.handle();
+        let panel_ref = Rc::clone(&panel);
         _update_mailbox = changed.on_ring(move || {
             let now = stamp();
             if now == last {
@@ -643,7 +646,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
             if update_handle.is_update_busy() {
                 return;
             }
-            let lang = crate::lang(&Config::current().general.language);
+            let lang = crate::lang(&panel_ref.config().general.language);
             update_handle.set_update(update_view(lang));
         });
     }
@@ -651,10 +654,11 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     // Live Windows theme and accent colour changes update the window immediately.
     {
         let colour_handle = panel.handle();
+        let panel_ref = Rc::clone(&panel);
         vixeeny_platform::on_colour_change(
             panel.window_id(),
             Box::new(move || {
-                colour_handle.set_look(look_of(&Config::current()));
+                colour_handle.set_look(look_of(&panel_ref.config()));
             }),
         );
     }
