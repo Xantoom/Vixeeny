@@ -12,7 +12,7 @@ pub fn thumbnail(path: &Path, max_side: u32) -> Option<RgbaImage> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let (width, height, data) = vixeeny_encode::thumbnail::video_thumbnail(path, max_side)?;
-        return Some(RgbaImage { width, height, data });
+        return Some(RgbaImage { width, height, data, bgra: false });
     }
     let bytes = std::fs::read(path).ok()?;
     let img = vixeeny_image::decode(&bytes).ok()?;
@@ -49,7 +49,7 @@ pub fn scaled(img: &vixeeny_image::Bgra<'_>, max_side: u32) -> RgbaImage {
             out.extend_from_slice(&[(r / n) as u8, (g / n) as u8, (b / n) as u8, 255]);
         }
     }
-    RgbaImage { width: w, height: h, data: out }
+    RgbaImage { width: w, height: h, data: out, bgra: false }
 }
 
 #[cfg(test)]
@@ -79,7 +79,7 @@ mod tests {
             w.write_image_data(&row.repeat(100)).unwrap();
         }
         std::fs::write(&path, data).unwrap();
-        let RgbaImage { width: w, height: h, data: rgba } = thumbnail(&path, 100).unwrap();
+        let RgbaImage { width: w, height: h, data: rgba, .. } = thumbnail(&path, 100).unwrap();
         assert_eq!((w, h), (100, 25));
         assert_eq!(rgba.len(), 100 * 25 * 4);
         assert_eq!(&rgba[..4], [255, 0, 0, 255]);

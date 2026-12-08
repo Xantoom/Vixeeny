@@ -190,7 +190,7 @@ fn the_notification_draws_with_a_thumbnail_and_as_an_error() {
     let saved = ToastContent {
         heading: "Image saved".into(),
         body: "capture-001.png".into(),
-        thumb: Some(RgbaImage { width: 64, height: 48, data: green }),
+        thumb: Some(RgbaImage { width: 64, height: 48, data: green, bgra: false }),
         dark: true,
         action_label: "Open folder".into(),
         clickable: true,
@@ -332,7 +332,7 @@ fn a_screenshot_notification_is_its_picture_alone() {
     let (w, h) = (640u32, 360u32);
     let blue = [[200u8, 120, 40, 255]; 640 * 360].concat();
     let content = ToastContent {
-        thumb: Some(RgbaImage { width: w, height: h, data: blue }),
+        thumb: Some(RgbaImage { width: w, height: h, data: blue, bgra: false }),
         heading: "Image saved".into(),
         dark: true,
         picture_only: true,

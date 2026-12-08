@@ -9,12 +9,35 @@ use crate::geometry::{Point, Rect};
 use crate::model::{Annotation, Color, Document, arrow_head};
 use crate::text;
 
-/// Straight (non-premultiplied) RGBA, 8 bits per channel, row-major without padding.
+/// Straight (non-premultiplied) 8-bit pixels, row-major without padding. Stored as RGBA by default, or native BGRA
+/// (`bgra: true`) to avoid swapping full-desktop captures before display or annotation-free export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    pub bgra: bool,
+}
+
+/// Copies `rows` rows of BGRA pixels (`src_stride` bytes apart) into tightly packed BGRA rows (`dst_stride` apart),
+/// `width` pixels each, without channel swapping.
+pub fn copy_bgra_rows(src: &[u8], src_stride: usize, dst: &mut [u8], dst_stride: usize, (width, rows): (usize, usize)) {
+    if rows == 0 || width == 0 {
+        return;
+    }
+    let row_bytes = width * 4;
+    let dst_len = (rows - 1) * dst_stride + row_bytes;
+    let Some(dst) = dst.get_mut(..dst_len) else {
+        return;
+    };
+    for y in 0..rows {
+        let s = y * src_stride;
+        let d = y * dst_stride;
+        let Some(input) = src.get(s..s + row_bytes) else {
+            return;
+        };
+        dst[d..d + row_bytes].copy_from_slice(input);
+    }
 }
 
 /// Converts `rows` rows of BGRA pixels (`src_stride` bytes apart) to opaque RGBA rows (`dst_stride` apart), `width`
@@ -51,12 +74,17 @@ pub fn bgra_to_rgba(src: &[u8], src_stride: usize, dst: &mut [u8], dst_stride: u
 
 impl RgbaImage {
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
-        (data.len() == width as usize * height as usize * 4).then_some(Self { width, height, data })
+        (data.len() == width as usize * height as usize * 4).then_some(Self { width, height, data, bgra: false })
+    }
+
+    /// Creates a tightly packed native-BGRA image (zero channel swap on Windows captures).
+    pub fn new_bgra(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
+        (data.len() == width as usize * height as usize * 4).then_some(Self { width, height, data, bgra: true })
     }
 
     pub fn filled(width: u32, height: u32, c: Color) -> Self {
         let data = [c.r, c.g, c.b, c.a].repeat(width as usize * height as usize);
-        Self { width, height, data }
+        Self { width, height, data, bgra: false }
     }
 
     /// From BGRA rows `stride` bytes apart (what the capture crate produces). Alpha is forced to opaque: screen
@@ -68,12 +96,63 @@ impl RgbaImage {
         }
         let mut data = vec![0; row * height as usize];
         bgra_to_rgba(bgra, stride, &mut data, row, (width as usize, height as usize));
-        Some(Self { width, height, data })
+        Some(Self { width, height, data, bgra: false })
+    }
+
+    /// Keeps native BGRA byte order (`bgra: true`) while stripping row padding (no R↔B channel swap).
+    pub fn from_bgra_native(width: u32, height: u32, stride: usize, bgra: &[u8]) -> Option<Self> {
+        let row = width as usize * 4;
+        if stride < row || bgra.len() < stride * height as usize {
+            return None;
+        }
+        let mut data = vec![0; row * height as usize];
+        copy_bgra_rows(bgra, stride, &mut data, row, (width as usize, height as usize));
+        Some(Self { width, height, data, bgra: true })
+    }
+
+    /// Converts to RGBA in place when stored as BGRA (no-op if already RGBA).
+    pub fn into_rgba(mut self) -> Self {
+        if self.bgra {
+            for px in self.data.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            self.bgra = false;
+        }
+        self
+    }
+
+    /// Returns tightly packed opaque BGRA bytes (in-place alpha clamp when already BGRA; in-place swap otherwise).
+    pub fn into_bgra(mut self) -> Vec<u8> {
+        if !self.bgra {
+            for px in self.data.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        } else {
+            for px in self.data.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        self.data
+    }
+
+    /// RGB triple at byte offset `o` (handles both RGBA and native BGRA storage).
+    #[inline]
+    pub fn rgb_at(&self, o: usize) -> [u8; 3] {
+        if self.bgra {
+            [self.data[o + 2], self.data[o + 1], self.data[o]]
+        } else {
+            [self.data[o], self.data[o + 1], self.data[o + 2]]
+        }
     }
 
     pub fn pixel(&self, x: u32, y: u32) -> Color {
         let o = (y as usize * self.width as usize + x as usize) * 4;
-        Color { r: self.data[o], g: self.data[o + 1], b: self.data[o + 2], a: self.data[o + 3] }
+        if self.bgra {
+            Color { r: self.data[o + 2], g: self.data[o + 1], b: self.data[o], a: 255 }
+        } else {
+            Color { r: self.data[o], g: self.data[o + 1], b: self.data[o + 2], a: self.data[o + 3] }
+        }
     }
 
     pub(crate) fn crop(&self, region: Region) -> Self {
@@ -82,7 +161,7 @@ impl RgbaImage {
             let o = (y * self.width as usize + region.x) * 4;
             data.extend_from_slice(&self.data[o..o + region.w * 4]);
         }
-        Self { width: region.w as u32, height: region.h as u32, data }
+        Self { width: region.w as u32, height: region.h as u32, data, bgra: self.bgra }
     }
 }
 
@@ -227,7 +306,7 @@ pub fn letters(a: &Annotation) -> Option<(RgbaImage, i32, i32)> {
     let y0 = hits.iter().map(|h| h.1).min()?;
     let w = (hits.iter().map(|h| h.0).max()? - x0 + 1) as u32;
     let h = (hits.iter().map(|h| h.1).max()? - y0 + 1) as u32;
-    let mut image = RgbaImage { width: w, height: h, data: vec![0; w as usize * h as usize * 4] };
+    let mut image = RgbaImage { width: w, height: h, data: vec![0; w as usize * h as usize * 4], bgra: false };
     for (x, y, c) in hits {
         let o = ((y - y0) as usize * w as usize + (x - x0) as usize) * 4;
         let px = &mut image.data[o..o + 4];
@@ -358,6 +437,11 @@ fn draw_arrow(pix: &mut Pixmap, from: Point, to: Point, color: Color, width: f32
 
 /// Draws `annotations` (in the coordinates of `image`) over `image`, bottom to top.
 fn flatten<'a>(image: RgbaImage, annotations: impl Iterator<Item = &'a Annotation>) -> RgbaImage {
+    let mut annotations = annotations.peekable();
+    if annotations.peek().is_none() {
+        return image;
+    }
+    let image = image.into_rgba();
     let Some(size) = IntSize::from_wh(image.width, image.height) else {
         return image;
     };
@@ -387,7 +471,7 @@ fn flatten<'a>(image: RgbaImage, annotations: impl Iterator<Item = &'a Annotatio
             other => draw_annotation(&mut pix, other),
         }
     }
-    RgbaImage { width, height, data: pix.take() }
+    RgbaImage { width, height, data: pix.take(), bgra: false }
 }
 
 /// The part of `base` inside `region` (rounded outwards, clamped) with `annotations` drawn on it. `None` when the
@@ -426,7 +510,7 @@ pub fn untouched_region<'a>(
             data.extend_from_slice(&[a, b, c, 255]);
         }
     }
-    let pattern = RgbaImage { width: w as u32, height: h as u32, data };
+    let pattern = RgbaImage { width: w as u32, height: h as u32, data, bgra: false };
     let drawn = flatten(pattern.clone(), moved.iter());
     Some(drawn.data.as_chunks::<4>().0.iter().zip(pattern.data.as_chunks::<4>().0).map(|(d, p)| d == p).collect())
 }

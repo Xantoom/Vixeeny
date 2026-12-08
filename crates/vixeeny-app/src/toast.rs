@@ -94,7 +94,7 @@ fn sample_picture(width: u32, height: u32) -> Thumb {
             data.extend_from_slice(&[c(r), c(g), c(b), 255]);
         }
     }
-    Thumb { width, height, data }
+    Thumb { width, height, data, bgra: false }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,7 +461,12 @@ fn content_of(toast: &Toast, thumb: Option<Thumb>) -> ToastContent {
             ToastContent {
                 heading: tr(if *on { Key::ToastReplayOn } else { Key::ToastReplayOff }, lang).into(),
                 body: name.clone(),
-                thumb: vixeeny_platform::exe_icon(&path, 64).map(|(width, height, data)| Thumb { width, height, data }),
+                thumb: vixeeny_platform::exe_icon(&path, 64).map(|(width, height, data)| Thumb {
+                    width,
+                    height,
+                    data,
+                    bgra: false,
+                }),
                 dark,
                 ..ToastContent::default()
             }
@@ -489,7 +494,7 @@ fn content_of(toast: &Toast, thumb: Option<Thumb>) -> ToastContent {
     content.place = vixeeny_overlay::toast::Place::from_name(&config.notifications.place);
     content.app_icon = std::env::current_exe().ok().and_then(|exe| {
         let (width, height, data) = vixeeny_platform::exe_icon(&exe.display().to_string(), 32)?;
-        Some(Thumb { width, height, data })
+        Some(Thumb { width, height, data, bgra: false })
     });
     content
 }
@@ -610,7 +615,7 @@ pub fn run_host() -> anyhow::Result<()> {
                     if input.read_exact(&mut rgba).is_err() {
                         break;
                     }
-                    Some(Thumb { width: w, height: h, data: rgba })
+                    Some(Thumb { width: w, height: h, data: rgba, bgra: false })
                 }
                 None => None,
             };
@@ -702,13 +707,13 @@ Merci"
     fn a_thumbnail_follows_its_card_as_pixels() {
         let toast = Toast::Saved(Saved::Image, PathBuf::from(r"C:\a\b.png"));
         let rgba: Vec<u8> = (0..2 * 3 * 4).map(|i| i as u8).collect();
-        let message = encode(&toast, Some(&Thumb { width: 2, height: 3, data: rgba.clone() }));
+        let message = encode(&toast, Some(&Thumb { width: 2, height: 3, data: rgba.clone(), bgra: false }));
         let end = message.iter().position(|&b| b == b'\n').expect("a line");
         let line = std::str::from_utf8(&message[..end]).expect("text");
         assert_eq!(decode_line(line), Some((toast.clone(), Some((2, 3)))));
         assert_eq!(&message[end + 1..], rgba);
         // A thumbnail that does not match its size, or too large, is left out.
-        let bad = encode(&toast, Some(&Thumb { width: 2, height: 3, data: vec![0; 5] }));
+        let bad = encode(&toast, Some(&Thumb { width: 2, height: 3, data: vec![0; 5], bgra: false }));
         assert_eq!(bad, encode_line(&toast.to_args()).into_bytes());
         assert_eq!(decode_line("saved-image\tx\t5000x2"), None);
     }

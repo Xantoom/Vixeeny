@@ -365,7 +365,7 @@ fn annotate(
     hdr: Option<&HdrCapture>,
 ) -> anyhow::Result<()> {
     let hdr = hdr.cloned();
-    let base = RgbaImage::from_bgra(frame.width, frame.height, frame.width as usize * 4, &frame.data)
+    let base = RgbaImage::from_bgra_native(frame.width, frame.height, frame.width as usize * 4, &frame.data)
         .context("unexpected stitched image")?;
     let mut session = Session::new(base, Vec::new());
     session.select_all();

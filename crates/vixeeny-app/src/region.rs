@@ -16,13 +16,9 @@ use vixeeny_platform::{HdrInfo, MonitorInfo};
 
 use crate::still::{self, Destination, Snapshot};
 
-/// RGBA → BGRA (the layout of the image and clipboard APIs), in place.
+/// Returns tightly packed BGRA (zero-copy when already native BGRA; in-place swap otherwise).
 fn to_bgra(img: RgbaImage) -> Vec<u8> {
-    let mut data = img.data;
-    for px in data.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    data
+    img.into_bgra()
 }
 
 /// Copies the editor's picture under the name it would be saved under.
@@ -82,12 +78,13 @@ fn annotated_hdr(session: &Session, exported: &RgbaImage, desktop: &HdrCapture) 
     for y in 0..r.h {
         for x in 0..r.w {
             let b = ((r.y + y) * bw + r.x + x) * 4;
-            let shown = &exported.data[(y * r.w + x) * 4..][..4];
-            if untouched[y * r.w + x] && shown == &base.data[b..b + 4] {
+            let eo = (y * r.w + x) * 4;
+            let shown = exported.rgb_at(eo);
+            if untouched[y * r.w + x] && shown == base.rgb_at(b) {
                 rgba.extend_from_slice(&desktop.frame.rgba[b..b + 4]);
             } else {
-                let c = |i: usize| linear[usize::from(shown[i])];
-                rgba.extend_from_slice(&[c(0), c(1), c(2), 1.0]);
+                let c = |v: u8| linear[usize::from(v)];
+                rgba.extend_from_slice(&[c(shown[0]), c(shown[1]), c(shown[2]), 1.0]);
             }
         }
     }
@@ -435,7 +432,7 @@ fn frozen_desktop(
             let (x, y) = ((s.x - bounds.x) as u32, (s.y - bounds.y) as u32);
             match kind {
                 Rows::Bgra => {
-                    vixeeny_editor::bgra_to_rgba(rows, stride, &mut data[at..], row, size);
+                    vixeeny_editor::copy_bgra_rows(rows, stride, &mut data[at..], row, size);
                     if s.hdr {
                         toned.push(s.texture);
                     } else if let (Some(canvas), Some(reference)) = (&mut canvas, reference) {
@@ -452,7 +449,7 @@ fn frozen_desktop(
                     if !toned.contains(&s.texture) {
                         let scrgb = vixeeny_capture::freeze::scrgb(s, rows, stride);
                         let bgra = crate::tonemap_hdr(&scrgb.rgba, &info);
-                        vixeeny_editor::bgra_to_rgba(&bgra, size.0 * 4, &mut data[at..], row, size);
+                        vixeeny_editor::copy_bgra_rows(&bgra, size.0 * 4, &mut data[at..], row, size);
                     }
                 }
             }
@@ -462,7 +459,7 @@ fn frozen_desktop(
     if let Some(device) = vixeeny_capture::freeze::device(frozen.adapter) {
         vixeeny_overlay::gfx::offer_device(device);
     }
-    let image = RgbaImage::new(bounds.width, bounds.height, data).context("unexpected image size")?;
+    let image = RgbaImage::new_bgra(bounds.width, bounds.height, data).context("unexpected image size")?;
     let hdr = canvas.zip(reference).map(|(frame, info)| HdrCapture { frame, info });
     Ok((image, hdr))
 }
@@ -635,7 +632,7 @@ fn grab_all(
     match if show_cursor {
         Err(vixeeny_capture::CaptureError::Unsupported)
     } else {
-        backend.grab_desktop(monitors, |w, h, rows, stride| RgbaImage::from_bgra(w, h, stride, rows))
+        backend.grab_desktop(monitors, |w, h, rows, stride| RgbaImage::from_bgra_native(w, h, stride, rows))
     } {
         Ok(base) => return Ok((base.context("unexpected capture buffer")?, None)),
         Err(vixeeny_capture::CaptureError::Unsupported) => {}
@@ -648,7 +645,7 @@ fn grab_all(
         let options = CaptureOptions { show_cursor, tonemap: Some(crate::tonemap_hdr) };
         (capturer.grab(&CaptureTarget::AllMonitors, options)?, None)
     };
-    let base = RgbaImage::from_bgra(frame.width, frame.height, frame.stride, &frame.data)
+    let base = RgbaImage::from_bgra_native(frame.width, frame.height, frame.stride, &frame.data)
         .context("unexpected capture buffer")?;
     Ok((base, hdr))
 }
@@ -898,15 +895,15 @@ fn edit_picture(config: Config, args: &[String]) -> anyhow::Result<()> {
     let bounds = Rect::new(0.0, 0.0, desktop.width as f32, desktop.height as f32);
     let at = place_picture((picture.width, picture.height), &bounds, &area(&monitor.rect))
         .context("the picture is larger than the screens")?;
-    // The backdrop, the picture pasted on it.
-    let mut base = RgbaImage::new(
+    // The backdrop, the picture pasted on it (kept in native BGRA).
+    let mut base = RgbaImage::new_bgra(
         desktop.width,
         desktop.height,
         [32, 32, 32, 255].repeat(desktop.width as usize * desktop.height as usize),
     )
     .context("unexpected desktop size")?;
     let row = desktop.width as usize * 4;
-    vixeeny_editor::bgra_to_rgba(
+    vixeeny_editor::copy_bgra_rows(
         &picture.bgra,
         picture.width as usize * 4,
         &mut base.data[at.1 as usize * row + at.0 as usize * 4..],

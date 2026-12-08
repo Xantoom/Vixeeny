@@ -369,7 +369,8 @@ impl Gfx {
         let stride = img.width * 4;
         let start = y as usize * stride as usize + x as usize * 4;
         let pixels = img.data.get(start..).unwrap_or_default();
-        self.new_bitmap((w, h), stride, pixels, DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)
+        let format = if img.bgra { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+        self.new_bitmap((w, h), stride, pixels, format, D2D1_ALPHA_MODE_IGNORE)
     }
 
     /// Returns an immutable, cached `IDWriteTextFormat` configured with exact wrapping and alignment.

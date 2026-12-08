@@ -286,6 +286,28 @@ fn a_bgra_screen_lands_at_its_place_in_the_desktop() {
 }
 
 #[test]
+fn native_bgra_stays_bgra_without_annotations_and_converts_locally_with_them() {
+    // 2x2 BGR = (10, 20, 30) -> RGB = (30, 20, 10).
+    let bgra = [10u8, 20, 30, 0].repeat(4);
+    let img = RgbaImage::from_bgra_native(2, 2, 8, &bgra).expect("valid bgra");
+    assert!(img.bgra);
+    assert_eq!(img.pixel(0, 0), Color::rgb(30, 20, 10));
+    assert_eq!(img.rgb_at(0), [30, 20, 10]);
+
+    // Without annotations, render_region keeps native BGRA (zero channel swap).
+    let raw = render_region(&img, std::iter::empty(), &Rect::new(0.0, 0.0, 2.0, 2.0)).expect("crop");
+    assert!(raw.bgra);
+    assert_eq!(&raw.into_bgra()[..4], &[10, 20, 30, 255]);
+
+    // With an annotation, only the cropped region is converted to RGBA and flattened.
+    let ann = Annotation::Rect { rect: Rect::new(0.0, 0.0, 2.0, 2.0), style: style(RED, 2.0), filled: true };
+    let drawn = render_region(&img, std::iter::once(&ann), &Rect::new(0.0, 0.0, 2.0, 2.0)).expect("drawn");
+    assert!(!drawn.bgra);
+    assert_eq!(drawn.pixel(1, 1), RED);
+    assert_eq!(&drawn.into_bgra()[..4], &[RED.b, RED.g, RED.r, 255]);
+}
+
+#[test]
 fn a_stroke_is_smoothed_through_the_midpoints() {
     let pts = [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)];
     let (first, segments) = smooth(&pts).expect("a path");
