@@ -254,6 +254,14 @@ pub fn create_frameless_window(
     vixeeny_platform::set_exe_icon(id);
     let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
     let mica = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
+    if mica {
+        use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+        use windows::Win32::UI::Controls::MARGINS;
+        // Sheet-of-glass extension lets DWM paint true Windows 11 Mica behind our DirectComposition surface.
+        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        // SAFETY: valid margins pointer on the window just created.
+        let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+    }
     // DWMWCP_ROUND (2).
     let round = 2_i32;
     // SAFETY: plain attribute on the window just created.

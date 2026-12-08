@@ -673,7 +673,24 @@ impl Canvas<'_> {
 
     /// `text` in the box `r`, vertically centred, leading, centred or trailing.
     pub fn text(&self, text: &str, r: D2D_RECT_F, size: f32, c: Rgba, align: Align) -> Result<()> {
-        let format = self.gfx.format(size, Font::Ui, DWRITE_FONT_WEIGHT_NORMAL)?;
+        self.text_weighted(text, r, size, c, align, DWRITE_FONT_WEIGHT_NORMAL)
+    }
+
+    /// Semi-bold (`600`) `text` in the box `r`, vertically centred.
+    pub fn text_semi(&self, text: &str, r: D2D_RECT_F, size: f32, c: Rgba, align: Align) -> Result<()> {
+        self.text_weighted(text, r, size, c, align, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+    }
+
+    fn text_weighted(
+        &self,
+        text: &str,
+        r: D2D_RECT_F,
+        size: f32,
+        c: Rgba,
+        align: Align,
+        weight: DWRITE_FONT_WEIGHT,
+    ) -> Result<()> {
+        let format = self.gfx.format(size, Font::Ui, weight)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let brush = self.brush(c)?;
         // SAFETY: plain calls on live objects.

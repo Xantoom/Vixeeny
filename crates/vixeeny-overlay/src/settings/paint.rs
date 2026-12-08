@@ -357,7 +357,7 @@ fn paint_sidebar(
     if let Some(bmp) = inp.logo {
         c.picture(bmp, rect(logo_x, logo_y, logo_sz, logo_sz))?;
     }
-    c.text(
+    c.text_semi(
         "Vixeeny",
         rect(logo_x + logo_sz + 10.0 * u, 0.0, sidebar_w - logo_x - logo_sz - 14.0 * u, 44.0 * u),
         15.0 * u,
@@ -443,13 +443,23 @@ fn paint_sidebar(
         let icon_col = lerp_rgba(t.text_2, t.accent, act_k);
         let text_col = lerp_rgba(t.text_2, t.text, act_k.max(hov_k * 0.5));
         c.icon(section_icon(section), b.x + 12.0 * u, b.y + (b.h - icon_sz) * 0.5, icon_sz, icon_col)?;
-        c.text(
-            tr(section.title(), inp.lang),
-            rect(b.x + 38.0 * u, b.y, b.w - 50.0 * u, b.h),
-            13.5 * u,
-            text_col,
-            Align::Leading,
-        )?;
+        if active {
+            c.text_semi(
+                tr(section.title(), inp.lang),
+                rect(b.x + 38.0 * u, b.y, b.w - 50.0 * u, b.h),
+                14.0 * u,
+                text_col,
+                Align::Leading,
+            )?;
+        } else {
+            c.text(
+                tr(section.title(), inp.lang),
+                rect(b.x + 38.0 * u, b.y, b.w - 50.0 * u, b.h),
+                14.0 * u,
+                text_col,
+                Align::Leading,
+            )?;
+        }
         if section == Section::Updates && has_update_badge {
             c.fill_circle(b.x + b.w - 12.0 * u, b.y + b.h * 0.5, 4.0 * u, t.accent)?;
         }
@@ -700,20 +710,21 @@ fn paint_row(
     let preview_w = if row.preview.is_empty() { 0.0 } else { 32.0 * u };
     let label_w = (b.w - 2.0 * pad - indent - val_w - preview_w - 14.0 * u).max(80.0);
     let has_sub = !row.detail.is_empty() || !row.warning.is_empty();
-    let label_y = if has_sub { b.y + 12.0 * u } else { b.y + (b.h - 18.0 * u) * 0.5 };
+    let label_y = if has_sub { b.y + 12.0 * u } else { b.y };
+    let label_h = if has_sub { 20.0 * u } else { b.h };
     let label_box = Box2::new(label_x, b.y + 4.0 * u, label_w, b.h - 8.0 * u);
     c.push_round_clip(label_box.d2d(), 2.0)?;
-    c.text(&row.label, rect(label_x, label_y, label_w, 18.0 * u), 13.5 * u, fg, Align::Leading)?;
+    c.text(&row.label, rect(label_x, label_y, label_w, label_h), 14.0 * u, fg, Align::Leading)?;
     if !row.warning.is_empty() {
         c.text(
             &row.warning,
-            rect(label_x, label_y + 20.0 * u, label_w, 16.0 * u),
+            rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u),
             12.0 * u,
             t.warning,
             Align::Leading,
         )?;
     } else if !row.detail.is_empty() {
-        c.text(&row.detail, rect(label_x, label_y + 20.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
+        c.text(&row.detail, rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
     }
     c.pop_layer();
 
@@ -765,7 +776,9 @@ fn paint_row(
                 Picker::List => {
                     let selected_label =
                         options.iter().find(|o| !o.heading && o.value == cur).map_or(cur, |o| o.label.as_str());
-                    let cb = Box2::new(val_x, cy, val_w, ch);
+                    let (tw, _) = c.gfx.measure(selected_label, 13.0 * u, Font::Ui)?;
+                    let fit_w = (tw + 42.0 * u).ceil().max((72.0 * u).ceil()).min(val_w);
+                    let cb = Box2::new(b.x + b.w - pad - fit_w, cy, fit_w, ch);
                     let target = Target::RowCombo(row.id.clone());
                     let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
                     let is_open = inp.flyout.as_ref().is_some_and(|f| f.row_id == row.id && !f.is_unit);
@@ -1465,7 +1478,13 @@ fn paint_flyout(
     let pad = (6.0 * u).round();
     let full_h = vis as f32 * item_h + 2.0 * pad;
     let menu_h = (full_h * k).max(16.0 * u);
-    let menu_w = fly.anchor.w.max(180.0 * u);
+    let mut max_opt_w = fly.anchor.w.max(160.0 * u);
+    for opt in &fly.options {
+        if let Ok((tw, _)) = c.gfx.measure(&opt.label, 13.0 * u, Font::Ui) {
+            max_opt_w = max_opt_w.max((tw + 44.0 * u).ceil());
+        }
+    }
+    let menu_w = max_opt_w.min(inp.w as f32 - 24.0 * u);
     let below_y = fly.anchor.y + fly.anchor.h + 4.0 * u;
     let my = if below_y + full_h <= inp.h as f32 - 8.0 * u {
         below_y
