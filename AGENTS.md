@@ -22,7 +22,7 @@ cargo build --profile quick
   are not built, and a change can pass locally yet fail in CI.
 - After `cargo update -p …`, read the whole `git diff Cargo.lock`: it can also move range dependencies.
 - New dependencies must pass `cargo deny check`. Native libraries are recorded in `native/versions.toml`.
-- `cargo test -p vixeeny-ui` renders every window without a display; `VIXEENY_SCREENSHOTS=<folder>` keeps the images.
+- `cargo test -p vixeeny-overlay` draws every window off-screen; `VIXEENY_SCREENSHOTS=<folder>` keeps the images.
 - The exhaustive encoder tests (every encoder, container and option value) are `#[ignore]`d: after a change to
   `vixeeny-encode`, FFmpeg or the native libraries, run them with `-- --ignored` (the CI does it for such pushes).
 - A new shortcut action is one line of the table in `crates/vixeeny-common/src/actions.rs`, one in `ActionId::ALL`, its
@@ -35,8 +35,8 @@ cargo build --profile quick
   see [docs/TRANSLATING.md](docs/TRANSLATING.md)).
 - `crates/vixeeny-capture`, `-encode`, `-audio`, `-image`, `-stitch`: capture, video and audio encoding, image formats,
   scrolling capture.
-- `crates/vixeeny-editor`: the annotation editor's pure logic. `crates/vixeeny-overlay`: native windows (zone editor,
-  side strip, notifications, recording widget). `crates/vixeeny-ui`: Slint windows. `crates/vixeeny-settings`: the
+- `crates/vixeeny-editor`: the annotation editor's pure logic. `crates/vixeeny-overlay`: every native window (zone
+  editor, side strip, notifications, recording widget, settings, What's New). `crates/vixeeny-settings`: the
   settings model without UI. `crates/vixeeny-platform`: Windows APIs. `crates/vixeeny-updater`: updates.
 - `xtask/`: native builds, release files (`dist`), crash symbolization. `native/`, `packaging/`: native libraries,
   installer, FFmpeg build.
