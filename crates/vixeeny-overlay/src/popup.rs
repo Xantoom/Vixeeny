@@ -227,7 +227,7 @@ impl Popup {
 
 impl Drop for Popup {
     fn drop(&mut self) {
-        HANDLERS.with(|h| h.borrow_mut().remove(&key(self.hwnd)));
+        let _ = HANDLERS.try_with(|h| h.borrow_mut().remove(&key(self.hwnd)));
         // SAFETY: the window was created by this thread.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
@@ -327,7 +327,7 @@ pub struct Mailbox {
 
 impl Drop for Mailbox {
     fn drop(&mut self) {
-        HANDLERS.with(|h| h.borrow_mut().remove(&key(self.hwnd)));
+        let _ = HANDLERS.try_with(|h| h.borrow_mut().remove(&key(self.hwnd)));
         // SAFETY: the window was created by this thread.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }

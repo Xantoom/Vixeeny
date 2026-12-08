@@ -140,6 +140,8 @@ enum Mail {
     Probe(Option<ProbeResult>),
     Audio(AudioDevices),
     Machine(Machine),
+    Changed(Config),
+    SectionSelected(Section),
     Close,
 }
 
@@ -275,8 +277,8 @@ impl Inner {
 
     fn notify_change(&mut self) {
         self.rebuild_rows();
-        if let Some(cb) = self.on_change.clone() {
-            cb(&self.config);
+        if let Some(tx) = &self.mail_tx {
+            tx.send(Mail::Changed(self.config.clone()));
         }
         self.update_meter();
     }
@@ -413,8 +415,8 @@ impl Inner {
                 });
             }
         }
-        if let Some(cb) = self.on_section.clone() {
-            cb(section);
+        if let Some(tx) = &self.mail_tx {
+            tx.send(Mail::SectionSelected(section));
         }
         self.update_meter();
     }
@@ -934,6 +936,22 @@ impl SettingsPanel {
                 Mail::Machine(machine) => {
                     s.env.machine = machine;
                     s.rebuild_rows();
+                }
+                Mail::Changed(config) => {
+                    let cb = s.on_change.clone();
+                    drop(s);
+                    if let Some(cb) = cb {
+                        cb(&config);
+                    }
+                    return;
+                }
+                Mail::SectionSelected(section) => {
+                    let cb = s.on_section.clone();
+                    drop(s);
+                    if let Some(cb) = cb {
+                        cb(section);
+                    }
+                    return;
                 }
                 Mail::Close => {
                     // SAFETY: closes the message loop.
