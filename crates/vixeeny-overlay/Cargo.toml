@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+png.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 vixeeny-common = { path = "../vixeeny-common" }
@@ -40,6 +41,5 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 vixeeny-image = { path = "../vixeeny-image" }
-png.workspace = true
 vixeeny-capture = { path = "../vixeeny-capture" }
 tracing-subscriber.workspace = true

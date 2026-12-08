@@ -112,6 +112,12 @@ impl Popup {
         Ok((Self::composed(gfx, hwnd, Focus::Take)?, mica))
     }
 
+    /// A frameless, resizable Windows 11 window with DirectComposition content, rounded corners, and Mica.
+    pub fn new_frameless(gfx: &Gfx, geometry: PhysicalRect, title: &str, look: crate::Look) -> Result<(Self, bool)> {
+        let (hwnd, mica) = window::create_frameless_window(wndproc, geometry, title, look)?;
+        Ok((Self::composed(gfx, hwnd, Focus::Take)?, mica))
+    }
+
     /// Client area size in physical pixels (`(width, height)`).
     pub fn client_size(&self) -> (u32, u32) {
         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;

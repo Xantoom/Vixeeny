@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native Direct2D + DirectComposition settings window.
+//! Native Direct2D + DirectComposition settings window (frameless Mica, custom caption buttons, smooth animations).
 
+mod anim;
 mod paint;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::{Lang, tr};
@@ -14,16 +16,22 @@ use vixeeny_common::ipc::ActionId;
 use vixeeny_encode::probe::ProbeResult;
 use vixeeny_platform::PhysicalRect;
 use vixeeny_settings::machine::Overview;
-use vixeeny_settings::{Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, rows, search};
-use windows::Win32::Foundation::LRESULT;
+use vixeeny_settings::{
+    Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, rows, search, video_problems,
+};
+use windows::Win32::Foundation::{LRESULT, POINT};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    KillTimer, PostQuitMessage, SetTimer, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    IsZoomed, KillTimer, MINMAXINFO, PostQuitMessage, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetTimer, ShowWindow,
+    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::Result;
 
@@ -31,11 +39,14 @@ use crate::controls::{Box2, NoteLine};
 use crate::gfx::Gfx;
 use crate::popup::{self, Mailbox, Popup, Sender, WM_MOUSELEAVE};
 use crate::theme::{Look, Theme};
-use crate::window::{Capture, Pointer};
+use crate::window::Pointer;
 
+use self::anim::{Animator, Ease};
 use self::paint::{Flyout, Hit, PaintInput, Target};
 
 const SAVE_TIMER_ID: usize = 1;
+const ANIM_TIMER_ID: usize = 2;
+const LOGO_PNG: &[u8] = include_bytes!("../../../../packaging/icons/vixeeny-128.png");
 
 /// One line of the about page.
 #[derive(Debug, Clone, Default)]
@@ -84,7 +95,7 @@ pub fn shortcut_label(raw: &str, _lang: Lang) -> String {
             "Shift" => "SHIFT".to_owned(),
             "Alt" => "ALT".to_owned(),
             "Super" | "Meta" | "Win" => "WIN".to_owned(),
-            "PrintScreen" => "PRINTSCREEN".to_owned(),
+            "PrintScreen" => "PRINT SCREEN".to_owned(),
             "Space" => "SPACE".to_owned(),
             s if s.starts_with("Key") && s.len() == 4 => s[3..].to_ascii_uppercase(),
             s if s.starts_with("Digit") && s.len() == 6 => s[5..].to_owned(),
@@ -140,7 +151,7 @@ enum Mail {
     Probe(Option<ProbeResult>),
     Audio(AudioDevices),
     Machine(Machine),
-    Changed(Config),
+    Changed(Box<Config>),
     SectionSelected(Section),
     Close,
 }
@@ -188,11 +199,27 @@ type MeterCb = Rc<dyn Fn(Option<String>)>;
 type RecordingCb = Rc<dyn Fn(bool)>;
 type SaveTimerCb = Rc<dyn Fn()>;
 
+fn decode_logo(gfx: &Gfx) -> Option<ID2D1Bitmap1> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => bytes.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        _ => return None,
+    };
+    gfx.rgba_bitmap(info.width, info.height, &rgba).ok()
+}
+
 struct Inner {
     gfx: Rc<Gfx>,
     popup: Popup,
     surface: Option<IDCompositionSurface>,
     surface_size: (u32, u32),
+    logo: Option<ID2D1Bitmap1>,
     look: Look,
     mica_avail: bool,
     active: bool,
@@ -204,6 +231,11 @@ struct Inner {
     section: Section,
     rows_cache: Vec<Row>,
     overview: Overview,
+    notice: String,
+    page_changed: bool,
+    confirming: u8,
+    anim: Animator,
+    anim_timer_on: bool,
     search_query: String,
     search_focused: bool,
     search_caret: usize,
@@ -214,10 +246,11 @@ struct Inner {
     flyout_hits: Vec<Hit>,
     hover: Option<Target>,
     pressed: Option<Target>,
+    pointer: (f32, f32),
     dragging_slider: Option<(String, Box2, i64, i64, i64)>,
     focused_text: Option<(String, String, usize)>,
     flyout: Option<Flyout>,
-    recording_shortcut: Option<ActionId>,
+    recording_shortcut: Option<(ActionId, usize)>,
     held_chord: String,
     taken_shortcuts: HashSet<String>,
     mic_level: f32,
@@ -247,6 +280,19 @@ impl Inner {
         Theme::with_mica(self.look, self.mica_avail && self.active)
     }
 
+    fn sync_anim_timer(&mut self, now: Instant) {
+        let active = self.anim.is_active(now);
+        if active && !self.anim_timer_on {
+            self.anim_timer_on = true;
+            // SAFETY: live window of this thread; 8 ms paces up to 120 Hz while animating, stopped when idle.
+            unsafe { SetTimer(Some(self.popup.hwnd), ANIM_TIMER_ID, 8, None) };
+        } else if !active && self.anim_timer_on {
+            self.anim_timer_on = false;
+            // SAFETY: live window of this thread.
+            let _ = unsafe { KillTimer(Some(self.popup.hwnd), ANIM_TIMER_ID) };
+        }
+    }
+
     fn rebuild_rows(&mut self) {
         self.env.lang = self.lang();
         self.env.auto_lang = Lang::resolve("auto", self.locale.as_deref());
@@ -258,6 +304,22 @@ impl Inner {
         if self.section == Section::General {
             self.overview = vixeeny_settings::machine::overview(&self.env);
         }
+        let source = self.env.machine.screens.first().map_or((1920, 1080), |s| (s.width.max(1), s.height.max(1)));
+        self.notice = if self.section == Section::Recording {
+            video_problems(&self.config, source, self.env.lang).join(" · ")
+        } else {
+            String::new()
+        };
+        let defaults = Config::default();
+        self.page_changed = match self.section {
+            Section::About => false,
+            Section::Shortcuts => self.config.hotkeys != defaults.hotkeys,
+            _ => self.rows_cache.iter().any(|r| {
+                r.enabled()
+                    && !matches!(r.kind, Kind::Button | Kind::Expander | Kind::Header | Kind::Info)
+                    && r.value(&self.config) != r.value(&defaults)
+            }),
+        };
         if !self.search_query.trim().is_empty() {
             self.search_hits = search(&self.search_query, &self.env, &self.config);
         } else {
@@ -270,6 +332,7 @@ impl Inner {
             return;
         }
         self.look = look;
+        self.anim.enabled = look.animations;
         let id = vixeeny_platform::WindowId(self.popup.hwnd.0 as usize as u64);
         let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
         self.mica_avail = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
@@ -278,7 +341,7 @@ impl Inner {
     fn notify_change(&mut self) {
         self.rebuild_rows();
         if let Some(tx) = &self.mail_tx {
-            tx.send(Mail::Changed(self.config.clone()));
+            tx.send(Mail::Changed(Box::new(self.config.clone())));
         }
         self.update_meter();
     }
@@ -301,14 +364,14 @@ impl Inner {
         }
     }
 
-    fn set_recording(&mut self, action: Option<ActionId>) {
-        if self.recording_shortcut == action {
+    fn set_recording(&mut self, slot: Option<(ActionId, usize)>) {
+        if self.recording_shortcut == slot {
             return;
         }
         let was = self.recording_shortcut.is_some();
-        self.recording_shortcut = action;
+        self.recording_shortcut = slot;
         self.held_chord.clear();
-        let now = action.is_some();
+        let now = slot.is_some();
         if was != now
             && let Some(cb) = self.on_recording.clone()
         {
@@ -327,6 +390,27 @@ impl Inner {
         }
     }
 
+    fn reset_current_page(&mut self) {
+        let defaults = Config::default();
+        if self.section == Section::Shortcuts {
+            self.config.hotkeys = defaults.hotkeys;
+            self.notify_change();
+            return;
+        }
+        let mut changed = false;
+        for row in &self.rows_cache {
+            if row.enabled() && !matches!(row.kind, Kind::Button | Kind::Expander | Kind::Header | Kind::Info) {
+                let def = row.value(&defaults);
+                if row.value(&self.config) != def && row.apply(&mut self.config, def).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.notify_change();
+        }
+    }
+
     fn paint(&mut self) -> Result<()> {
         let (w, h) = self.popup.client_size();
         if self.surface_size != (w, h) || self.surface.is_none() {
@@ -339,6 +423,9 @@ impl Inner {
         let Some(surface) = self.surface.as_ref() else {
             return Ok(());
         };
+        // SAFETY: plain query on a live window.
+        let zoomed = unsafe { IsZoomed(self.popup.hwnd).as_bool() };
+        let now = Instant::now();
         let inp = PaintInput {
             w,
             h,
@@ -346,10 +433,15 @@ impl Inner {
             t: self.theme(),
             lang: self.lang(),
             version: &self.version,
+            zoomed,
+            logo: self.logo.as_ref(),
             section: self.section,
             config: &self.config,
             rows: &self.rows_cache,
             overview: &self.overview,
+            notice: &self.notice,
+            page_changed: self.page_changed,
+            confirming: self.confirming,
             search_query: &self.search_query,
             search_focused: self.search_focused,
             search_caret: self.search_caret,
@@ -357,6 +449,7 @@ impl Inner {
             scroll_y: self.scroll_y,
             hover: &self.hover,
             pressed: &self.pressed,
+            pointer: self.pointer,
             focused_text: &self.focused_text,
             flyout: &self.flyout,
             recording_shortcut: self.recording_shortcut,
@@ -367,10 +460,12 @@ impl Inner {
             notes_open: self.notes_open,
             about_lines: &self.about_lines,
             extra: &self.extra,
+            now,
         };
         let mut out = None;
+        let anim = &mut self.anim;
         self.gfx.draw(surface, w, h, |c| {
-            out = Some(paint::paint(c, &inp)?);
+            out = Some(paint::paint(c, &inp, anim)?);
             Ok(())
         })?;
         if let Some(out) = out {
@@ -379,12 +474,13 @@ impl Inner {
             self.max_scroll = (out.content_h - out.view_h).max(0.0);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         }
+        self.sync_anim_timer(now);
         // SAFETY: live DirectComposition device.
         unsafe { self.gfx.dcomp.Commit() }
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Target> {
-        if self.flyout.is_some() {
+        if self.confirming != 0 || self.flyout.is_some() {
             for h in self.flyout_hits.iter().rev() {
                 if h.rect.contains(x, y) {
                     return Some(h.target.clone());
@@ -404,6 +500,9 @@ impl Inner {
         self.commit_text_edit();
         self.set_recording(None);
         self.flyout = None;
+        if self.section != section {
+            self.anim.kick("page:rise", 8.0, 0.0, 260, Ease::Page, Instant::now());
+        }
         self.section = section;
         self.scroll_y = 0.0;
         self.rebuild_rows();
@@ -444,10 +543,48 @@ impl Inner {
         if !matches!(target, Target::SearchBox) {
             self.search_focused = false;
         }
-        if !matches!(target, Target::ShortcutRecord(_)) {
+        if !matches!(target, Target::ShortcutRecord(_, _) | Target::ShortcutAdd(_)) {
             self.set_recording(None);
         }
         match target {
+            Target::CapMin => {
+                // SAFETY: live window of this thread.
+                let _ = unsafe { ShowWindow(self.popup.hwnd, SW_MINIMIZE) };
+            }
+            Target::CapMax => {
+                // SAFETY: live window of this thread.
+                unsafe {
+                    let cmd = if IsZoomed(self.popup.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+                    let _ = ShowWindow(self.popup.hwnd, cmd);
+                }
+            }
+            Target::CapClose => {
+                self.commit_text_edit();
+                self.set_recording(None);
+                // SAFETY: terminates this thread's message loop.
+                unsafe { PostQuitMessage(0) };
+            }
+            Target::ResetPage => {
+                self.confirming = 1;
+                self.anim.kick("modal:open", 0.0, 1.0, 180, Ease::Standard, Instant::now());
+            }
+            Target::ResetAll => {
+                self.confirming = 2;
+                self.anim.kick("modal:open", 0.0, 1.0, 180, Ease::Standard, Instant::now());
+            }
+            Target::ModalCancel | Target::ModalBackdrop => {
+                self.confirming = 0;
+            }
+            Target::ModalConfirm => {
+                let kind = self.confirming;
+                self.confirming = 0;
+                if kind == 1 {
+                    self.reset_current_page();
+                } else if kind == 2 {
+                    self.config = Config::default();
+                    self.notify_change();
+                }
+            }
             Target::Nav(sec) => {
                 self.search_query.clear();
                 self.search_hits.clear();
@@ -493,6 +630,7 @@ impl Inner {
                         selected: cur,
                         scroll: 0,
                     });
+                    self.anim.kick("flyout:open", 0.0, 1.0, 180, Ease::Standard, Instant::now());
                 }
             }
             Target::RowUnitCombo(id) => {
@@ -513,6 +651,7 @@ impl Inner {
                         selected: cur,
                         scroll: 0,
                     });
+                    self.anim.kick("flyout:open", 0.0, 1.0, 180, Ease::Standard, Instant::now());
                 }
             }
             Target::FlyoutItem(idx) => {
@@ -570,12 +709,7 @@ impl Inner {
                 }
                 self.rebuild_rows();
             }
-            Target::RowButton(id) => {
-                if let Some(cb) = self.on_page_action.clone() {
-                    cb(self.section, &id, "");
-                }
-            }
-            Target::RowPreview(id) => {
+            Target::RowButton(id) | Target::RowPreview(id) => {
                 if let Some(cb) = self.on_page_action.clone() {
                     cb(self.section, &id, "");
                 }
@@ -587,18 +721,14 @@ impl Inner {
                     self.notify_change();
                 }
             }
-            Target::ShortcutRecord(action) => {
-                self.set_recording(Some(action));
+            Target::ShortcutRecord(action, slot) => {
+                self.set_recording(Some((action, slot)));
             }
-            Target::ShortcutReset(action) => {
-                let default = Config::default()
-                    .hotkeys
-                    .bindings()
-                    .into_iter()
-                    .find(|(a, _)| *a == action)
-                    .and_then(|(_, keys)| keys.first().cloned())
-                    .unwrap_or_default();
-                if vixeeny_settings::shortcuts::set(&mut self.config, action, 0, &default).is_ok() {
+            Target::ShortcutAdd(action) => {
+                self.set_recording(Some((action, 1)));
+            }
+            Target::ShortcutClear(action, slot) => {
+                if vixeeny_settings::shortcuts::set(&mut self.config, action, slot, "").is_ok() {
                     self.notify_change();
                 }
             }
@@ -644,14 +774,21 @@ impl Inner {
     }
 
     fn handle_keydown(&mut self, vk: u16) -> bool {
-        if let Some(action) = self.recording_shortcut {
+        if self.confirming != 0 {
+            if vk == VK_ESCAPE.0 {
+                self.confirming = 0;
+                return true;
+            }
+            return false;
+        }
+        if let Some((action, slot)) = self.recording_shortcut {
             if vk == VK_ESCAPE.0 {
                 self.set_recording(None);
                 return true;
             }
             if vk == VK_BACK.0 || vk == VK_DELETE.0 {
                 self.set_recording(None);
-                if vixeeny_settings::shortcuts::set(&mut self.config, action, 0, "").is_ok() {
+                if vixeeny_settings::shortcuts::set(&mut self.config, action, slot, "").is_ok() {
                     self.notify_change();
                 }
                 return true;
@@ -670,11 +807,10 @@ impl Inner {
                 parts.push(key_name);
                 let combo = parts.join("+");
                 self.set_recording(None);
-                if vixeeny_settings::shortcuts::set(&mut self.config, action, 0, &combo).is_ok() {
+                if vixeeny_settings::shortcuts::set(&mut self.config, action, slot, &combo).is_ok() {
                     self.notify_change();
                 }
             } else {
-                // Modifier held: show live preview.
                 let mut parts = Vec::new();
                 if key_down(VK_CONTROL.0) {
                     parts.push("Ctrl");
@@ -853,15 +989,15 @@ pub struct SettingsPanel {
 impl SettingsPanel {
     pub fn new(config: Config, locale: Option<String>, version: &str, look: Look) -> Result<Self> {
         let gfx = Gfx::shared()?;
+        let logo = decode_logo(&gfx);
         let monitors = vixeeny_platform::monitors().unwrap_or_default();
         let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
         let scale = primary.map_or(1.0, |m| m.scale_factor() as f32).max(1.0);
-        let (w, h) = ((960.0 * scale).round() as u32, (680.0 * scale).round() as u32);
+        let (w, h) = ((1040.0 * scale).round() as u32, (760.0 * scale).round() as u32);
         let (x, y) = primary.map_or((100, 80), |m| {
             (m.rect.x + (m.rect.width as i32 - w as i32) / 2, m.rect.y + (m.rect.height as i32 - h as i32) / 2)
         });
-        let (popup, mica_avail) =
-            Popup::new_titled(&gfx, PhysicalRect::new(x, y, w, h), "Vixeeny", false, Capture::Shown, look)?;
+        let (popup, mica_avail) = Popup::new_frameless(&gfx, PhysicalRect::new(x, y, w, h), "Vixeeny", look)?;
         let lang = Lang::resolve(&config.general.language, locale.as_deref());
         let auto_lang = Lang::resolve("auto", locale.as_deref());
         let mut env = Env::new(lang, version);
@@ -872,6 +1008,7 @@ impl SettingsPanel {
             popup,
             surface: None,
             surface_size: (0, 0),
+            logo,
             look,
             mica_avail,
             active: true,
@@ -883,6 +1020,11 @@ impl SettingsPanel {
             section: Section::General,
             rows_cache: Vec::new(),
             overview: Overview::default(),
+            notice: String::new(),
+            page_changed: false,
+            confirming: 0,
+            anim: Animator::new(look.animations),
+            anim_timer_on: false,
             search_query: String::new(),
             search_focused: false,
             search_caret: 0,
@@ -893,6 +1035,7 @@ impl SettingsPanel {
             flyout_hits: Vec::new(),
             hover: None,
             pressed: None,
+            pointer: (-1.0, -1.0),
             dragging_slider: None,
             focused_text: None,
             flyout: None,
@@ -901,7 +1044,7 @@ impl SettingsPanel {
             taken_shortcuts: HashSet::new(),
             mic_level: 0.0,
             update: UpdateView::default(),
-            notes_open: false,
+            notes_open: true,
             about_lines: Vec::new(),
             extra: String::new(),
             on_change: None,
@@ -1100,10 +1243,67 @@ impl SettingsPanel {
             let mut s = self.inner.borrow_mut();
             let st = Rc::clone(&self.inner);
             s.popup.on_message(move |msg, wparam, lparam| {
+                if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+                    // Remove the default non-client title bar while keeping Windows 11 rounded corners and Snap Assist.
+                    return Some(LRESULT(0));
+                }
                 let Ok(mut s) = st.try_borrow_mut() else {
                     return None;
                 };
                 match msg {
+                    WM_GETMINMAXINFO => {
+                        let mmi = lparam.0 as *mut MINMAXINFO;
+                        if !mmi.is_null() {
+                            let u = s.scale;
+                            // SAFETY: `lparam` is a valid `MINMAXINFO` pointer from Windows.
+                            unsafe {
+                                (*mmi).ptMinTrackSize.x = (960.0 * u).round() as i32;
+                                (*mmi).ptMinTrackSize.y = (640.0 * u).round() as i32;
+                            }
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_NCHITTEST => {
+                        let (w, h) = s.popup.client_size();
+                        let u = s.scale;
+                        let mut pt = POINT {
+                            x: (lparam.0 & 0xffff) as u16 as i16 as i32,
+                            y: ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32,
+                        };
+                        // SAFETY: converts screen coordinates to client coordinates for our live HWND.
+                        let _ = unsafe { ScreenToClient(s.popup.hwnd, &mut pt) };
+                        let (x, y) = (pt.x as f32, pt.y as f32);
+                        let (wf, hf) = (w as f32, h as f32);
+                        // SAFETY: plain query.
+                        let zoomed = unsafe { IsZoomed(s.popup.hwnd).as_bool() };
+                        if !zoomed {
+                            let edge = (6.0 * u).round();
+                            let left = x < edge;
+                            let right = x >= wf - edge;
+                            let top = y < edge;
+                            let bottom = y >= hf - edge;
+                            let hit = match (left, right, top, bottom) {
+                                (true, _, true, _) => Some(HTTOPLEFT),
+                                (_, true, true, _) => Some(HTTOPRIGHT),
+                                (true, _, _, true) => Some(HTBOTTOMLEFT),
+                                (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                                (true, _, _, _) => Some(HTLEFT),
+                                (_, true, _, _) => Some(HTRIGHT),
+                                (_, _, true, _) => Some(HTTOP),
+                                (_, _, _, true) => Some(HTBOTTOM),
+                                _ => None,
+                            };
+                            if let Some(code) = hit {
+                                return Some(LRESULT(code as isize));
+                            }
+                        }
+                        // Top 44px drag strip (excluding the 3×46px caption buttons on the right).
+                        let cap_w = (3.0 * 46.0 * u).round();
+                        if y < (44.0 * u).round() && x < wf - cap_w && s.confirming == 0 && s.flyout.is_none() {
+                            return Some(LRESULT(HTCAPTION as isize));
+                        }
+                        Some(LRESULT(HTCLIENT as isize))
+                    }
                     WM_SIZE => {
                         let _ = s.paint();
                         Some(LRESULT(0))
@@ -1125,7 +1325,14 @@ impl SettingsPanel {
                         }
                         Some(LRESULT(0))
                     }
+                    WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+                        let _ = s.paint();
+                        Some(LRESULT(0))
+                    }
                     WM_MOUSEWHEEL => {
+                        if s.confirming != 0 {
+                            return Some(LRESULT(0));
+                        }
                         let delta = (wparam.0 >> 16) as u16 as i16 as f32;
                         if let Some(fly) = s.flyout.as_mut() {
                             if delta < 0.0 {
@@ -1147,6 +1354,7 @@ impl SettingsPanel {
                     WM_MOUSEMOVE => {
                         s.popup.track_leave();
                         let (x, y) = popup::point(lparam);
+                        s.pointer = (x, y);
                         if s.dragging_slider.is_some() {
                             s.update_slider_at(x);
                             let _ = s.paint();
@@ -1155,11 +1363,12 @@ impl SettingsPanel {
                         let hit = s.hit_at(x, y);
                         if s.hover != hit {
                             s.hover = hit;
-                            let _ = s.paint();
                         }
+                        let _ = s.paint();
                         Some(LRESULT(0))
                     }
                     WM_MOUSELEAVE => {
+                        s.pointer = (-1.0, -1.0);
                         if s.hover.is_some() && s.dragging_slider.is_none() {
                             s.hover = None;
                             let _ = s.paint();
@@ -1167,13 +1376,18 @@ impl SettingsPanel {
                         Some(LRESULT(0))
                     }
                     WM_SETCURSOR => {
+                        // Let Windows draw resize arrows on the non-client edges (`HTLEFT`, `HTBOTTOMRIGHT`, etc.).
+                        let hit_code = (lparam.0 & 0xffff) as u32;
+                        if hit_code != HTCLIENT {
+                            return None;
+                        }
                         let p = if s.hover.is_some() { Pointer::Hand } else { Pointer::Arrow };
                         popup::set_pointer(p);
                         Some(LRESULT(1))
                     }
                     WM_LBUTTONDOWN => {
                         let (x, y) = popup::point(lparam);
-                        if s.flyout.is_some() {
+                        if s.confirming != 0 || s.flyout.is_some() {
                             if let Some(h) = s.flyout_hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned() {
                                 s.pressed = Some(h.target);
                             } else {
@@ -1206,7 +1420,7 @@ impl SettingsPanel {
                             return Some(LRESULT(0));
                         }
                         let was = s.pressed.clone();
-                        let found = if s.flyout.is_some() {
+                        let found = if s.confirming != 0 || s.flyout.is_some() {
                             s.flyout_hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned()
                         } else {
                             s.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned()
@@ -1247,7 +1461,24 @@ impl SettingsPanel {
             s.paint()?;
         }
         let gfx = Rc::clone(&self.inner.borrow().gfx);
-        // Show outside `borrow_mut`: `ShowWindow` / `SetFocus` synchronously dispatch `WM_ACTIVATE` and `WM_SIZE`.
+        // Trigger `WM_NCCALCSIZE` once before showing so the client area fills the entire frameless window.
+        let hwnd = self.inner.borrow().popup.hwnd;
+        // SAFETY: plain frame-change notification on our live window.
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        self.inner.borrow_mut().paint()?;
         self.inner.borrow().popup.show(&gfx)?;
         popup::pump_while(|| true);
         Ok(())

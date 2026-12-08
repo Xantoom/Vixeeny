@@ -230,6 +230,39 @@ pub fn create_titled_window(
     Ok((hwnd, mica))
 }
 
+/// A frameless, resizable Windows 10/11 window backed by DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) with native
+/// Windows 11 rounded corners, Mica backdrop, Snap Assist, and custom-drawn title bar (`WM_NCCALCSIZE` handled by the
+/// caller).
+pub fn create_frameless_window(
+    proc: WndProc,
+    rect: PhysicalRect,
+    title: &str,
+    look: crate::Look,
+) -> Result<(HWND, bool)> {
+    use windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_CAPTION, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    };
+    if !register(POPUP_CLASS, proc, &POPUP_DONE) {
+        return Err(windows::core::Error::from_thread());
+    }
+    let title = windows::core::HSTRING::from(title);
+    let style = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+    let hwnd =
+        new_window(POPUP_CLASS, WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, style, PCWSTR(title.as_ptr()), rect)?;
+    let id = vixeeny_platform::WindowId(hwnd.0 as usize as u64);
+    vixeeny_platform::set_exe_icon(id);
+    let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
+    let mica = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
+    // DWMWCP_ROUND (2).
+    let round = 2_i32;
+    // SAFETY: plain attribute on the window just created.
+    let _ = unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size_of::<i32>() as u32)
+    };
+    Ok((hwnd, mica))
+}
+
 /// A message-only window, for the messages other threads post.
 pub fn create_message_window(proc: WndProc) -> Result<HWND> {
     if !register(POPUP_CLASS, proc, &POPUP_DONE) {

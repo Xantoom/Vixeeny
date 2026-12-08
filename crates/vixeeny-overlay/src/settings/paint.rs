@@ -1,32 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Direct2D + DirectWrite layout and painting for the native Settings window.
+//! Direct2D + DirectWrite layout and painting for the native Settings window, matching the Vixeeny design system 1:1
+//! (frameless Mica title bar, sidebar, grouped cards, multi-slot shortcuts, about page, reset modal, tooltips, and
+//! smooth cubic-bezier animations).
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::{Key, Lang, tr};
 use vixeeny_common::ipc::ActionId;
 use vixeeny_settings::machine::{Overview, Tile, TileKind};
 use vixeeny_settings::{Found, Kind, Opt, Picker, Row, Section, Value};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::Result;
 
 use crate::controls::{
     Box2, ButtonProps, ButtonStyle, ControlState, ScrollMetrics, TextBoxProps, measure_button, measure_notes,
-    paint_button, paint_card, paint_combo_box, paint_notes, paint_progress_bar, paint_scrollbar, paint_slider,
-    paint_text_box, paint_toggle,
+    paint_button, paint_button_danger, paint_card, paint_combo_box, paint_notes, paint_progress_bar, paint_scrollbar,
+    paint_slider, paint_text_box, paint_toggle_anim,
 };
-use crate::gfx::{Align, Canvas, rect};
+use crate::gfx::{Align, Canvas, Font, rect};
 use crate::theme::{Rgba, Theme};
 
+use super::anim::{Animator, Ease, lerp_rgba};
 use super::{Line, UpdateStage, UpdateView, action_label, shortcut_label};
 
 /// Interactive target produced during layout for hit-testing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Target {
+    CapMin,
+    CapMax,
+    CapClose,
     Nav(Section),
     SearchBox,
     SearchClear,
     SearchHit(Section),
+    ResetPage,
+    ResetAll,
+    ModalCancel,
+    ModalConfirm,
+    ModalBackdrop,
     RowToggle(String),
     RowCombo(String),
     RowUnitCombo(String),
@@ -43,8 +56,9 @@ pub(super) enum Target {
     RowCorner(String, String),
     RowSwatch(String, String),
     FlyoutItem(usize),
-    ShortcutRecord(ActionId),
-    ShortcutReset(ActionId),
+    ShortcutRecord(ActionId, usize),
+    ShortcutClear(ActionId, usize),
+    ShortcutAdd(ActionId),
     UpdateAction,
     UpdateNotesToggle,
     AboutAction(&'static str),
@@ -77,10 +91,15 @@ pub(super) struct PaintInput<'a> {
     pub t: Theme,
     pub lang: Lang,
     pub version: &'a str,
+    pub zoomed: bool,
+    pub logo: Option<&'a ID2D1Bitmap1>,
     pub section: Section,
     pub config: &'a Config,
     pub rows: &'a [Row],
     pub overview: &'a Overview,
+    pub notice: &'a str,
+    pub page_changed: bool,
+    pub confirming: u8,
     pub search_query: &'a str,
     pub search_focused: bool,
     pub search_caret: usize,
@@ -88,9 +107,10 @@ pub(super) struct PaintInput<'a> {
     pub scroll_y: f32,
     pub hover: &'a Option<Target>,
     pub pressed: &'a Option<Target>,
+    pub pointer: (f32, f32),
     pub focused_text: &'a Option<(String, String, usize)>,
     pub flyout: &'a Option<Flyout>,
-    pub recording_shortcut: Option<ActionId>,
+    pub recording_shortcut: Option<(ActionId, usize)>,
     pub held_chord: &'a str,
     pub taken_shortcuts: &'a HashSet<String>,
     pub mic_level: f32,
@@ -98,6 +118,7 @@ pub(super) struct PaintInput<'a> {
     pub notes_open: bool,
     pub about_lines: &'a [Line],
     pub extra: &'a str,
+    pub now: Instant,
 }
 
 /// Output of a frame paint: hit targets and content height for scrolling.
@@ -116,7 +137,7 @@ fn section_icon(s: Section) -> &'static str {
         Section::Replay => crate::icons::HISTORY,
         Section::Shortcuts => crate::icons::KEYBOARD,
         Section::Overlay => crate::icons::LAYER,
-        Section::Notifications => crate::icons::SPARKLE,
+        Section::Notifications => crate::icons::ALERT,
         Section::Updates => crate::icons::DOWNLOAD,
         Section::About => crate::icons::INFO,
     }
@@ -134,42 +155,80 @@ fn ctrl_state(target: &Target, hover: &Option<Target>, pressed: &Option<Target>,
     }
 }
 
-pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>) -> Result<PaintOutput> {
+pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -> Result<PaintOutput> {
     let u = inp.u;
     let t = &inp.t;
     let wf = inp.w as f32;
     let hf = inp.h as f32;
-    let mut hits = Vec::with_capacity(64);
+    let mut hits = Vec::with_capacity(80);
     let mut flyout_hits = Vec::new();
+    let mut tooltip: Option<(Box2, String)> = None;
 
     // Window background (Mica veil or opaque).
     c.fill_rect(rect(0.0, 0.0, wf, hf), t.bg)?;
 
-    // Left sidebar.
-    let sidebar_w = (224.0 * u).round().min(wf * 0.35);
-    c.fill_rect(rect(sidebar_w, 0.0, 1.0, hf), t.divider)?;
-    paint_sidebar(c, inp, sidebar_w, &mut hits)?;
+    // Left sidebar (220 logical px, no vertical divider line — matches reference screenshot).
+    let sidebar_w = (220.0 * u).round().min(wf * 0.35);
+    paint_sidebar(c, inp, anim, sidebar_w, &mut hits)?;
 
-    // Right content viewport.
-    let content_x = sidebar_w + 1.0;
-    let content_w = (wf - content_x).max(200.0);
-    let view_box = Box2::new(content_x, 0.0, content_w, hf);
-    let pad = (24.0 * u).round();
-    let col_w = (content_w - 2.0 * pad - 12.0 * u).min(700.0 * u).max(260.0 * u);
-    let col_x = content_x + pad;
+    // Custom frameless caption buttons at top-right (3 × 46×36 logical px).
+    paint_caption_buttons(c, inp, anim, wf, &mut hits)?;
+
+    // Right page area.
+    let page_x = sidebar_w;
+    let page_w = (wf - page_x).max(200.0);
+    let col_w = (page_w - 56.0 * u).min(1000.0 * u).max(280.0 * u);
+    let col_x = page_x + (24.0 * u).round();
+    let top = (52.0 * u).round();
+    let tab_h = (38.0 * u).round();
+    let page_y_off = anim.get("page:rise", 0.0, inp.now) * u;
+
+    // Page title aligned with search box baseline + Reset page button.
+    let title_str = if !inp.search_query.trim().is_empty() {
+        tr(Key::UiSearchTitle, inp.lang)
+    } else {
+        tr(inp.section.title(), inp.lang)
+    };
+    let title_y = top - (24.0 - 14.0) * 0.41 * u + page_y_off;
+    let tp = c.gfx.paragraph(title_str, 24.0 * u, true, (col_w - 44.0 * u).max(80.0))?;
+    c.text_layout(&tp.layout, col_x, title_y + ((tab_h - 2.0 * u) - tp.height) * 0.5, t.text)?;
+
+    // Reset page icon button (right end of title line, hidden on About and Search).
+    if inp.section != Section::About && inp.search_query.trim().is_empty() {
+        let rsz = (32.0 * u).round();
+        let rb = Box2::new(col_x + col_w - rsz, title_y + ((tab_h - 2.0 * u) - rsz) * 0.5, rsz, rsz);
+        let rt = Target::ResetPage;
+        let st = ctrl_state(&rt, inp.hover, inp.pressed, inp.page_changed);
+        if st == ControlState::Hover {
+            c.fill_round(rb.d2d(), 6.0 * u, t.subtle_hover)?;
+        } else if st == ControlState::Pressed {
+            c.fill_round(rb.d2d(), 6.0 * u, t.subtle_pressed)?;
+        }
+        let fg = if inp.page_changed { t.text_2 } else { t.text_off };
+        c.icon(crate::icons::ARROW_RESET, rb.x + 8.0 * u, rb.y + 8.0 * u, 16.0 * u, fg)?;
+        if inp.page_changed {
+            hits.push(Hit { rect: rb, target: rt, slider_range: None });
+            if rb.contains(inp.pointer.0, inp.pointer.1) {
+                tooltip = Some((rb, tr(Key::UiReset, inp.lang).to_owned()));
+            }
+        }
+    }
+
+    // Scrollable body below title.
+    let body_top = top + tab_h + (20.0 * u).round();
+    let view_h = (hf - body_top).max(60.0);
+    let view_box = Box2::new(page_x, body_top, page_w, view_h);
 
     c.push_round_clip(view_box.d2d(), 0.0)?;
-    let mut y = pad - inp.scroll_y;
+    let mut y = body_top + page_y_off - inp.scroll_y;
 
     if !inp.search_query.trim().is_empty() {
         y = paint_search_results(c, inp, col_x, y, col_w, &mut hits)?;
     } else {
-        // Section title.
-        let title = tr(inp.section.title(), inp.lang);
-        let tp = c.gfx.paragraph(title, 22.0 * u, true, col_w)?;
-        c.text_layout(&tp.layout, col_x, y, t.text)?;
-        y += tp.height + 20.0 * u;
-
+        if !inp.notice.is_empty() {
+            y = paint_info_bar(c, t, u, col_x, y, col_w, inp.notice)?;
+            y += 16.0 * u;
+        }
         match inp.section {
             Section::Shortcuts => {
                 y = paint_shortcuts(c, inp, col_x, y, col_w, &mut hits)?;
@@ -178,9 +237,13 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>) -> Result<PaintOutput>
                 y = paint_about(c, inp, col_x, y, col_w, &mut hits)?;
             }
             Section::Updates => {
-                y = paint_update_card(c, inp, col_x, y, col_w, &mut hits)?;
-                y += 16.0 * u;
-                y = paint_rows(c, inp, col_x, y, col_w, &mut hits)?;
+                y = paint_update_card(c, inp, anim, col_x, y, col_w, &mut hits)?;
+                y += 20.0 * u;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tooltip)?;
+                if !inp.update.notes.is_empty() {
+                    y += 20.0 * u;
+                    y = paint_notes_fold(c, inp, anim, col_x, y, col_w, &mut hits)?;
+                }
             }
             Section::General => {
                 if !inp.overview.system.is_empty()
@@ -189,72 +252,155 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>) -> Result<PaintOutput>
                     || !inp.overview.disks.is_empty()
                 {
                     y = paint_overview(c, inp, col_x, y, col_w)?;
-                    y += 16.0 * u;
+                    y += 20.0 * u;
                 }
-                y = paint_rows(c, inp, col_x, y, col_w, &mut hits)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tooltip)?;
+                y += 24.0 * u;
+                y = paint_reset_all_card(c, inp, col_x, y, col_w, &mut hits)?;
             }
             _ => {
-                y = paint_rows(c, inp, col_x, y, col_w, &mut hits)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tooltip)?;
             }
         }
     }
 
-    let content_h = (y + inp.scroll_y + 32.0 * u).max(hf);
+    let content_h = (y - body_top + inp.scroll_y + 32.0 * u).max(view_h);
     c.pop_layer();
 
     paint_scrollbar(
         c,
         t,
         u,
-        Box2::new(wf - 10.0 * u, 6.0 * u, 8.0 * u, (hf - 12.0 * u).max(10.0)),
-        ScrollMetrics { scroll_y: inp.scroll_y, view_h: hf, content_h, hover: false },
+        Box2::new(wf - 10.0 * u, body_top + 4.0 * u, 8.0 * u, (view_h - 8.0 * u).max(10.0)),
+        ScrollMetrics { scroll_y: inp.scroll_y, view_h, content_h, hover: false },
     )?;
 
-    // Floating dropdown flyout menu on top of everything.
+    // Floating dropdown flyout menu with smooth open animation.
     if let Some(fly) = inp.flyout {
-        paint_flyout(c, inp, fly, &mut flyout_hits)?;
+        paint_flyout(c, inp, anim, fly, &mut flyout_hits)?;
     }
 
-    Ok(PaintOutput { hits, flyout_hits, content_h, view_h: hf })
+    // Confirmation modal overlay (reset page / reset all).
+    if inp.confirming != 0 {
+        paint_confirm_modal(c, inp, anim, wf, hf, &mut flyout_hits)?;
+    }
+
+    // Floating tooltip (`TipLayer`) above everything.
+    if inp.flyout.is_none()
+        && inp.confirming == 0
+        && let Some((anchor, text)) = tooltip
+    {
+        paint_tooltip(c, t, u, anchor, &text, wf, hf)?;
+    }
+
+    Ok(PaintOutput { hits, flyout_hits, content_h, view_h })
 }
 
-fn paint_sidebar(c: &Canvas<'_>, inp: &PaintInput<'_>, sidebar_w: f32, hits: &mut Vec<Hit>) -> Result<()> {
+fn paint_caption_buttons(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    wf: f32,
+    hits: &mut Vec<Hit>,
+) -> Result<()> {
     let u = inp.u;
     let t = &inp.t;
-    let pad = (14.0 * u).round();
-    let mut y = (20.0 * u).round();
+    let bw = (46.0 * u).round();
+    let bh = (36.0 * u).round();
+    let btns = [
+        (Target::CapMin, crate::icons::MINIMIZE, false),
+        (Target::CapMax, if inp.zoomed { crate::icons::RESTORE } else { crate::icons::MAXIMIZE }, false),
+        (Target::CapClose, crate::icons::DISMISS, true),
+    ];
+    for (i, (target, icon, danger)) in btns.into_iter().enumerate() {
+        let bx = wf - (3 - i) as f32 * bw;
+        let b = Box2::new(bx, 0.0, bw, bh);
+        let st = ctrl_state(&target, inp.hover, inp.pressed, true);
+        let h_val =
+            anim.target(&format!("cap:{i}"), if st == ControlState::Idle { 0.0 } else { 1.0 }, 100, Ease::Out, inp.now);
+        if h_val > 0.01 {
+            let bg = if danger {
+                let base =
+                    if st == ControlState::Pressed { Rgba::hex(0xa82418, 255) } else { Rgba::hex(0xc42b1c, 255) };
+                base.with_alpha(h_val)
+            } else {
+                let base = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+                base.with_alpha(base.0[3] * h_val)
+            };
+            c.fill_rect(b.d2d(), bg)?;
+        }
+        let fg = if danger && h_val > 0.5 { Rgba::hex(0xffffff, 255) } else { lerp_rgba(t.text_2, t.text, h_val) };
+        let isz = (11.0 * u).round();
+        c.icon(icon, b.x + (b.w - isz) * 0.5, b.y + (b.h - isz) * 0.5, isz, fg)?;
+        hits.push(Hit { rect: b, target, slider_range: None });
+    }
+    Ok(())
+}
 
-    // Product title + version.
-    let name_p = c.gfx.paragraph("Vixeeny", 16.0 * u, true, sidebar_w - 2.0 * pad)?;
-    c.text_layout(&name_p.layout, pad + 4.0 * u, y, t.text)?;
-    let ver = format!("v{}", inp.version);
+fn paint_sidebar(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    sidebar_w: f32,
+    hits: &mut Vec<Hit>,
+) -> Result<()> {
+    let u = inp.u;
+    let t = &inp.t;
+    let hf = inp.h as f32;
+    let top = (52.0 * u).round();
+    let tab_h = (38.0 * u).round();
+
+    // Title bar: 20×20 app logo + "Vixeeny" (15px SemiBold).
+    let logo_sz = (20.0 * u).round();
+    let logo_x = (24.0 * u).round();
+    let logo_y = ((44.0 * u - logo_sz) * 0.5).round();
+    if let Some(bmp) = inp.logo {
+        c.picture(bmp, rect(logo_x, logo_y, logo_sz, logo_sz))?;
+    }
     c.text(
-        &ver,
-        rect(pad + 80.0 * u, y + 2.0 * u, sidebar_w - pad - 84.0 * u, name_p.height),
-        11.0 * u,
-        t.text_3,
+        "Vixeeny",
+        rect(logo_x + logo_sz + 10.0 * u, 0.0, sidebar_w - logo_x - logo_sz - 14.0 * u, 44.0 * u),
+        15.0 * u,
+        t.text,
         Align::Leading,
     )?;
-    y += name_p.height + 14.0 * u;
 
-    // Search box.
-    let search_h = (32.0 * u).round();
-    let search_box = Box2::new(pad, y, sidebar_w - 2.0 * pad, search_h);
+    // SearchBox with leading magnifying glass icon.
+    let search_h = (34.0 * u).round();
+    let search_box =
+        Box2::new((12.0 * u).round(), top + ((tab_h - 2.0 * u) - search_h) * 0.5, sidebar_w - 24.0 * u, search_h);
     let search_target = Target::SearchBox;
     let s_state = ctrl_state(&search_target, inp.hover, inp.pressed, true);
-    paint_text_box(
-        c,
-        t,
-        u,
-        search_box,
-        TextBoxProps {
-            text: inp.search_query,
-            placeholder: tr(Key::UiSearch, inp.lang),
-            focused: inp.search_focused,
-            caret: inp.search_focused.then_some(inp.search_caret),
-            state: s_state,
-        },
+    let radius = (6.0 * u).round();
+    let s_fill = if s_state == ControlState::Hover && !inp.search_focused { t.control_hover } else { t.control };
+    let s_border = if inp.search_focused { t.accent } else { t.control_stroke };
+    c.fill_round(search_box.d2d(), radius, s_fill)?;
+    c.stroke_round(search_box.inset(0.5, 0.5).d2d(), radius, if inp.search_focused { 1.5 } else { 1.0 }, s_border)?;
+    let icon_sz = (14.0 * u).round();
+    c.icon(
+        crate::icons::SEARCH,
+        search_box.x + 10.0 * u,
+        search_box.y + (search_box.h - icon_sz) * 0.5,
+        icon_sz,
+        t.text_3,
     )?;
+    let text_x = search_box.x + 32.0 * u;
+    let text_w = (search_box.w - 32.0 * u - if inp.search_query.is_empty() { 10.0 * u } else { 26.0 * u }).max(20.0);
+    let (shown, col) = if inp.search_query.is_empty() && !inp.search_focused {
+        (tr(Key::UiSearch, inp.lang), t.text_3)
+    } else {
+        (inp.search_query, t.text)
+    };
+    let layout = c.gfx.layout(shown, 13.0 * u, Font::Ui)?;
+    let (_, th) = c.gfx.measure(if shown.is_empty() { "A" } else { shown }, 13.0 * u, Font::Ui)?;
+    c.push_round_clip(rect(text_x, search_box.y, text_w, search_box.h), 2.0)?;
+    c.text_layout(&layout, text_x, search_box.y + (search_box.h - th) * 0.5, col)?;
+    if inp.search_focused {
+        let utf16 = inp.search_query[..inp.search_caret.min(inp.search_query.len())].encode_utf16().count() as u32;
+        let cx = text_x + crate::gfx::Gfx::caret_x(&layout, utf16);
+        c.fill_rect(rect(cx, search_box.y + 7.0 * u, 1.5, search_box.h - 14.0 * u), t.accent)?;
+    }
+    c.pop_layer();
     hits.push(Hit { rect: search_box, target: search_target, slider_range: None });
     if !inp.search_query.is_empty() {
         let cb =
@@ -262,79 +408,125 @@ fn paint_sidebar(c: &Canvas<'_>, inp: &PaintInput<'_>, sidebar_w: f32, hits: &mu
         c.icon(crate::icons::DISMISS, cb.x + 4.0 * u, cb.y + (cb.h - 12.0 * u) * 0.5, 12.0 * u, t.text_2)?;
         hits.push(Hit { rect: cb, target: Target::SearchClear, slider_range: None });
     }
-    y += search_h + 14.0 * u;
 
-    // Navigation items.
-    let item_h = (36.0 * u).round();
-    let item_gap = (2.0 * u).round();
+    // Navigation items: first 7 at top, last 2 (Updates, About) pinned to bottom.
+    let total = Section::ALL.len();
+    let bottom_tabs = 2usize;
     let has_update_badge = matches!(inp.update.stage, UpdateStage::Available | UpdateStage::Ready);
-    for section in Section::ALL {
-        let b = Box2::new(pad, y, sidebar_w - 2.0 * pad, item_h);
+    for (i, section) in Section::ALL.iter().copied().enumerate() {
+        let from_end = total - i;
+        let top_y = top + tab_h + 20.0 * u + i as f32 * tab_h;
+        let y = if from_end <= bottom_tabs { (hf - 12.0 * u - from_end as f32 * tab_h).max(top_y) } else { top_y };
+        let b = Box2::new((12.0 * u).round(), y, sidebar_w - 24.0 * u, tab_h - 2.0 * u);
         let target = Target::Nav(section);
         let active = inp.section == section && inp.search_query.trim().is_empty();
         let state = ctrl_state(&target, inp.hover, inp.pressed, true);
-        let bg = if active {
-            t.selected
-        } else if state == ControlState::Pressed {
+
+        let act_k = anim.target(&format!("nav:act:{i}"), if active { 1.0 } else { 0.0 }, 180, Ease::Standard, inp.now);
+        let hov_k = anim.target(
+            &format!("nav:hov:{i}"),
+            if state == ControlState::Hover { 1.0 } else { 0.0 },
+            100,
+            Ease::Out,
+            inp.now,
+        );
+        let bg = if state == ControlState::Pressed {
             t.subtle_pressed
-        } else if state == ControlState::Hover {
-            t.subtle_hover
         } else {
-            Rgba([0.0; 4])
+            let idle_or_hov = lerp_rgba(Rgba([0.0; 4]), t.subtle_hover, hov_k);
+            lerp_rgba(idle_or_hov, t.selected, act_k)
         };
-        if bg.0[3] > 0.0 {
+        if bg.0[3] > 0.004 {
             c.fill_round(b.d2d(), (6.0 * u).round(), bg)?;
         }
-        if active {
-            c.fill_round(rect(b.x + 2.0 * u, b.y + 8.0 * u, 3.0 * u, b.h - 16.0 * u), 1.5 * u, t.accent)?;
-        }
         let icon_sz = (16.0 * u).round();
-        let fg = if active { t.text } else { t.text_2 };
-        c.icon(section_icon(section), b.x + 12.0 * u, b.y + (b.h - icon_sz) * 0.5, icon_sz, fg)?;
+        let icon_col = lerp_rgba(t.text_2, t.accent, act_k);
+        let text_col = lerp_rgba(t.text_2, t.text, act_k.max(hov_k * 0.5));
+        c.icon(section_icon(section), b.x + 12.0 * u, b.y + (b.h - icon_sz) * 0.5, icon_sz, icon_col)?;
         c.text(
             tr(section.title(), inp.lang),
-            rect(b.x + 36.0 * u, b.y, b.w - 48.0 * u, b.h),
-            13.0 * u,
-            if active { t.text } else { t.text_2 },
+            rect(b.x + 38.0 * u, b.y, b.w - 50.0 * u, b.h),
+            13.5 * u,
+            text_col,
             Align::Leading,
         )?;
         if section == Section::Updates && has_update_badge {
             c.fill_circle(b.x + b.w - 12.0 * u, b.y + b.h * 0.5, 4.0 * u, t.accent)?;
         }
         hits.push(Hit { rect: b, target, slider_range: None });
-        y += item_h + item_gap;
     }
     Ok(())
+}
+
+fn paint_info_bar(c: &Canvas<'_>, t: &Theme, u: f32, x: f32, y: f32, w: f32, text: &str) -> Result<f32> {
+    let pad = (14.0 * u).round();
+    let p = c.gfx.paragraph(text, 13.0 * u, false, (w - 2.0 * pad - 28.0 * u).max(60.0))?;
+    let h = (p.height + 2.0 * pad).max(44.0 * u);
+    let b = Box2::new(x, y, w, h);
+    c.fill_round(b.d2d(), (8.0 * u).round(), t.warning_fill)?;
+    c.stroke_round(b.inset(0.5, 0.5).d2d(), (8.0 * u).round(), 1.0, t.warning.with_alpha(0.35))?;
+    c.icon(crate::icons::WARNING, x + pad, y + (h - 16.0 * u) * 0.5, 16.0 * u, t.warning)?;
+    c.text_layout(&p.layout, x + pad + 26.0 * u, y + (h - p.height) * 0.5, t.text)?;
+    Ok(y + h)
+}
+
+fn paint_reset_all_card(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    hits: &mut Vec<Hit>,
+) -> Result<f32> {
+    let u = inp.u;
+    let t = &inp.t;
+    let pad = (20.0 * u).round();
+    let h = (56.0 * u).round();
+    let b = Box2::new(x, y, w, h);
+    paint_card(c, t, u, b)?;
+    let label = tr(Key::UiResetAll, inp.lang);
+    let btn_label = tr(Key::UiReset, inp.lang);
+    let (bw, bh) = measure_button(c.gfx, u, btn_label, false)?;
+    c.text(label, rect(x + pad, y, (w - 2.0 * pad - bw - 12.0 * u).max(60.0), h), 13.5 * u, t.text, Align::Leading)?;
+    let bb = Box2::new(x + w - pad - bw, y + (h - bh) * 0.5, bw, bh);
+    let target = Target::ResetAll;
+    let st = ctrl_state(&target, inp.hover, inp.pressed, true);
+    paint_button_danger(
+        c,
+        t,
+        u,
+        bb,
+        ButtonProps { label: btn_label, icon: None, style: ButtonStyle::Normal, state: st },
+        true,
+    )?;
+    hits.push(Hit { rect: bb, target, slider_range: None });
+    Ok(y + h)
 }
 
 fn paint_search_results(
     c: &Canvas<'_>,
     inp: &PaintInput<'_>,
     x: f32,
-    mut y: f32,
+    y: f32,
     w: f32,
     hits: &mut Vec<Hit>,
 ) -> Result<f32> {
     let u = inp.u;
     let t = &inp.t;
-    let head = c.gfx.paragraph(tr(Key::UiSearchTitle, inp.lang), 20.0 * u, true, w)?;
-    c.text_layout(&head.layout, x, y, t.text)?;
-    y += head.height + 16.0 * u;
-
     if inp.search_hits.is_empty() {
         let msg = tr(Key::UiSearchNone, inp.lang).replace("{query}", inp.search_query.trim());
-        let empty = c.gfx.paragraph(&msg, 13.0 * u, false, w)?;
+        let empty = c.gfx.paragraph(&msg, 13.5 * u, false, w)?;
         c.text_layout(&empty.layout, x, y, t.text_2)?;
         return Ok(y + empty.height);
     }
 
-    let row_h = (48.0 * u).round();
+    let row_h = (56.0 * u).round();
     let card_h = row_h * inp.search_hits.len() as f32;
     paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
     for (i, hit) in inp.search_hits.iter().enumerate() {
         let rb = Box2::new(x, y + i as f32 * row_h, w, row_h);
         if i > 0 {
-            c.fill_rect(rect(x + 14.0 * u, rb.y, w - 28.0 * u, 1.0), t.divider)?;
+            c.fill_rect(rect(x + 20.0 * u, rb.y, w - 40.0 * u, 1.0), t.divider)?;
         }
         let target = Target::SearchHit(hit.section);
         let st = ctrl_state(&target, inp.hover, inp.pressed, true);
@@ -343,15 +535,15 @@ fn paint_search_results(
         }
         c.text(
             &hit.label,
-            rect(rb.x + 16.0 * u, rb.y + 6.0 * u, rb.w - 48.0 * u, 20.0 * u),
-            13.0 * u,
+            rect(rb.x + 20.0 * u, rb.y + 10.0 * u, rb.w - 48.0 * u, 20.0 * u),
+            13.5 * u,
             t.text,
             Align::Leading,
         )?;
         c.text(
             tr(hit.section.title(), inp.lang),
-            rect(rb.x + 16.0 * u, rb.y + 26.0 * u, rb.w - 48.0 * u, 16.0 * u),
-            11.5 * u,
+            rect(rb.x + 20.0 * u, rb.y + 30.0 * u, rb.w - 48.0 * u, 16.0 * u),
+            12.0 * u,
             t.text_3,
             Align::Leading,
         )?;
@@ -385,16 +577,16 @@ fn paint_overview(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f
 
 fn paint_pc_tile(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, tile: &Tile) -> Result<()> {
     paint_card(c, t, u, b)?;
-    let pad = (12.0 * u).round();
-    let icon_area = (34.0 * u).round();
+    let pad = (16.0 * u).round();
+    let icon_area = (40.0 * u).round();
     let ix = b.x + pad;
     let iy = b.y + (b.h - icon_area) * 0.5;
     if tile.kind == TileKind::Screen {
         let aspect = tile.aspect.clamp(0.5, 3.0);
         let (sw, sh) = if aspect >= 1.0 {
-            (icon_area, (icon_area / aspect).max(12.0 * u))
+            (icon_area, (icon_area / aspect).max(14.0 * u))
         } else {
-            ((icon_area * aspect).max(12.0 * u), icon_area)
+            ((icon_area * aspect).max(14.0 * u), icon_area)
         };
         let sr = Box2::new(ix + (icon_area - sw) * 0.5, iy + (icon_area - sh) * 0.5, sw, sh);
         c.fill_round(sr.d2d(), 3.0 * u, if tile.primary { t.accent_soft } else { t.control })?;
@@ -411,11 +603,11 @@ fn paint_pc_tile(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, tile: &Tile) -> Res
         let sz = (20.0 * u).round();
         c.icon(svg, ix + (icon_area - sz) * 0.5, iy + (icon_area - sz) * 0.5, sz, t.text_2)?;
     }
-    let tx = ix + icon_area + 10.0 * u;
+    let tx = ix + icon_area + 14.0 * u;
     let tw = (b.x + b.w - pad - tx).max(30.0);
     c.push_round_clip(rect(tx, b.y + 4.0 * u, tw, b.h - 8.0 * u), 2.0)?;
-    c.text(&tile.title, rect(tx, b.y + 10.0 * u, tw, 18.0 * u), 13.0 * u, t.text, Align::Leading)?;
-    c.text(&tile.detail, rect(tx, b.y + 30.0 * u, tw, 16.0 * u), 11.5 * u, t.text_2, Align::Leading)?;
+    c.text(&tile.title, rect(tx, b.y + 10.0 * u, tw, 18.0 * u), 13.5 * u, t.text, Align::Leading)?;
+    c.text(&tile.detail, rect(tx, b.y + 30.0 * u, tw, 16.0 * u), 12.0 * u, t.text_2, Align::Leading)?;
     if let Some(used) = tile.used {
         paint_progress_bar(c, t, u, Box2::new(tx, b.y + b.h - 12.0 * u, tw, 4.0 * u), used)?;
     }
@@ -423,10 +615,16 @@ fn paint_pc_tile(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, tile: &Tile) -> Res
     Ok(())
 }
 
-fn paint_rows(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32, hits: &mut Vec<Hit>) -> Result<f32> {
+fn paint_rows(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    (x, mut y, w): (f32, f32, f32),
+    hits: &mut Vec<Hit>,
+    tooltip: &mut Option<(Box2, String)>,
+) -> Result<f32> {
     let u = inp.u;
     let t = &inp.t;
-    // Split rows into groups at each `Kind::Header`.
     let mut groups: Vec<(Option<&str>, Vec<&Row>)> = Vec::new();
     for row in inp.rows {
         if row.kind == Kind::Header {
@@ -447,11 +645,11 @@ fn paint_rows(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32, 
             continue;
         }
         if gi > 0 {
-            y += 16.0 * u;
+            y += 24.0 * u;
         }
         if let Some(heading) = title {
-            let hp = c.gfx.paragraph(heading, 13.0 * u, true, w)?;
-            c.text_layout(&hp.layout, x + 4.0 * u, y, t.text_2)?;
+            let hp = c.gfx.paragraph(heading, 14.0 * u, true, w)?;
+            c.text_layout(&hp.layout, x, y, t.text)?;
             y += hp.height + 8.0 * u;
         }
         let heights: Vec<f32> = items.iter().map(|r| row_height(r, u)).collect();
@@ -459,10 +657,10 @@ fn paint_rows(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32, 
         paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
         let mut ry = y;
         for (ri, (row, rh)) in items.iter().zip(&heights).enumerate() {
-            if ri > 0 {
-                c.fill_rect(rect(x + 16.0 * u, ry, w - 32.0 * u, 1.0), t.divider)?;
+            if ri > 0 && !row.nested {
+                c.fill_rect(rect(x + 20.0 * u, ry, w - 40.0 * u, 1.0), t.divider)?;
             }
-            paint_row(c, inp, row, Box2::new(x, ry, w, *rh), hits)?;
+            paint_row(c, inp, anim, row, Box2::new(x, ry, w, *rh), hits, tooltip)?;
             ry += *rh;
         }
         y += card_h;
@@ -472,49 +670,60 @@ fn paint_rows(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32, 
 
 fn row_height(row: &Row, u: f32) -> f32 {
     let base = match (&row.kind, row.picker) {
-        (Kind::Choice(_), Picker::Edge | Picker::Corner) => 84.0,
-        (Kind::Slider { .. }, _) if row.meter => 68.0,
-        (Kind::Colour { .. }, _) => 56.0,
-        _ if !row.detail.is_empty() || !row.warning.is_empty() => 60.0,
-        _ => 48.0,
+        (Kind::Choice(_), Picker::Edge | Picker::Corner) => 88.0,
+        (Kind::Slider { .. }, _) if row.meter => 74.0,
+        (Kind::Colour { .. }, _) => 60.0,
+        _ if !row.detail.is_empty() || !row.warning.is_empty() => 64.0,
+        _ => 56.0,
     };
     (base * u).round()
 }
 
-fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mut Vec<Hit>) -> Result<()> {
+fn paint_row(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    row: &Row,
+    b: Box2,
+    hits: &mut Vec<Hit>,
+    tooltip: &mut Option<(Box2, String)>,
+) -> Result<()> {
     let u = inp.u;
     let t = &inp.t;
-    let pad = (16.0 * u).round();
-    let indent = if row.nested { 18.0 * u } else { 0.0 };
-    let val_w = (260.0 * u).round().min(b.w * 0.48);
+    let pad = (20.0 * u).round();
+    let indent = if row.nested { 20.0 * u } else { 0.0 };
+    let val_w = (280.0 * u).round().min(b.w * 0.48);
     let enabled = row.enabled();
     let fg = if enabled || row.kind == Kind::Info { t.text } else { t.text_off };
 
-    // Left label (+ optional detail or warning).
     let label_x = b.x + pad + indent;
     let preview_w = if row.preview.is_empty() { 0.0 } else { 32.0 * u };
-    let label_w = (b.w - 2.0 * pad - indent - val_w - preview_w - 12.0 * u).max(80.0);
+    let label_w = (b.w - 2.0 * pad - indent - val_w - preview_w - 14.0 * u).max(80.0);
     let has_sub = !row.detail.is_empty() || !row.warning.is_empty();
-    let label_y = if has_sub { b.y + 10.0 * u } else { b.y + (b.h - 18.0 * u) * 0.5 };
-    c.push_round_clip(rect(label_x, b.y + 2.0 * u, label_w, b.h - 4.0 * u), 2.0)?;
-    c.text(&row.label, rect(label_x, label_y, label_w, 18.0 * u), 13.0 * u, fg, Align::Leading)?;
+    let label_y = if has_sub { b.y + 12.0 * u } else { b.y + (b.h - 18.0 * u) * 0.5 };
+    let label_box = Box2::new(label_x, b.y + 4.0 * u, label_w, b.h - 8.0 * u);
+    c.push_round_clip(label_box.d2d(), 2.0)?;
+    c.text(&row.label, rect(label_x, label_y, label_w, 18.0 * u), 13.5 * u, fg, Align::Leading)?;
     if !row.warning.is_empty() {
         c.text(
             &row.warning,
             rect(label_x, label_y + 20.0 * u, label_w, 16.0 * u),
-            11.5 * u,
+            12.0 * u,
             t.warning,
             Align::Leading,
         )?;
     } else if !row.detail.is_empty() {
-        c.text(&row.detail, rect(label_x, label_y + 20.0 * u, label_w, 16.0 * u), 11.5 * u, t.text_3, Align::Leading)?;
+        c.text(&row.detail, rect(label_x, label_y + 20.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
     }
     c.pop_layer();
 
-    // Optional preview eye button.
+    if !row.info.is_empty() && label_box.contains(inp.pointer.0, inp.pointer.1) {
+        *tooltip = Some((label_box, row.info.clone()));
+    }
+
     let val_x = b.x + b.w - pad - val_w;
     if !row.preview.is_empty() {
-        let pb = Box2::new(val_x - 32.0 * u, b.y + (b.h - 26.0 * u) * 0.5, 26.0 * u, 26.0 * u);
+        let pb = Box2::new(val_x - 32.0 * u, b.y + (b.h - 28.0 * u) * 0.5, 28.0 * u, 28.0 * u);
         let target = Target::RowPreview(row.preview.clone());
         let st = ctrl_state(&target, inp.hover, inp.pressed, true);
         if st != ControlState::Idle {
@@ -524,23 +733,25 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                 if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover },
             )?;
         }
-        c.icon(crate::icons::EYE, pb.x + 5.0 * u, pb.y + 5.0 * u, 16.0 * u, t.text_2)?;
+        c.icon(crate::icons::EYE, pb.x + 6.0 * u, pb.y + 6.0 * u, 16.0 * u, t.text_2)?;
         hits.push(Hit { rect: pb, target, slider_range: None });
     }
 
     let val = row.value(inp.config);
-    let ch = (30.0 * u).round();
+    let ch = (32.0 * u).round();
     let cy = b.y + (b.h - ch) * 0.5;
 
     match &row.kind {
         Kind::Toggle => {
             let on = matches!(val, Value::Bool(true));
+            let progress =
+                anim.target(&format!("tog:{}", row.id), if on { 1.0 } else { 0.0 }, 180, Ease::Standard, inp.now);
             let tw = (40.0 * u).round();
             let th = (20.0 * u).round();
             let tb = Box2::new(b.x + b.w - pad - tw, b.y + (b.h - th) * 0.5, tw, th);
             let target = Target::RowToggle(row.id.clone());
             let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
-            paint_toggle(c, t, u, tb, on, st)?;
+            paint_toggle_anim(c, t, u, tb, progress, st)?;
             if enabled {
                 hits.push(Hit { rect: tb.inset(-4.0 * u, -6.0 * u), target, slider_range: None });
             }
@@ -564,8 +775,8 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                     }
                 }
                 Picker::Edge => {
-                    let sw = (112.0 * u).round();
-                    let sh = (64.0 * u).round();
+                    let sw = (116.0 * u).round();
+                    let sh = (66.0 * u).round();
                     let sb = Box2::new(b.x + b.w - pad - sw, b.y + (b.h - sh) * 0.5, sw, sh);
                     c.fill_round(sb.d2d(), 6.0 * u, t.bg_deep)?;
                     c.stroke_round(sb.d2d(), 6.0 * u, 1.0, t.stroke_strong)?;
@@ -594,8 +805,8 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                     }
                 }
                 Picker::Corner => {
-                    let sw = (112.0 * u).round();
-                    let sh = (64.0 * u).round();
+                    let sw = (116.0 * u).round();
+                    let sh = (66.0 * u).round();
                     let sb = Box2::new(b.x + b.w - pad - sw, b.y + (b.h - sh) * 0.5, sw, sh);
                     c.fill_round(sb.d2d(), 6.0 * u, t.bg_deep)?;
                     c.stroke_round(sb.d2d(), 6.0 * u, 1.0, t.stroke_strong)?;
@@ -639,20 +850,28 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                 _ => *min,
             };
             let span = (*max - *min).max(1) as f32;
-            let frac = (n - *min) as f32 / span;
-            let mark = row.mark.map(|m| (m - *min) as f32 / span);
-            let shown = format_num(n, row);
-            let val_txt_w = (72.0 * u).round();
-            let slider_w = (val_w - val_txt_w - 8.0 * u).max(60.0 * u);
-            let sy = if row.meter { b.y + 10.0 * u } else { cy };
-            let sb = Box2::new(val_x, sy, slider_w, ch);
+            let raw_frac = (n - *min) as f32 / span;
             let target = Target::RowSlider(row.id.clone());
             let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
+            let frac = anim.target(
+                &format!("sld:{}", row.id),
+                raw_frac,
+                if st == ControlState::Pressed { 0 } else { 180 },
+                Ease::Standard,
+                inp.now,
+            );
+            let mark = row.mark.map(|m| (m - *min) as f32 / span);
+            let shown = format_num(n, row);
+            let val_txt_w = (76.0 * u).round();
+            let slider_w = (val_w - val_txt_w - 8.0 * u).max(60.0 * u);
+            let sy = if row.meter { b.y + 12.0 * u } else { cy };
+            let sb = Box2::new(val_x, sy, slider_w, ch);
             paint_slider(c, t, u, sb, frac, mark, st)?;
             c.text(&shown, rect(val_x + slider_w + 8.0 * u, sy, val_txt_w, ch), 12.5 * u, fg, Align::Trailing)?;
             if row.meter {
+                let lv = anim.target("mic:level", inp.mic_level, 80, Ease::Out, inp.now);
                 let mb = Box2::new(val_x, sy + ch + 6.0 * u, val_w, 6.0 * u);
-                paint_progress_bar(c, t, u, mb, inp.mic_level)?;
+                paint_progress_bar(c, t, u, mb, lv)?;
             }
             if enabled {
                 hits.push(Hit { rect: sb, target, slider_range: Some((*min, *max, *step)) });
@@ -664,7 +883,7 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                 _ => 0,
             };
             let shown = format_num(n, row);
-            let unit_w = if row.unit_choice.is_some() { (92.0 * u).round() } else { 0.0 };
+            let unit_w = if row.unit_choice.is_some() { (96.0 * u).round() } else { 0.0 };
             let gap_u = if row.unit_choice.is_some() { 6.0 * u } else { 0.0 };
             let box_w = (val_w - unit_w - gap_u).max(90.0 * u);
             let step_w = (28.0 * u).round();
@@ -773,7 +992,7 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                 Value::Text(s) => s.as_str(),
                 _ => "",
             };
-            c.text(text, rect(val_x, b.y, val_w, b.h), 12.5 * u, t.text_2, Align::Trailing)?;
+            c.text(text, rect(val_x, b.y, val_w, b.h), 13.0 * u, t.text_2, Align::Trailing)?;
         }
         Kind::Button => {
             let label = match &val {
@@ -807,7 +1026,7 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                 Value::Text(s) => s.as_str(),
                 _ => "",
             };
-            let dot = (20.0 * u).round();
+            let dot = (22.0 * u).round();
             let gap = (6.0 * u).round();
             let mut sx = b.x + b.w - pad;
             for &(a, b_col) in pairs.iter().rev().take(5) {
@@ -816,8 +1035,13 @@ fn paint_row(c: &Canvas<'_>, inp: &PaintInput<'_>, row: &Row, b: Box2, hits: &mu
                     format!("#{:02x}{:02x}{:02x},#{:02x}{:02x}{:02x}", a[0], a[1], a[2], b_col[0], b_col[1], b_col[2]);
                 let sb = Box2::new(sx, b.y + (b.h - dot) * 0.5, dot, dot);
                 let chosen = cur.eq_ignore_ascii_case(&code);
-                c.fill_circle(sb.x + dot * 0.5, sb.y + dot * 0.5, dot * 0.5, Rgba::rgb8(a))?;
-                c.fill_circle(sb.x + dot * 0.62, sb.y + dot * 0.62, dot * 0.3, Rgba::rgb8(b_col))?;
+                c.gradient(
+                    sb.d2d(),
+                    dot * 0.5,
+                    (sb.x, sb.y),
+                    (sb.x + dot, sb.y + dot),
+                    &[(0.0, Rgba::rgb8(a)), (1.0, Rgba::rgb8(b_col))],
+                )?;
                 c.stroke_circle(
                     sb.x + dot * 0.5,
                     sb.y + dot * 0.5,
@@ -861,111 +1085,190 @@ fn format_num(n: i64, row: &Row) -> String {
     if row.unit.is_empty() { n.to_string() } else { format!("{n} {}", row.unit) }
 }
 
-fn paint_shortcuts(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, y: f32, w: f32, hits: &mut Vec<Hit>) -> Result<f32> {
-    let u = inp.u;
-    let t = &inp.t;
-    let pad = (16.0 * u).round();
-    let row_h = (48.0 * u).round();
-    let card_h = row_h * ActionId::ALL.len() as f32;
-    paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
-
-    for (i, action) in ActionId::ALL.iter().copied().enumerate() {
-        let rb = Box2::new(x, y + i as f32 * row_h, w, row_h);
-        if i > 0 {
-            c.fill_rect(rect(x + pad, rb.y, w - 2.0 * pad, 1.0), t.divider)?;
+fn shortcut_group_title(action: ActionId) -> Key {
+    match action {
+        ActionId::CaptureRegion
+        | ActionId::CaptureWindow
+        | ActionId::CaptureFullscreen
+        | ActionId::CaptureAllMonitors
+        | ActionId::CaptureScrolling
+        | ActionId::CaptureLastRegion
+        | ActionId::CaptureText
+        | ActionId::CapturePin => Key::GrpShortcutImages,
+        ActionId::RecordToggle
+        | ActionId::RecordPause
+        | ActionId::RecordRegion
+        | ActionId::RecordWindow
+        | ActionId::RecordDiscard => Key::GrpShortcutRecording,
+        ActionId::ReplayToggle | ActionId::ReplaySave | ActionId::ReplayEdit | ActionId::ReplayWatch => {
+            Key::GrpShortcutReplay
         }
-        let label = action_label(action, inp.lang);
-        let raw_owned = inp
-            .config
-            .hotkeys
-            .bindings()
-            .into_iter()
-            .find(|(a, _)| *a == action)
-            .and_then(|(_, keys)| keys.first().cloned())
-            .unwrap_or_default();
-        let raw = raw_owned.as_str();
-        let is_rec = inp.recording_shortcut == Some(action);
-        let taken = !raw.is_empty() && inp.taken_shortcuts.contains(raw);
-
-        c.text(label, rect(rb.x + pad, rb.y, rb.w - 280.0 * u, rb.h), 13.0 * u, t.text, Align::Leading)?;
-
-        let reset_sz = (28.0 * u).round();
-        let reset_box = Box2::new(rb.x + rb.w - pad - reset_sz, rb.y + (rb.h - reset_sz) * 0.5, reset_sz, reset_sz);
-        let reset_t = Target::ShortcutReset(action);
-        let rst = ctrl_state(&reset_t, inp.hover, inp.pressed, true);
-        if rst != ControlState::Idle {
-            c.fill_round(
-                reset_box.d2d(),
-                6.0 * u,
-                if rst == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover },
-            )?;
-        }
-        c.icon(crate::icons::ARROW_RESET, reset_box.x + 6.0 * u, reset_box.y + 6.0 * u, 16.0 * u, t.text_2)?;
-        hits.push(Hit { rect: reset_box, target: reset_t, slider_range: None });
-
-        let key_w = (196.0 * u).round();
-        let key_h = (30.0 * u).round();
-        let key_box = Box2::new(reset_box.x - 8.0 * u - key_w, rb.y + (rb.h - key_h) * 0.5, key_w, key_h);
-        let rec_t = Target::ShortcutRecord(action);
-        let kst = ctrl_state(&rec_t, inp.hover, inp.pressed, true);
-        let shown = if is_rec {
-            if inp.held_chord.is_empty() {
-                tr(Key::UiPressKeys, inp.lang).to_owned()
-            } else {
-                shortcut_label(inp.held_chord, inp.lang)
-            }
-        } else if raw.is_empty() {
-            tr(Key::UiNoShortcut, inp.lang).to_owned()
-        } else {
-            shortcut_label(raw, inp.lang)
-        };
-        let fill = if is_rec {
-            t.accent_soft
-        } else if kst == ControlState::Hover {
-            t.control_hover
-        } else {
-            t.control
-        };
-        let border = if is_rec {
-            t.accent
-        } else if taken {
-            t.warning
-        } else {
-            t.control_stroke
-        };
-        c.fill_round(key_box.d2d(), 6.0 * u, fill)?;
-        c.stroke_round(key_box.inset(0.5, 0.5).d2d(), 6.0 * u, if is_rec { 1.5 } else { 1.0 }, border)?;
-        let text_col = if is_rec {
-            t.accent
-        } else if taken {
-            t.warning
-        } else if raw.is_empty() {
-            t.text_3
-        } else {
-            t.text
-        };
-        c.text(&shown, key_box.d2d(), 12.0 * u, text_col, Align::Centre)?;
-        hits.push(Hit { rect: key_box, target: rec_t, slider_range: None });
+        ActionId::OverlayToggle | ActionId::OpenSettings => Key::GrpShortcutOverlay,
     }
-    Ok(y + card_h)
 }
 
-fn paint_update_card(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, y: f32, w: f32, hits: &mut Vec<Hit>) -> Result<f32> {
+fn paint_shortcuts(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    hits: &mut Vec<Hit>,
+) -> Result<f32> {
     let u = inp.u;
     let t = &inp.t;
-    let pad = (16.0 * u).round();
-    let v = inp.update;
+    let pad = (20.0 * u).round();
+    let row_h = (56.0 * u).round();
+    let table = vixeeny_settings::shortcuts::table(inp.config);
 
-    let has_progress = matches!(v.stage, UpdateStage::Downloading | UpdateStage::Restarting);
-    let has_notes = !v.notes.is_empty();
-    let top_h = if has_progress { 92.0 * u } else { 74.0 * u };
-    let notes_hdr_h = if has_notes { 44.0 * u } else { 0.0 };
-    let notes_body_h = if has_notes && inp.notes_open {
-        measure_notes(c.gfx, u, &v.notes, (w - 2.0 * pad).max(60.0))? + 16.0 * u
-    } else {
-        0.0
-    };
-    let card_h = top_h + notes_hdr_h + notes_body_h;
+    type ShortcutGroup = (Key, Vec<(ActionId, [String; 2])>);
+    // Group actions by category (Image captures, Recording, Replay, Overlay).
+    let mut groups: Vec<ShortcutGroup> = Vec::new();
+    for (action, slots) in table {
+        let gkey = shortcut_group_title(action);
+        if groups.last().is_none_or(|(k, _)| *k != gkey) {
+            groups.push((gkey, Vec::new()));
+        }
+        if let Some((_, list)) = groups.last_mut() {
+            list.push((action, slots));
+        }
+    }
+
+    for (gi, (gkey, items)) in groups.into_iter().enumerate() {
+        if gi > 0 {
+            y += 24.0 * u;
+        }
+        let hp = c.gfx.paragraph(tr(gkey, inp.lang), 13.5 * u, false, w)?;
+        c.text_layout(&hp.layout, x, y, t.text_2)?;
+        y += hp.height + 8.0 * u;
+
+        let card_h = row_h * items.len() as f32;
+        paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
+        for (i, (action, slots)) in items.into_iter().enumerate() {
+            let rb = Box2::new(x, y + i as f32 * row_h, w, row_h);
+            if i > 0 {
+                c.fill_rect(rect(x + pad, rb.y, w - 2.0 * pad, 1.0), t.divider)?;
+            }
+            let label = action_label(action, inp.lang);
+            let has_second = !slots[1].is_empty() || inp.recording_shortcut == Some((action, 1));
+            let field_w = if has_second { (180.0 * u).round() } else { (220.0 * u).round() };
+            let field_h = (32.0 * u).round();
+            let add_sz = (28.0 * u).round();
+            let right_w = if has_second { field_w * 2.0 + 8.0 * u } else { field_w + 8.0 * u + add_sz };
+
+            c.text(
+                label,
+                rect(rb.x + pad, rb.y, (rb.w - 2.0 * pad - right_w - 12.0 * u).max(80.0), rb.h),
+                13.5 * u,
+                t.text,
+                Align::Leading,
+            )?;
+
+            let mut fx = rb.x + rb.w - pad;
+            if !has_second {
+                fx -= add_sz;
+                let ab = Box2::new(fx, rb.y + (rb.h - add_sz) * 0.5, add_sz, add_sz);
+                let at = Target::ShortcutAdd(action);
+                let ast = ctrl_state(&at, inp.hover, inp.pressed, true);
+                if ast != ControlState::Idle {
+                    c.fill_round(
+                        ab.d2d(),
+                        6.0 * u,
+                        if ast == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover },
+                    )?;
+                }
+                c.icon(crate::icons::ADD, ab.x + 7.0 * u, ab.y + 7.0 * u, 14.0 * u, t.text_2)?;
+                hits.push(Hit { rect: ab, target: at, slider_range: None });
+                fx -= 8.0 * u;
+            }
+
+            let slot_indices: &[usize] = if has_second { &[1, 0] } else { &[0] };
+            for &slot in slot_indices {
+                fx -= field_w;
+                let fb = Box2::new(fx, rb.y + (rb.h - field_h) * 0.5, field_w, field_h);
+                let raw = slots[slot].as_str();
+                let is_rec = inp.recording_shortcut == Some((action, slot));
+                let taken = !raw.is_empty() && inp.taken_shortcuts.contains(raw);
+                let rec_t = Target::ShortcutRecord(action, slot);
+                let kst = ctrl_state(&rec_t, inp.hover, inp.pressed, true);
+
+                let fill = if is_rec {
+                    t.accent_soft
+                } else if kst == ControlState::Hover {
+                    t.control_hover
+                } else {
+                    t.control
+                };
+                let border = if is_rec {
+                    t.accent
+                } else if taken {
+                    t.warning
+                } else {
+                    t.control_stroke
+                };
+                c.fill_round(fb.d2d(), 6.0 * u, fill)?;
+                c.stroke_round(fb.inset(0.5, 0.5).d2d(), 6.0 * u, if is_rec { 1.5 } else { 1.0 }, border)?;
+
+                let shown = if is_rec {
+                    if inp.held_chord.is_empty() {
+                        tr(Key::UiPressKeys, inp.lang).to_owned()
+                    } else {
+                        shortcut_label(inp.held_chord, inp.lang)
+                    }
+                } else if raw.is_empty() {
+                    tr(Key::UiNoShortcut, inp.lang).to_owned()
+                } else {
+                    shortcut_label(raw, inp.lang)
+                };
+                let text_col = if is_rec {
+                    t.accent
+                } else if taken {
+                    t.warning
+                } else if raw.is_empty() {
+                    t.text_3
+                } else {
+                    t.text
+                };
+                let clear_space = if !raw.is_empty() && !is_rec { 28.0 * u } else { 10.0 * u };
+                c.text(
+                    &shown,
+                    rect(fb.x + 12.0 * u, fb.y, (fb.w - 12.0 * u - clear_space).max(20.0), fb.h),
+                    12.5 * u,
+                    text_col,
+                    Align::Leading,
+                )?;
+                hits.push(Hit { rect: fb, target: rec_t, slider_range: None });
+
+                if !raw.is_empty() && !is_rec {
+                    let cb = Box2::new(fb.x + fb.w - 26.0 * u, fb.y + 4.0 * u, 22.0 * u, fb.h - 8.0 * u);
+                    let ct = Target::ShortcutClear(action, slot);
+                    let cst = ctrl_state(&ct, inp.hover, inp.pressed, true);
+                    let ccol = if cst == ControlState::Hover { t.text } else { t.text_3 };
+                    c.icon(crate::icons::DISMISS, cb.x + 5.0 * u, cb.y + (cb.h - 11.0 * u) * 0.5, 11.0 * u, ccol)?;
+                    hits.push(Hit { rect: cb, target: ct, slider_range: None });
+                }
+                fx -= 8.0 * u;
+            }
+        }
+        y += card_h;
+    }
+    Ok(y)
+}
+
+fn paint_update_card(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    x: f32,
+    y: f32,
+    w: f32,
+    hits: &mut Vec<Hit>,
+) -> Result<f32> {
+    let u = inp.u;
+    let t = &inp.t;
+    let pad = (20.0 * u).round();
+    let v = inp.update;
+    let card_h = (72.0 * u).round();
     paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
 
     let icon = match v.stage {
@@ -976,19 +1279,38 @@ fn paint_update_card(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, y: f32, w: f3
     let icon_col = match v.stage {
         UpdateStage::Idle => t.success,
         UpdateStage::Failed => t.danger,
-        _ => t.accent,
+        _ => t.text,
     };
-    c.icon(icon, x + pad, y + 20.0 * u, 22.0 * u, icon_col)?;
+    c.icon(icon, x + pad, y + (card_h - 20.0 * u) * 0.5, 20.0 * u, icon_col)?;
 
-    let btn_w = if v.action.is_empty() { 0.0 } else { measure_button(c.gfx, u, &v.action, false)?.0 };
-    let text_x = x + pad + 34.0 * u;
-    let text_w = (w - 2.0 * pad - 34.0 * u - btn_w - 12.0 * u).max(80.0);
+    let has_progress = matches!(v.stage, UpdateStage::Downloading | UpdateStage::Restarting);
+    let show_btn = !v.action.is_empty()
+        && !matches!(v.stage, UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::Restarting);
+    let right_w = if has_progress {
+        160.0 * u
+    } else if show_btn {
+        measure_button(c.gfx, u, &v.action, false)?.0
+    } else {
+        0.0
+    };
+    let text_x = x + pad + 32.0 * u;
+    let text_w = (w - 2.0 * pad - 32.0 * u - right_w - 14.0 * u).max(80.0);
     c.text(&v.title, rect(text_x, y + 14.0 * u, text_w, 20.0 * u), 14.0 * u, t.text, Align::Leading)?;
-    c.text(&v.detail, rect(text_x, y + 36.0 * u, text_w, 18.0 * u), 12.0 * u, t.text_2, Align::Leading)?;
+    c.text(&v.detail, rect(text_x, y + 36.0 * u, text_w, 18.0 * u), 12.5 * u, t.text_2, Align::Leading)?;
 
-    if !v.action.is_empty() {
+    if has_progress {
+        let target_p = if v.stage == UpdateStage::Restarting { 1.0 } else { v.progress };
+        let p = anim.target("upd:prog", target_p, 260, Ease::Out, inp.now);
+        paint_progress_bar(
+            c,
+            t,
+            u,
+            Box2::new(x + w - pad - right_w, y + (card_h - 4.0 * u) * 0.5, right_w, 4.0 * u),
+            p,
+        )?;
+    } else if show_btn {
         let (_, bh) = measure_button(c.gfx, u, &v.action, false)?;
-        let bb = Box2::new(x + w - pad - btn_w, y + (top_h - bh) * 0.5, btn_w, bh);
+        let bb = Box2::new(x + w - pad - right_w, y + (card_h - bh) * 0.5, right_w, bh);
         let style = if matches!(v.stage, UpdateStage::Available | UpdateStage::Ready) {
             ButtonStyle::Accent
         } else {
@@ -999,38 +1321,54 @@ fn paint_update_card(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, y: f32, w: f3
         paint_button(c, t, u, bb, ButtonProps { label: &v.action, icon: None, style, state: st })?;
         hits.push(Hit { rect: bb, target, slider_range: None });
     }
+    Ok(y + card_h)
+}
 
-    if has_progress {
-        paint_progress_bar(c, t, u, Box2::new(x + pad, y + top_h - 14.0 * u, w - 2.0 * pad, 4.0 * u), v.progress)?;
+fn paint_notes_fold(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    x: f32,
+    y: f32,
+    w: f32,
+    hits: &mut Vec<Hit>,
+) -> Result<f32> {
+    let u = inp.u;
+    let t = &inp.t;
+    let pad = (20.0 * u).round();
+    let hdr_h = (52.0 * u).round();
+    let k = anim.target("upd:notes", if inp.notes_open { 1.0 } else { 0.0 }, 180, Ease::Standard, inp.now);
+    let full_body_h = measure_notes(c.gfx, u, &inp.update.notes, (w - 52.0 * u - pad).max(60.0))? + 20.0 * u;
+    let body_h = (full_body_h * k).round();
+    let card_h = hdr_h + body_h;
+    paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
+
+    let nb = Box2::new(x, y, w, hdr_h);
+    let nt = Target::UpdateNotesToggle;
+    if ctrl_state(&nt, inp.hover, inp.pressed, true) == ControlState::Hover {
+        c.fill_round(nb.inset(2.0, 2.0).d2d(), 6.0 * u, t.subtle_hover)?;
     }
+    c.icon(crate::icons::SPARKLE, x + pad, y + (hdr_h - 16.0 * u) * 0.5, 16.0 * u, t.text_2)?;
+    c.text(
+        &inp.update.notes_title,
+        rect(x + 52.0 * u, y, w - 52.0 * u - 44.0 * u, hdr_h),
+        13.5 * u,
+        t.text,
+        Align::Leading,
+    )?;
+    c.icon(
+        if inp.notes_open { crate::icons::CHEVRON_DOWN } else { crate::icons::ADD },
+        x + w - pad - 14.0 * u,
+        y + (hdr_h - 14.0 * u) * 0.5,
+        14.0 * u,
+        t.text_2,
+    )?;
+    hits.push(Hit { rect: nb, target: nt, slider_range: None });
 
-    if has_notes {
-        let ny = y + top_h;
-        c.fill_rect(rect(x + pad, ny, w - 2.0 * pad, 1.0), t.divider)?;
-        let nb = Box2::new(x, ny, w, notes_hdr_h);
-        let nt = Target::UpdateNotesToggle;
-        if ctrl_state(&nt, inp.hover, inp.pressed, true) == ControlState::Hover {
-            c.fill_round(nb.inset(2.0, 2.0).d2d(), 6.0 * u, t.subtle_hover)?;
-        }
-        c.icon(crate::icons::SPARKLE, x + pad, ny + (notes_hdr_h - 16.0 * u) * 0.5, 16.0 * u, t.text_2)?;
-        c.text(
-            &v.notes_title,
-            rect(x + pad + 26.0 * u, ny, w - 2.0 * pad - 48.0 * u, notes_hdr_h),
-            13.0 * u,
-            t.text,
-            Align::Leading,
-        )?;
-        c.icon(
-            if inp.notes_open { crate::icons::CHEVRON_DOWN } else { crate::icons::ADD },
-            x + w - pad - 14.0 * u,
-            ny + (notes_hdr_h - 14.0 * u) * 0.5,
-            14.0 * u,
-            t.text_2,
-        )?;
-        hits.push(Hit { rect: nb, target: nt, slider_range: None });
-        if inp.notes_open {
-            paint_notes(c, t, u, &v.notes, x + pad, ny + notes_hdr_h + 4.0 * u, (w - 2.0 * pad).max(60.0))?;
-        }
+    if body_h > 2.0 {
+        c.push_round_clip(rect(x, y + hdr_h, w, body_h), 0.0)?;
+        paint_notes(c, t, u, &inp.update.notes, x + 52.0 * u, y + hdr_h + 2.0 * u, (w - 52.0 * u - pad).max(60.0))?;
+        c.pop_layer();
     }
     Ok(y + card_h)
 }
@@ -1038,109 +1376,110 @@ fn paint_update_card(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, y: f32, w: f3
 fn paint_about(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32, hits: &mut Vec<Hit>) -> Result<f32> {
     let u = inp.u;
     let t = &inp.t;
-    let pad = (16.0 * u).round();
+    let pad = (20.0 * u).round();
 
-    // Version card.
-    let top_h = (64.0 * u).round();
+    // Top identity card: 44×44 Vixeeny logo + "Vixeeny" (18px Bold) + "Version X.Y.Z".
+    let top_h = (88.0 * u).round();
     paint_card(c, t, u, Box2::new(x, y, w, top_h))?;
-    c.text("Vixeeny", rect(x + pad, y + 12.0 * u, w - 2.0 * pad, 20.0 * u), 15.0 * u, t.text, Align::Leading)?;
-    c.text(
-        &format!("v{}", inp.version),
-        rect(x + pad, y + 34.0 * u, w - 2.0 * pad, 18.0 * u),
-        12.5 * u,
-        t.text_2,
-        Align::Leading,
-    )?;
-    y += top_h + 16.0 * u;
+    let logo_sz = (44.0 * u).round();
+    if let Some(bmp) = inp.logo {
+        c.picture(bmp, rect(x + pad, y + (top_h - logo_sz) * 0.5, logo_sz, logo_sz))?;
+    }
+    let tx = x + pad + logo_sz + 16.0 * u;
+    let np = c.gfx.paragraph("Vixeeny", 18.0 * u, true, (w - tx + x - pad).max(80.0))?;
+    c.text_layout(&np.layout, tx, y + 20.0 * u, t.text)?;
+    let ver = format!("Version {}", inp.version);
+    c.text(&ver, rect(tx, y + 46.0 * u, (w - tx + x - pad).max(80.0), 18.0 * u), 13.0 * u, t.text_2, Align::Leading)?;
+    y += top_h + 20.0 * u;
 
-    // Action links card.
-    let actions = [
-        ("github", crate::icons::GITHUB, tr(Key::UiGithub, inp.lang)),
-        ("report", crate::icons::BUG, tr(Key::UiReport, inp.lang)),
-        ("licenses", crate::icons::DOCUMENT, tr(Key::UiLicenses, inp.lang)),
-        ("logs", crate::icons::FOLDER_OPEN, tr(Key::UiLogs, inp.lang)),
-    ];
-    let row_h = (46.0 * u).round();
-    let card_h = row_h * actions.len() as f32;
-    paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
-    for (i, (id, icon, label)) in actions.iter().enumerate() {
-        let rb = Box2::new(x, y + i as f32 * row_h, w, row_h);
-        if i > 0 {
-            c.fill_rect(rect(x + pad, rb.y, w - 2.0 * pad, 1.0), t.divider)?;
-        }
-        let target = Target::AboutAction(id);
-        let st = ctrl_state(&target, inp.hover, inp.pressed, true);
-        if st != ControlState::Idle {
-            c.fill_round(
-                rb.inset(2.0, 2.0).d2d(),
-                6.0 * u,
-                if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover },
-            )?;
-        }
-        c.icon(icon, x + pad, rb.y + (row_h - 16.0 * u) * 0.5, 16.0 * u, t.text_2)?;
+    // License / info lines card(s).
+    for line in inp.about_lines {
+        let ch = (66.0 * u).round();
+        paint_card(c, t, u, Box2::new(x, y, w, ch))?;
+        c.text(&line.text, rect(x + pad, y + 12.0 * u, w - 2.0 * pad, 20.0 * u), 13.5 * u, t.text, Align::Leading)?;
+        c.text(&line.detail, rect(x + pad, y + 34.0 * u, w - 2.0 * pad, 18.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
+        y += ch + 12.0 * u;
+    }
+
+    // Logs folder card.
+    if let Some(log_dir) = vixeeny_common::paths::log_dir() {
+        let ch = (66.0 * u).round();
+        paint_card(c, t, u, Box2::new(x, y, w, ch))?;
+        c.text("Logs", rect(x + pad, y + 12.0 * u, w - 2.0 * pad, 20.0 * u), 13.5 * u, t.text, Align::Leading)?;
         c.text(
-            label,
-            rect(x + pad + 28.0 * u, rb.y, w - 2.0 * pad - 56.0 * u, row_h),
-            13.0 * u,
-            t.text,
+            &log_dir.display().to_string(),
+            rect(x + pad, y + 34.0 * u, w - 2.0 * pad, 18.0 * u),
+            12.0 * u,
+            t.text_3,
             Align::Leading,
         )?;
-        c.icon(crate::icons::OPEN, x + w - pad - 14.0 * u, rb.y + (row_h - 14.0 * u) * 0.5, 14.0 * u, t.text_3)?;
-        hits.push(Hit { rect: rb, target, slider_range: None });
+        y += ch + 20.0 * u;
     }
-    y += card_h + 12.0 * u;
+
+    // Horizontal row of 4 buttons with icons (matches reference screenshot 1:1).
+    let actions = [
+        ("github", crate::icons::GITHUB, tr(Key::UiGithub, inp.lang)),
+        ("logs", crate::icons::FOLDER_OPEN, tr(Key::UiLogs, inp.lang)),
+        ("licenses", crate::icons::DOCUMENT, tr(Key::UiLicenses, inp.lang)),
+        ("report", crate::icons::BUG, tr(Key::UiReport, inp.lang)),
+    ];
+    let mut bx = x;
+    let gap = (8.0 * u).round();
+    let bh = (34.0 * u).round();
+    for (id, icon, label) in actions {
+        let (bw, _) = measure_button(c.gfx, u, label, true)?;
+        if bx + bw > x + w && bx > x {
+            bx = x;
+            y += bh + gap;
+        }
+        let bb = Box2::new(bx, y, bw, bh);
+        let target = Target::AboutAction(id);
+        let st = ctrl_state(&target, inp.hover, inp.pressed, true);
+        paint_button(c, t, u, bb, ButtonProps { label, icon: Some(icon), style: ButtonStyle::Normal, state: st })?;
+        hits.push(Hit { rect: bb, target, slider_range: None });
+        bx += bw + gap;
+    }
+    y += bh + 12.0 * u;
 
     if !inp.extra.is_empty() {
-        let ep = c.gfx.paragraph(inp.extra, 12.5 * u, false, w)?;
-        c.text_layout(&ep.layout, x + 4.0 * u, y, t.text_2)?;
+        let ep = c.gfx.paragraph(inp.extra, 13.0 * u, false, w)?;
+        c.text_layout(&ep.layout, x, y, t.text_2)?;
         y += ep.height + 12.0 * u;
-    }
-
-    if !inp.about_lines.is_empty() {
-        let lh = (48.0 * u).round();
-        let ch = lh * inp.about_lines.len() as f32;
-        paint_card(c, t, u, Box2::new(x, y, w, ch))?;
-        for (i, line) in inp.about_lines.iter().enumerate() {
-            let ry = y + i as f32 * lh;
-            if i > 0 {
-                c.fill_rect(rect(x + pad, ry, w - 2.0 * pad, 1.0), t.divider)?;
-            }
-            c.text(&line.text, rect(x + pad, ry + 6.0 * u, w - 2.0 * pad, 18.0 * u), 13.0 * u, t.text, Align::Leading)?;
-            c.text(
-                &line.detail,
-                rect(x + pad, ry + 26.0 * u, w - 2.0 * pad, 16.0 * u),
-                11.5 * u,
-                t.text_3,
-                Align::Leading,
-            )?;
-        }
-        y += ch;
     }
     Ok(y)
 }
 
-fn paint_flyout(c: &Canvas<'_>, inp: &PaintInput<'_>, fly: &Flyout, hits: &mut Vec<Hit>) -> Result<()> {
+fn paint_flyout(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    fly: &Flyout,
+    hits: &mut Vec<Hit>,
+) -> Result<()> {
     let u = inp.u;
     let t = &inp.t;
-    let item_h = (32.0 * u).round();
+    let k = anim.get("flyout:open", 1.0, inp.now).clamp(0.05, 1.0);
+    let item_h = (34.0 * u).round();
     let max_vis = 9usize;
     let vis = fly.options.len().min(max_vis);
     let pad = (6.0 * u).round();
-    let menu_h = vis as f32 * item_h + 2.0 * pad;
+    let full_h = vis as f32 * item_h + 2.0 * pad;
+    let menu_h = (full_h * k).max(16.0 * u);
     let menu_w = fly.anchor.w.max(180.0 * u);
     let below_y = fly.anchor.y + fly.anchor.h + 4.0 * u;
-    let my = if below_y + menu_h <= inp.h as f32 - 8.0 * u {
+    let my = if below_y + full_h <= inp.h as f32 - 8.0 * u {
         below_y
     } else {
-        (fly.anchor.y - menu_h - 4.0 * u).max(8.0 * u)
+        (fly.anchor.y - full_h - 4.0 * u).max(8.0 * u)
     };
     let mx = fly.anchor.x.min((inp.w as f32 - menu_w - 8.0 * u).max(8.0 * u));
     let mb = Box2::new(mx, my, menu_w, menu_h);
 
-    c.shadow(mb.d2d(), 10.0 * u, 16.0 * u, 4.0 * u, Rgba([0.0, 0.0, 0.0, 0.35]))?;
+    c.shadow(mb.d2d(), 10.0 * u, 20.0 * u, 6.0 * u, Rgba([0.0, 0.0, 0.0, 0.35 * k]))?;
     c.fill_round(mb.d2d(), 10.0 * u, t.flyout)?;
     c.stroke_round(mb.inset(0.5, 0.5).d2d(), 10.0 * u, 1.0, t.stroke_strong)?;
 
+    c.push_round_clip(mb.inset(1.0, 1.0).d2d(), 9.0 * u)?;
     let start = fly.scroll.min(fly.options.len().saturating_sub(vis));
     for (slot, opt) in fly.options.iter().enumerate().skip(start).take(vis) {
         let ib = Box2::new(mb.x + pad, mb.y + pad + (slot - start) as f32 * item_h, mb.w - 2.0 * pad, item_h);
@@ -1179,5 +1518,85 @@ fn paint_flyout(c: &Canvas<'_>, inp: &PaintInput<'_>, fly: &Flyout, hits: &mut V
         }
         hits.push(Hit { rect: ib, target, slider_range: None });
     }
+    c.pop_layer();
     Ok(())
+}
+
+fn paint_confirm_modal(
+    c: &Canvas<'_>,
+    inp: &PaintInput<'_>,
+    anim: &mut Animator,
+    wf: f32,
+    hf: f32,
+    hits: &mut Vec<Hit>,
+) -> Result<()> {
+    let u = inp.u;
+    let t = &inp.t;
+    let k = anim.get("modal:open", 1.0, inp.now).clamp(0.0, 1.0);
+    c.fill_rect(rect(0.0, 0.0, wf, hf), Rgba([0.0, 0.0, 0.0, 0.4 * k]))?;
+    hits.push(Hit { rect: Box2::new(0.0, 0.0, wf, hf), target: Target::ModalBackdrop, slider_range: None });
+
+    let mw = (440.0 * u).min(wf - 48.0 * u);
+    let pad = (24.0 * u).round();
+    let title = if inp.confirming == 1 {
+        tr(Key::UiResetPageTitle, inp.lang).replace("{page}", tr(inp.section.title(), inp.lang))
+    } else {
+        tr(Key::UiResetAllTitle, inp.lang).to_owned()
+    };
+    let body = if inp.confirming == 1 { tr(Key::UiResetPageBody, inp.lang) } else { tr(Key::UiResetAllBody, inp.lang) };
+    let tp = c.gfx.paragraph(&title, 18.0 * u, true, mw - 2.0 * pad)?;
+    let bp = c.gfx.paragraph(body, 14.0 * u, false, mw - 2.0 * pad)?;
+    let bh = (34.0 * u).round();
+    let mh = pad + tp.height + 12.0 * u + bp.height + 24.0 * u + bh + pad;
+    let mx = ((wf - mw) * 0.5).round();
+    let my = ((hf - mh) * 0.5 + (1.0 - k) * 10.0 * u).round();
+    let mb = Box2::new(mx, my, mw, mh);
+
+    c.shadow(mb.d2d(), 10.0 * u, 24.0 * u, 8.0 * u, Rgba([0.0, 0.0, 0.0, 0.35 * k]))?;
+    c.fill_round(mb.d2d(), 10.0 * u, t.flyout)?;
+    c.stroke_round(mb.inset(0.5, 0.5).d2d(), 10.0 * u, 1.0, t.stroke)?;
+    c.text_layout(&tp.layout, mx + pad, my + pad, t.text)?;
+    c.text_layout(&bp.layout, mx + pad, my + pad + tp.height + 12.0 * u, t.text_2)?;
+
+    let reset_lbl = tr(Key::UiReset, inp.lang);
+    let cancel_lbl = tr(Key::UiCancel, inp.lang);
+    let (rw, _) = measure_button(c.gfx, u, reset_lbl, false)?;
+    let (cw, _) = measure_button(c.gfx, u, cancel_lbl, false)?;
+    let by = my + mh - pad - bh;
+    let rb = Box2::new(mx + mw - pad - rw, by, rw, bh);
+    let cb = Box2::new(rb.x - 8.0 * u - cw, by, cw, bh);
+    let cst = ctrl_state(&Target::ModalCancel, inp.hover, inp.pressed, true);
+    let rst = ctrl_state(&Target::ModalConfirm, inp.hover, inp.pressed, true);
+    paint_button(c, t, u, cb, ButtonProps { label: cancel_lbl, icon: None, style: ButtonStyle::Normal, state: cst })?;
+    paint_button_danger(
+        c,
+        t,
+        u,
+        rb,
+        ButtonProps { label: reset_lbl, icon: None, style: ButtonStyle::Accent, state: rst },
+        true,
+    )?;
+    hits.push(Hit { rect: cb, target: Target::ModalCancel, slider_range: None });
+    hits.push(Hit { rect: rb, target: Target::ModalConfirm, slider_range: None });
+    Ok(())
+}
+
+fn paint_tooltip(c: &Canvas<'_>, t: &Theme, u: f32, anchor: Box2, text: &str, wf: f32, hf: f32) -> Result<()> {
+    let pad_x = (10.0 * u).round();
+    let pad_y = (6.0 * u).round();
+    let max_w = (320.0 * u).min(wf - 24.0 * u);
+    let p = c.gfx.paragraph(text, 12.0 * u, false, max_w - 2.0 * pad_x)?;
+    let tw = (p.width + 2.0 * pad_x).ceil();
+    let th = (p.height + 2.0 * pad_y).ceil();
+    let tx = anchor.x.clamp(8.0 * u, (wf - tw - 8.0 * u).max(8.0 * u));
+    let ty = if anchor.y + anchor.h + 6.0 * u + th <= hf - 8.0 * u {
+        anchor.y + anchor.h + 6.0 * u
+    } else {
+        (anchor.y - th - 6.0 * u).max(8.0 * u)
+    };
+    let tb = Box2::new(tx, ty, tw, th);
+    c.shadow(tb.d2d(), 6.0 * u, 12.0 * u, 4.0 * u, Rgba([0.0, 0.0, 0.0, 0.3]))?;
+    c.fill_round(tb.d2d(), 6.0 * u, t.flyout)?;
+    c.stroke_round(tb.inset(0.5, 0.5).d2d(), 6.0 * u, 1.0, t.stroke_strong)?;
+    c.text_layout(&p.layout, tx + pad_x, ty + pad_y, t.text)
 }

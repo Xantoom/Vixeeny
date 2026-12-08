@@ -92,29 +92,48 @@ pub struct ButtonProps<'a> {
     pub state: ControlState,
 }
 
-/// Paints a push button matching `controls.slint`'s `Button`.
-pub fn paint_button(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'_>) -> Result<()> {
+/// Paints a push button matching `controls.slint`'s `Button`, with optional danger styling.
+pub fn paint_button_danger(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'_>, danger: bool) -> Result<()> {
     let ButtonProps { label, icon, style, state } = p;
     let radius = (6.0 * u).round();
-    let (fill, stroke, fg) = match style {
-        ButtonStyle::Accent => match state {
-            ControlState::Disabled => (t.control, None, t.text_off),
-            ControlState::Pressed => (t.accent_pressed, None, t.on_accent),
-            ControlState::Hover => (t.accent_hover, None, t.on_accent),
-            ControlState::Idle => (t.accent, None, t.on_accent),
-        },
-        ButtonStyle::Normal => match state {
-            ControlState::Disabled => (t.control, Some(t.control_stroke), t.text_off),
-            ControlState::Pressed => (t.control_pressed, Some(t.control_stroke), t.text),
-            ControlState::Hover => (t.control_hover, Some(t.control_stroke), t.text),
-            ControlState::Idle => (t.control, Some(t.control_stroke), t.text),
-        },
-        ButtonStyle::Subtle => match state {
-            ControlState::Disabled => (Rgba([0.0; 4]), None, t.text_off),
-            ControlState::Pressed => (t.subtle_pressed, None, t.text),
-            ControlState::Hover => (t.subtle_hover, None, t.text),
-            ControlState::Idle => (Rgba([0.0; 4]), None, t.text_2),
-        },
+    let (fill, stroke, fg) = if danger && style == ButtonStyle::Accent {
+        let base = Rgba::hex(0xc42b1c, 255);
+        let fill = match state {
+            ControlState::Disabled => t.control,
+            ControlState::Pressed => base.darker(0.25),
+            ControlState::Hover => base.darker(0.1),
+            ControlState::Idle => base,
+        };
+        (fill, None, if state == ControlState::Disabled { t.text_off } else { Rgba::hex(0xffffff, 255) })
+    } else if danger {
+        let (fill, stroke) = match state {
+            ControlState::Disabled => (t.control, Some(t.control_stroke)),
+            ControlState::Pressed => (t.control_pressed, Some(t.control_stroke)),
+            ControlState::Hover => (t.control_hover, Some(t.control_stroke)),
+            ControlState::Idle => (t.control, Some(t.control_stroke)),
+        };
+        (fill, stroke, if state == ControlState::Disabled { t.text_off } else { t.danger })
+    } else {
+        match style {
+            ButtonStyle::Accent => match state {
+                ControlState::Disabled => (t.control, None, t.text_off),
+                ControlState::Pressed => (t.accent_pressed, None, t.on_accent),
+                ControlState::Hover => (t.accent_hover, None, t.on_accent),
+                ControlState::Idle => (t.accent, None, t.on_accent),
+            },
+            ButtonStyle::Normal => match state {
+                ControlState::Disabled => (t.control, Some(t.control_stroke), t.text_off),
+                ControlState::Pressed => (t.control_pressed, Some(t.control_stroke), t.text),
+                ControlState::Hover => (t.control_hover, Some(t.control_stroke), t.text),
+                ControlState::Idle => (t.control, Some(t.control_stroke), t.text),
+            },
+            ButtonStyle::Subtle => match state {
+                ControlState::Disabled => (Rgba([0.0; 4]), None, t.text_off),
+                ControlState::Pressed => (t.subtle_pressed, None, t.text),
+                ControlState::Hover => (t.subtle_hover, None, t.text),
+                ControlState::Idle => (Rgba([0.0; 4]), None, t.text_2),
+            },
+        }
     };
     if fill.0[3] > 0.0 {
         c.fill_round(b.d2d(), radius, fill)?;
@@ -125,52 +144,79 @@ pub fn paint_button(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'
     let font_size = 13.0 * u;
     if let Some(svg) = icon {
         let icon_sz = (14.0 * u).round();
-        let gap = 6.0 * u;
-        let (tw, _) = c.gfx.measure(label, font_size, Font::Ui)?;
-        let total = icon_sz + gap + tw;
-        let x0 = b.x + (b.w - total) * 0.5;
-        let iy = b.y + (b.h - icon_sz) * 0.5;
-        c.icon(svg, x0, iy, icon_sz, fg)?;
-        c.text(label, rect(x0 + icon_sz + gap, b.y, tw + 4.0 * u, b.h), font_size, fg, Align::Leading)?;
+        if label.is_empty() {
+            c.icon(svg, b.x + (b.w - icon_sz) * 0.5, b.y + (b.h - icon_sz) * 0.5, icon_sz, fg)?;
+        } else {
+            let gap = 8.0 * u;
+            let (tw, _) = c.gfx.measure(label, font_size, Font::Ui)?;
+            let total = icon_sz + gap + tw;
+            let x0 = b.x + (b.w - total) * 0.5;
+            let iy = b.y + (b.h - icon_sz) * 0.5;
+            c.icon(svg, x0, iy, icon_sz, fg)?;
+            c.text(label, rect(x0 + icon_sz + gap, b.y, tw + 4.0 * u, b.h), font_size, fg, Align::Leading)?;
+        }
     } else {
         c.text(label, b.d2d(), font_size, fg, Align::Centre)?;
     }
     Ok(())
 }
 
-/// Paints a Windows 11-style pill toggle (40×20 logical px) matching `controls.slint`'s `Toggle`.
-pub fn paint_toggle(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, on: bool, state: ControlState) -> Result<()> {
+/// Paints a push button matching `controls.slint`'s `Button`.
+pub fn paint_button(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'_>) -> Result<()> {
+    paint_button_danger(c, t, u, b, p, false)
+}
+
+/// Paints an animated Windows 11-style pill toggle (`progress` in `0.0..=1.0`, `0` = off, `1` = on).
+pub fn paint_toggle_anim(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, progress: f32, state: ControlState) -> Result<()> {
+    let p = progress.clamp(0.0, 1.0);
     let radius = b.h * 0.5;
+    let lerp = |a: Rgba, b: Rgba, k: f32| {
+        Rgba([
+            a.0[0] + (b.0[0] - a.0[0]) * k,
+            a.0[1] + (b.0[1] - a.0[1]) * k,
+            a.0[2] + (b.0[2] - a.0[2]) * k,
+            a.0[3] + (b.0[3] - a.0[3]) * k,
+        ])
+    };
     let (track, border, knob) = if state == ControlState::Disabled {
         (t.control, Some(t.control_stroke), t.text_off)
-    } else if on {
-        let fill = match state {
-            ControlState::Pressed => t.accent_pressed,
-            ControlState::Hover => t.accent_hover,
-            _ => t.accent,
-        };
-        (fill, None, t.on_accent)
     } else {
-        let fill = match state {
+        let off_fill = match state {
             ControlState::Pressed => t.control_pressed,
             ControlState::Hover => t.control_hover,
             _ => t.control,
         };
-        (fill, Some(t.stroke_strong), t.text_2)
+        let on_fill = match state {
+            ControlState::Pressed => t.accent_pressed,
+            ControlState::Hover => t.accent_hover,
+            _ => t.accent,
+        };
+        let track = lerp(off_fill, on_fill, p);
+        let border = (p < 0.99).then_some(t.stroke_strong.with_alpha(t.stroke_strong.0[3] * (1.0 - p)));
+        let knob = lerp(t.text_2, t.on_accent, p);
+        (track, border, knob)
     };
     c.fill_round(b.d2d(), radius, track)?;
     if let Some(border) = border {
         c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, 1.0, border)?;
     }
-    let knob_r = match state {
-        ControlState::Hover => 6.5 * u,
-        ControlState::Pressed => 5.5 * u,
-        _ => 6.0 * u,
+    let knob_h = match state {
+        ControlState::Hover => 13.0 * u,
+        ControlState::Pressed => 12.0 * u,
+        _ => 12.0 * u,
     };
-    let pad = 4.0 * u + knob_r;
-    let cx = if on { b.x + b.w - pad } else { b.x + pad };
-    let cy = b.y + b.h * 0.5;
-    c.fill_circle(cx, cy, knob_r, knob)
+    let knob_w = if state == ControlState::Pressed { 16.0 * u } else { knob_h };
+    let pad = 4.0 * u;
+    let x_off = b.x + pad;
+    let x_on = b.x + b.w - pad - knob_w;
+    let kx = x_off + (x_on - x_off) * p;
+    let ky = b.y + (b.h - knob_h) * 0.5;
+    c.fill_round(rect(kx, ky, knob_w, knob_h), knob_h * 0.5, knob)
+}
+
+/// Paints a Windows 11-style pill toggle (40×20 logical px) matching `controls.slint`'s `Toggle`.
+pub fn paint_toggle(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, on: bool, state: ControlState) -> Result<()> {
+    paint_toggle_anim(c, t, u, b, if on { 1.0 } else { 0.0 }, state)
 }
 
 /// Paints a horizontal progress bar (4 logical px high).
