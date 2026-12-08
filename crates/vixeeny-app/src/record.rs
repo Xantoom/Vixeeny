@@ -738,6 +738,13 @@ fn plan(
         files: !replay,
         buffers: Default::default(),
     };
+    let extension = container.extension();
+    // Compute the output file while `encoder-device` initializes in parallel on its background thread.
+    let first_file = if replay {
+        None
+    } else {
+        Some(output_file(config, None, window, &monitor, Some(&monitors), output_size, extension)?)
+    };
     // An HDR monitor is captured as it is on the GPU path, which keeps it or tone maps it as the screenshots are;
     // without it, a recording to SDR leaves the conversion to Windows.
     let levels = monitor
@@ -749,7 +756,6 @@ fn plan(
         record.gpu = gpu.as_ref().map(|g| Arc::clone(&g.pipeline));
     }
 
-    let extension = container.extension();
     // The replay's folder is made when the replay starts (not before it is ever used).
     let mut folder = replay
         .then(|| vixeeny_common::paths::ready_dir(&config.paths.replays, vixeeny_common::paths::DEFAULT_REPLAYS))
@@ -760,10 +766,10 @@ fn plan(
         // Named after its game, as it was at the start: at the save, another window may be in front, or the game gone.
         let game = game.cloned();
         let save: SaveNamer =
-            Box::new(move || output_file(&config, game.as_ref(), None, &monitor, output_size, extension));
+            Box::new(move || output_file(&config, game.as_ref(), None, &monitor, None, output_size, extension));
         (Box::new(|_| PathBuf::new()), Some(save))
     } else {
-        let first = output_file(config, None, window, &monitor, output_size, extension)?;
+        let first = first_file.unwrap_or_default();
         folder = first.parent().map(PathBuf::from);
         let namer = Box::new(move |part: u32| {
             if part == 0 {
@@ -806,6 +812,7 @@ fn output_file(
     game: Option<&vixeeny_platform::WindowInfo>,
     filmed: Option<&vixeeny_platform::WindowInfo>,
     monitor: &vixeeny_platform::MonitorInfo,
+    monitors: Option<&[vixeeny_platform::MonitorInfo]>,
     size: (u32, u32),
     extension: &str,
 ) -> anyhow::Result<PathBuf> {
@@ -832,7 +839,10 @@ fn output_file(
         )
     };
     let dir = vixeeny_common::paths::ready_dir(folder, fallback).context("cannot make the videos folder")?;
-    let monitors = vixeeny_platform::monitors()?;
+    let monitors = match monitors {
+        Some(list) => list.to_vec(),
+        None => vixeeny_platform::monitor_layout()?,
+    };
     let now = vixeeny_platform::local_time();
     let snapshot = crate::still::Snapshot {
         monitors: monitors.clone(),

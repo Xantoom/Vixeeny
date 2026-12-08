@@ -57,14 +57,14 @@ fn start_elevated(endpoint: &Endpoint) -> bool {
     if elevation::rights() != Rights::Limited {
         return false;
     }
+    // Already running: this start opens its settings, as any second start does — skip the Task Scheduler COM RPC.
+    if endpoint.connect().is_ok() {
+        return false;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     if !exe.parent().is_some_and(elevation::protected_install) || !elevation::task_starts(&exe) {
-        return false;
-    }
-    // Already running: this start opens its settings, as any second start does.
-    if endpoint.connect().is_ok() {
         return false;
     }
     // The start with the session follows the program, written by this process, which has the user's own rights.

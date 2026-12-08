@@ -158,9 +158,48 @@ pub fn is_full_screen(window: &WindowInfo, monitors: &[MonitorInfo]) -> bool {
 pub struct Detector {
     signals: GameSignals,
     read_at: Option<Instant>,
+    refreshing: Option<std::sync::mpsc::Receiver<GameSignals>>,
 }
 
 impl Detector {
+    /// Starts reading launcher/registry game signals in the background so the first fullscreen event does not stall.
+    pub fn warm(&mut self) {
+        self.start_refresh();
+    }
+
+    fn start_refresh(&mut self) {
+        if self.refreshing.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("game-signals".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let _ = tx.send(GameSignals::read());
+            })
+            .is_ok()
+        {
+            self.refreshing = Some(rx);
+        }
+    }
+
+    fn poll_refresh(&mut self) {
+        if let Some(rx) = &self.refreshing {
+            match rx.try_recv() {
+                Ok(fresh) => {
+                    self.signals = fresh;
+                    self.read_at = Some(Instant::now());
+                    self.refreshing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.refreshing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     /// The full-screen game in the foreground, if there is one.
     pub fn game_in_front(&mut self, lists: Lists<'_>) -> Option<WindowInfo> {
         let window = crate::foreground_window().ok()??;
@@ -176,20 +215,36 @@ impl Detector {
     /// A game protected by an anti-cheat hides its executable's path: it is then known by its file name alone (in
     /// `exe_path` too).
     fn game(&mut self, mut window: WindowInfo, lists: Lists<'_>) -> Option<WindowInfo> {
+        if is_ours(&window) {
+            return None;
+        }
+        // Check full-screen before `process_name` (`CreateToolhelp32Snapshot`) so elevated non-fullscreen windows never
+        // trigger a system-wide process walk.
+        let monitors = crate::monitor_layout().ok()?;
+        let full_screen = is_full_screen(&window, &monitors);
+        if !full_screen {
+            return None;
+        }
         let protected = window.exe_path.is_none();
         if protected {
             window.exe_path = Some(crate::process_name(window.pid)?);
         }
         let path = window.exe_path.clone()?;
         let exe = exe_name(&path)?;
-        let monitors = crate::monitor_layout().ok()?;
-        let full_screen = is_full_screen(&window, &monitors);
-        if !full_screen || is_ours(&window) {
-            return None;
-        }
-        if self.read_at.is_none_or(|t| t.elapsed() >= READ_AGAIN) {
-            self.signals = GameSignals::read();
-            self.read_at = Some(Instant::now());
+        self.poll_refresh();
+        if self.read_at.is_none() {
+            if let Some(rx) = self.refreshing.take()
+                && let Ok(fresh) = rx.recv()
+            {
+                self.signals = fresh;
+                self.read_at = Some(Instant::now());
+            } else {
+                self.signals = GameSignals::read();
+                self.read_at = Some(Instant::now());
+            }
+        } else if self.read_at.is_some_and(|t| t.elapsed() >= READ_AGAIN) {
+            // Refresh launcher/registry signals off the daemon's main hotkey thread.
+            self.start_refresh();
         }
         let facts = Facts {
             full_screen,

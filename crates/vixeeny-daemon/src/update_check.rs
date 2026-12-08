@@ -40,21 +40,26 @@ pub fn spawn(config_path: Option<PathBuf>) {
 }
 
 fn checks(app: &std::path::Path, config_path: Option<&std::path::Path>, nudges: &Receiver<()>) {
-    // A version downloaded before goes in now (this daemon stops, the new one starts).
-    match std::process::Command::new(app).args(["--update", "pending"]).spawn() {
-        Ok(mut child) => {
-            let _ = child.wait();
+    // A version downloaded before goes in now (this daemon stops, the new one starts). Skip spawning `vixeeny-app` when
+    // no staged/backup files exist and `update.json` already records the current version with no ready update.
+    if needs_pending(app) {
+        match std::process::Command::new(app).args(["--update", "pending"]).spawn() {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(e) => tracing::warn!("cannot start the pending update: {e}"),
         }
-        Err(e) => tracing::warn!("cannot start the pending update: {e}"),
     }
     loop {
-        let enabled = config_path.and_then(|p| Config::load(p).ok()).is_none_or(|c| c.general.check_updates);
-        if enabled {
-            match std::process::Command::new(app).args(["--update", "background"]).spawn() {
-                Ok(mut child) => {
-                    let _ = child.wait();
+        if update_due() {
+            let enabled = config_path.and_then(|p| Config::load(p).ok()).is_none_or(|c| c.general.check_updates);
+            if enabled {
+                match std::process::Command::new(app).args(["--update", "background"]).spawn() {
+                    Ok(mut child) => {
+                        let _ = child.wait();
+                    }
+                    Err(e) => tracing::warn!("cannot start the update check: {e}"),
                 }
-                Err(e) => tracing::warn!("cannot start the update check: {e}"),
             }
         }
         // Blocked until Windows reports something; what came during the check counts as done.
@@ -63,6 +68,58 @@ fn checks(app: &std::path::Path, config_path: Option<&std::path::Path>, nudges: 
             return;
         }
     }
+}
+
+const CHECK_INTERVAL_SECS: u64 = 12 * 3600;
+
+fn update_state_text() -> Option<String> {
+    let path = vixeeny_common::paths::config_dir()?.join("update.json");
+    std::fs::read_to_string(path).ok()
+}
+
+fn needs_pending(app: &std::path::Path) -> bool {
+    if let Some(dir) = app.parent()
+        && (dir.join(".update-staged").exists() || dir.join(".update-backup").exists())
+    {
+        return true;
+    }
+    let Some(text) = update_state_text() else {
+        return true;
+    };
+    !state_is_clean_for(&text, env!("CARGO_PKG_VERSION"))
+}
+
+fn update_due() -> bool {
+    let Some(text) = update_state_text() else {
+        return true;
+    };
+    let Some(checked_at) = json_u64(&text, "checked_at") else {
+        return true;
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    now.saturating_sub(checked_at) >= CHECK_INTERVAL_SECS
+}
+
+fn state_is_clean_for(json: &str, version: &str) -> bool {
+    let has_ready = json
+        .find("\"ready\"")
+        .and_then(|i| json[i + 7..].split_once(':'))
+        .is_none_or(|(_, rest)| !rest.trim_start().starts_with("null"));
+    if has_ready {
+        return false;
+    }
+    let expected = format!("\"{version}\"");
+    json.find("\"last_run\"")
+        .and_then(|i| json[i + 10..].split_once(':'))
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with(&expected))
+}
+
+fn json_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)?;
+    let (_, rest) = json[idx + needle.len()..].split_once(':')?;
+    let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 fn nudge() {
@@ -120,5 +177,21 @@ fn on_network() {
     let status = unsafe { NotifyUnicastIpAddressChange(AF_UNSPEC, Some(changed), None, false, &raw mut handle) };
     if status != NO_ERROR {
         tracing::warn!("no network notifications: the update check runs at start and wake only");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_checked_at_and_clean_state() {
+        let clean = r#"{"checked_at": 1700000000, "ready": null, "last_run": "1.0.0-RC.4"}"#;
+        assert_eq!(json_u64(clean, "checked_at"), Some(1_700_000_000));
+        assert!(state_is_clean_for(clean, "1.0.0-RC.4"));
+        assert!(!state_is_clean_for(clean, "1.0.0"));
+
+        let pending = r#"{"checked_at": 1700000000, "ready": {"version": "1.0.1"}, "last_run": "1.0.0-RC.4"}"#;
+        assert!(!state_is_clean_for(pending, "1.0.0-RC.4"));
     }
 }

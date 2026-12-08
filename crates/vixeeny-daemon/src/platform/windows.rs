@@ -59,7 +59,9 @@ struct ForegroundGames {
 impl Games for ForegroundGames {
     fn hook(&mut self, tx: EventTx) -> bool {
         let hooked = vixeeny_platform::on_foreground_change(move |w| tx.send(Event::Foreground(w.0)));
-        if !hooked {
+        if hooked {
+            self.detector.warm();
+        } else {
             tracing::warn!("Windows refused the foreground hook: games are not detected");
         }
         hooked

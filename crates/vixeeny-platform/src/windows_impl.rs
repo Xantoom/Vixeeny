@@ -98,6 +98,7 @@ fn listed(with_hdr: bool) -> Result<Vec<MonitorInfo>> {
         return Err(PlatformError::Os("EnumDisplayMonitors failed".into()));
     }
     let outputs = if with_hdr { dxgi_outputs() } else { Vec::new() };
+    let paths = if outputs.iter().any(|(_, hdr, ..)| *hdr) { query_display_paths() } else { None };
     let mut out = Vec::with_capacity(handles.len());
     for handle in handles {
         let mut info = MONITORINFOEXW::default();
@@ -119,7 +120,7 @@ fn listed(with_hdr: bool) -> Result<Vec<MonitorInfo>> {
             work: rect_of(info.monitorInfo.rcWork),
             primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
             dpi: dpi_x,
-            hdr: hdr_of(&outputs, MonitorId(handle.0 as usize as u64)),
+            hdr: hdr_of(&outputs, paths.as_deref(), MonitorId(handle.0 as usize as u64)),
         });
     }
     Ok(out)
@@ -696,7 +697,9 @@ pub fn on_foreground_change(changed: impl Fn(WindowId) + Send + 'static) -> bool
         WATCH.with(|w| {
             if let Some(watch) = &mut *w.borrow_mut() {
                 follow(watch, hwnd);
-                (watch.changed)(WindowId(hwnd.0 as usize as u64));
+                if watch.front.1 {
+                    (watch.changed)(WindowId(hwnd.0 as usize as u64));
+                }
             }
         });
     }
@@ -712,11 +715,13 @@ pub fn on_foreground_change(changed: impl Fn(WindowId) + Send + 'static) -> bool
             if hwnd != watch.front.0 {
                 return;
             }
-            // Told only when it goes full screen or leaves it, not at every move.
+            // Told only when it enters full screen, not at every move or non-fullscreen transition.
             let full = fills_its_monitor(hwnd);
             if full != watch.front.1 {
                 watch.front.1 = full;
-                (watch.changed)(WindowId(hwnd.0 as usize as u64));
+                if full {
+                    (watch.changed)(WindowId(hwnd.0 as usize as u64));
+                }
             }
         });
     }
@@ -1302,13 +1307,27 @@ pub fn reveal(path: &str) -> Result<()> {
     if result.0 as usize > 32 { Ok(()) } else { Err(PlatformError::Os(format!("cannot show {path}"))) }
 }
 
-/// The DXGI outputs of every graphics card: `(monitor, is HDR, peak nits, GDI device name)`. One factory for all the
-/// monitors (making one takes milliseconds).
+/// The DXGI outputs of every graphics card: `(monitor, is HDR, peak nits, GDI device name)`. Reuses a thread-local
+/// factory while `IsCurrent()` stays true (creating a fresh factory takes milliseconds on the capture hot path).
 fn dxgi_outputs() -> Vec<(u64, bool, f32, [u16; 32])> {
+    thread_local! {
+        static FACTORY: std::cell::RefCell<Option<IDXGIFactory1>> = const { std::cell::RefCell::new(None) };
+    }
     let mut found = Vec::new();
     // SAFETY: plain DXGI enumeration; every interface is reference counted by the bindings.
     unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+        let factory = FACTORY.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(existing) = slot.as_ref()
+                && existing.IsCurrent().as_bool()
+            {
+                return Some(existing.clone());
+            }
+            let fresh = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+            *slot = Some(fresh.clone());
+            Some(fresh)
+        });
+        let Some(factory) = factory else {
             return found;
         };
         let mut adapter_index = 0;
@@ -1327,19 +1346,9 @@ fn dxgi_outputs() -> Vec<(u64, bool, f32, [u16; 32])> {
     found
 }
 
-/// The HDR parameters of `monitor` among `outputs`, `None` when it shows SDR.
-fn hdr_of(outputs: &[(u64, bool, f32, [u16; 32])], monitor: MonitorId) -> Option<HdrInfo> {
-    let (_, hdr, peak, name) = outputs.iter().find(|(m, ..)| *m == monitor.0)?;
-    hdr.then(|| HdrInfo {
-        sdr_white_nits: sdr_white_nits(name).unwrap_or(80.0),
-        peak_nits: if *peak > 0.0 { *peak } else { 1000.0 },
-    })
-}
-
-/// SDR white level of the display whose GDI name is `gdi_name`, in nits.
-fn sdr_white_nits(gdi_name: &[u16; 32]) -> Option<f32> {
-    // SAFETY: the buffers are sized by `GetDisplayConfigBufferSizes`; the request structs have their header size and
-    // type set before each call.
+/// Active display configuration paths, queried once per monitor enumeration instead of once per HDR monitor.
+fn query_display_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    // SAFETY: buffers are sized by `GetDisplayConfigBufferSizes`.
     unsafe {
         let (mut paths_len, mut modes_len) = (0u32, 0u32);
         GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len).ok().ok()?;
@@ -1355,7 +1364,29 @@ fn sdr_white_nits(gdi_name: &[u16; 32]) -> Option<f32> {
         )
         .ok()
         .ok()?;
-        for path in paths.iter().take(paths_len as usize) {
+        paths.truncate(paths_len as usize);
+        Some(paths)
+    }
+}
+
+/// The HDR parameters of `monitor` among `outputs`, `None` when it shows SDR.
+fn hdr_of(
+    outputs: &[(u64, bool, f32, [u16; 32])],
+    paths: Option<&[DISPLAYCONFIG_PATH_INFO]>,
+    monitor: MonitorId,
+) -> Option<HdrInfo> {
+    let (_, hdr, peak, name) = outputs.iter().find(|(m, ..)| *m == monitor.0)?;
+    hdr.then(|| HdrInfo {
+        sdr_white_nits: paths.and_then(|p| sdr_white_nits(p, name)).unwrap_or(80.0),
+        peak_nits: if *peak > 0.0 { *peak } else { 1000.0 },
+    })
+}
+
+/// SDR white level of the display whose GDI name is `gdi_name`, in nits.
+fn sdr_white_nits(paths: &[DISPLAYCONFIG_PATH_INFO], gdi_name: &[u16; 32]) -> Option<f32> {
+    // SAFETY: the request structs have their header size and type set before each call.
+    unsafe {
+        for path in paths {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -1389,7 +1420,9 @@ fn sdr_white_nits(gdi_name: &[u16; 32]) -> Option<f32> {
 /// HDR parameters of `monitor`, or `None` when it shows SDR (or they cannot be read, in which case capturing as SDR is
 /// the safe choice).
 pub fn hdr_info(monitor: MonitorId) -> Option<HdrInfo> {
-    hdr_of(&dxgi_outputs(), monitor)
+    let outputs = dxgi_outputs();
+    let paths = outputs.iter().any(|(_, hdr, ..)| *hdr).then(query_display_paths).flatten();
+    hdr_of(&outputs, paths.as_deref(), monitor)
 }
 
 /// `ProductName` and `FileDescription` from the executable's version resource. Missing or unreadable resources give

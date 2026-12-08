@@ -37,8 +37,11 @@ impl ProcessSpawner {
 }
 
 /// Detects the hardware encoders in the background (`vixeeny-app --warm-probe`), as soon as the daemon starts, so the
-/// settings and the first recording find the answer in the cache.
+/// settings and the first recording find the answer in the cache. Skipped when the cache file is already present.
 pub fn warm_probe() {
+    if vixeeny_common::paths::hw_cache_file().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() > 0) {
+        return;
+    }
     let Ok(spawner) = ProcessSpawner::next_to_current_exe() else {
         return;
     };
