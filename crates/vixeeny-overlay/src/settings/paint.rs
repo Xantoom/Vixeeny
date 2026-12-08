@@ -724,6 +724,7 @@ fn row_height(row: &Row, u: f32) -> f32 {
     let base = match (&row.kind, row.picker) {
         (Kind::Choice(_), Picker::Edge | Picker::Corner) => 138.0,
         (Kind::Slider { .. }, _) if row.meter => 74.0,
+        (Kind::Folder, _) => 64.0,
         (Kind::Colour { .. }, _) => 60.0,
         _ if !row.detail.is_empty() => 64.0,
         _ => 56.0,
@@ -765,19 +766,36 @@ fn paint_row(
         }
     }
 
-    let label_x = b.x + pad + indent;
+    let val = row.value(inp.config);
+    let is_folder = matches!(row.kind, Kind::Folder);
+    let lead = if is_folder { (36.0 * u).round() } else { 0.0 };
+    if is_folder {
+        let isz = (20.0 * u).round();
+        c.icon(crate::icons::FOLDER, b.x + pad + indent + 1.0 * u, b.y + (b.h - isz) * 0.5, isz, fg)?;
+    }
+
+    let sub_text = if is_folder {
+        match &val {
+            Value::Text(s) => s.as_str(),
+            _ => "",
+        }
+    } else {
+        row.detail.as_str()
+    };
+
+    let label_x = b.x + pad + indent + lead;
     let preview_w = if row.preview.is_empty() { 0.0 } else { 44.0 * u };
     let badges_w =
         (if row.info.is_empty() { 0.0 } else { 22.0 * u }) + (if row.warning.is_empty() { 0.0 } else { 22.0 * u });
-    let label_w = (b.w - 2.0 * pad - indent - val_w - preview_w - 16.0 * u).max(80.0);
-    let has_sub = !row.detail.is_empty();
+    let label_w = (b.w - 2.0 * pad - indent - lead - val_w - preview_w - 16.0 * u).max(80.0);
+    let has_sub = !sub_text.is_empty();
     let label_y = if has_sub { b.y + 11.0 * u } else { b.y };
     let label_h = if has_sub { 20.0 * u } else { b.h };
     let label_box = Box2::new(label_x, b.y + 4.0 * u, label_w, b.h - 8.0 * u);
     c.push_round_clip(label_box.d2d(), 2.0)?;
     c.text(&row.label, rect(label_x, label_y, (label_w - badges_w).max(40.0), label_h), 14.0 * u, fg, Align::Leading)?;
     if has_sub {
-        c.text(&row.detail, rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
+        c.text(sub_text, rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
     }
     c.pop_layer();
 
@@ -806,7 +824,6 @@ fn paint_row(
     }
 
     let val_x = b.x + b.w - pad - val_w;
-    let val = row.value(inp.config);
     let ch = (32.0 * u).round();
     let cy = b.y + (b.h - ch) * 0.5;
     let mut ctl_left = val_x;
@@ -822,9 +839,13 @@ fn paint_row(
             ctl_left = tb.x;
             let target = Target::RowToggle(row.id.clone());
             let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
+            if matches!(st, ControlState::Hover | ControlState::Pressed) {
+                let bg = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+                c.fill_rect(b.d2d(), bg)?;
+            }
             paint_toggle_anim(c, t, u, tb, progress, st)?;
             if enabled {
-                hits.push(Hit { rect: tb.inset(-4.0 * u, -6.0 * u), target, slider_range: None });
+                hits.push(Hit { rect: b, target, slider_range: None });
             }
         }
         Kind::Choice(options) => {
@@ -973,12 +994,12 @@ fn paint_row(
             );
             let mark = row.mark.map(|m| (m - *min) as f32 / span);
             let shown = format_num(n, row);
-            let val_txt_w = (76.0 * u).round();
-            let slider_w = (val_w - val_txt_w - 8.0 * u).max(60.0 * u);
+            let val_txt_w = (52.0 * u).round();
+            let slider_w = (val_w - val_txt_w - 12.0 * u).max(60.0 * u);
             let sy = if row.meter { b.y + 12.0 * u } else { cy };
             let sb = Box2::new(val_x, sy, slider_w, ch);
             paint_slider_anim(c, t, u, sb, SliderProps { fraction: frac, mark, thumb_k, state: st })?;
-            c.text(&shown, rect(val_x + slider_w + 8.0 * u, sy, val_txt_w, ch), 13.0 * u, fg, Align::Trailing)?;
+            c.text(&shown, rect(val_x + slider_w + 12.0 * u, sy, val_txt_w, ch), 13.0 * u, t.text_2, Align::Trailing)?;
             if row.meter {
                 let lv = anim.target("mic:level", inp.mic_level, 80, Ease::Out, inp.now);
                 let mb = Box2::new(val_x, sy + ch + 6.0 * u, val_w, 6.0 * u);
@@ -1068,45 +1089,36 @@ fn paint_row(
             }
         }
         Kind::Folder => {
-            let cur = match &val {
-                Value::Text(s) => s.as_str(),
-                _ => "",
-            };
-            let open_w = ch;
-            let browse_w = (32.0 * u).round();
-            let text_w = (val_w - open_w - browse_w - 8.0 * u).max(80.0 * u);
-            let tb = Box2::new(val_x, cy, text_w, ch);
-            paint_text_box_anim(
-                c,
-                t,
-                u,
-                tb,
-                TextBoxProps { text: cur, placeholder: "", focused: false, caret: None, state: ControlState::Idle },
-                0.0,
-            )?;
-            let bb = Box2::new(val_x + text_w + 4.0 * u, cy, browse_w, ch);
-            let ob = Box2::new(bb.x + browse_w + 4.0 * u, cy, open_w, ch);
+            let show_lbl = tr(Key::UiShow, inp.lang);
+            let change_lbl = tr(Key::UiChange, inp.lang);
+            let (sw, bh) = measure_button(c.gfx, u, show_lbl, false)?;
+            let (cw, _) = measure_button(c.gfx, u, change_lbl, false)?;
+            let gap = (8.0 * u).round();
+            let bb = Box2::new(b.x + b.w - pad - cw, cy, cw, bh);
+            let ob = Box2::new(bb.x - gap - sw, cy, sw, bh);
+            ctl_left = ob.x;
             let bt = Target::RowBrowse(row.id.clone());
             let ot = Target::RowOpenFolder(row.id.clone());
             let bst = ctrl_state(&bt, inp.hover, inp.pressed, enabled);
             let ost = ctrl_state(&ot, inp.hover, inp.pressed, true);
-            paint_button(c, t, u, bb, ButtonProps { label: "…", icon: None, style: ButtonStyle::Normal, state: bst })?;
             paint_button(
                 c,
                 t,
                 u,
                 ob,
-                ButtonProps {
-                    label: "",
-                    icon: Some(crate::icons::FOLDER_OPEN),
-                    style: ButtonStyle::Normal,
-                    state: ost,
-                },
+                ButtonProps { label: show_lbl, icon: None, style: ButtonStyle::Normal, state: ost },
             )?;
+            paint_button(
+                c,
+                t,
+                u,
+                bb,
+                ButtonProps { label: change_lbl, icon: None, style: ButtonStyle::Normal, state: bst },
+            )?;
+            hits.push(Hit { rect: ob, target: ot, slider_range: None });
             if enabled {
                 hits.push(Hit { rect: bb, target: bt, slider_range: None });
             }
-            hits.push(Hit { rect: ob, target: ot, slider_range: None });
         }
         Kind::Info => {
             let text = match &val {

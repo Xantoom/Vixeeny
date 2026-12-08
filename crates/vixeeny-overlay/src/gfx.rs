@@ -84,6 +84,8 @@ pub enum Align {
     Trailing,
 }
 
+type FormatKey = (u8, u32, u32, u8, bool, bool);
+
 pub struct Gfx {
     pub d3d: ID3D11Device,
     pub factory: ID2D1Factory1,
@@ -94,7 +96,7 @@ pub struct Gfx {
     dwrite: IDWriteFactory,
     inter: Option<IDWriteFontCollection>,
     icons: RefCell<HashMap<usize, Option<ID2D1PathGeometry>>>,
-    formats: RefCell<HashMap<(u8, u32, u32), windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>>,
+    formats: RefCell<HashMap<FormatKey, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>>,
 }
 
 pub(crate) fn d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
@@ -370,14 +372,18 @@ impl Gfx {
         self.new_bitmap((w, h), stride, pixels, DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)
     }
 
-    fn format(
+    /// Returns an immutable, cached `IDWriteTextFormat` configured with exact wrapping and alignment.
+    fn format_with(
         &self,
         size: f32,
         font: Font,
         weight: DWRITE_FONT_WEIGHT,
+        align: Align,
+        center_y: bool,
+        wrap: bool,
     ) -> Result<windows::Win32::Graphics::DirectWrite::IDWriteTextFormat> {
         let clamped = size.max(1.0);
-        let key = (font as u8, weight.0 as u32, clamped.to_bits());
+        let key = (font as u8, weight.0 as u32, clamped.to_bits(), align as u8, center_y, wrap);
         if let Some(cached) = self.formats.borrow().get(&key) {
             return Ok(cached.clone());
         }
@@ -385,9 +391,9 @@ impl Gfx {
             (Font::Inter, Some(c)) => (INTER_FAMILY, Some(c)),
             _ => (UI_FONT, None),
         };
-        // SAFETY: plain creation call; the strings outlive it.
+        // SAFETY: plain creation and configuration calls; the strings outlive the call.
         let fmt = unsafe {
-            self.dwrite.CreateTextFormat(
+            let fmt = self.dwrite.CreateTextFormat(
                 &HSTRING::from(family),
                 collection,
                 weight,
@@ -395,7 +401,22 @@ impl Gfx {
                 DWRITE_FONT_STRETCH_NORMAL,
                 clamped,
                 w!("en-us"),
-            )?
+            )?;
+            fmt.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
+            if center_y {
+                fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            }
+            fmt.SetTextAlignment(match align {
+                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Centre => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            if font == Font::Inter {
+                let ascent =
+                    vixeeny_editor::text::font().horizontal_line_metrics(clamped).map_or(clamped * 0.95, |m| m.ascent);
+                fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, clamped * 1.25, ascent)?;
+            }
+            fmt
         };
         self.formats.borrow_mut().insert(key, fmt.clone());
         Ok(fmt)
@@ -403,19 +424,10 @@ impl Gfx {
 
     /// `text` laid out on one line at `size` pixels.
     pub fn layout(&self, text: &str, size: f32, font: Font) -> Result<IDWriteTextLayout> {
-        let format = self.format(size, font, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let format = self.format_with(size, font, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading, false, false)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: plain calls on live objects.
-        unsafe {
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            if font == Font::Inter {
-                // The editor's own line metrics, so the field matches the drawn text.
-                let ascent =
-                    vixeeny_editor::text::font().horizontal_line_metrics(size).map_or(size * 0.95, |m| m.ascent);
-                format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.25, ascent)?;
-            }
-            self.dwrite.CreateTextLayout(&wide, &format, 100_000.0, 100_000.0)
-        }
+        unsafe { self.dwrite.CreateTextLayout(&wide, &format, 100_000.0, 100_000.0) }
     }
 
     /// Width and height of `text` on one line.
@@ -440,12 +452,11 @@ impl Gfx {
     }
 
     fn paragraph_weight(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, width: f32) -> Result<Paragraph> {
-        let format = self.format(size, Font::Ui, weight)?;
+        let format = self.format_with(size, Font::Ui, weight, Align::Leading, false, true)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut m = DWRITE_TEXT_METRICS::default();
         // SAFETY: plain calls on live objects; the out-pointer is valid.
         let layout = unsafe {
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             let layout = self.dwrite.CreateTextLayout(&wide, &format, width.max(1.0), 100_000.0)?;
             layout.GetMetrics(&mut m)?;
             layout
@@ -708,18 +719,11 @@ impl Canvas<'_> {
         align: Align,
         weight: DWRITE_FONT_WEIGHT,
     ) -> Result<()> {
-        let format = self.gfx.format(size, Font::Ui, weight)?;
+        let format = self.gfx.format_with(size, Font::Ui, weight, align, true, false)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let brush = self.brush(c)?;
         // SAFETY: plain calls on live objects.
         unsafe {
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetTextAlignment(match align {
-                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Centre => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            })?;
             let layout = self.gfx.dwrite.CreateTextLayout(
                 &wide,
                 &format,

@@ -1601,6 +1601,7 @@ mod tests {
         let look = Look::new(true, Some([0, 120, 212]), false);
         let cases = [
             ("general-100.png", Section::General, Lang::En, 1.0_f32),
+            ("image-fr-100.png", Section::Image, Lang::Fr, 1.0_f32),
             ("shortcuts-100.png", Section::Shortcuts, Lang::En, 1.0_f32),
             ("about-100.png", Section::About, Lang::En, 1.0_f32),
             ("overlay-fr-150.png", Section::Overlay, Lang::Fr, 1.5_f32),
