@@ -15,7 +15,9 @@ thiserror.workspace = true
 tracing.workspace = true
 vixeeny-common = { path = "../vixeeny-common" }
 vixeeny-editor = { path = "../vixeeny-editor" }
+vixeeny-encode = { path = "../vixeeny-encode" }
 vixeeny-platform = { path = "../vixeeny-platform" }
+vixeeny-settings = { path = "../vixeeny-settings" }
 windows-numerics = "0.3.1"
 windows = { workspace = true, features = [
     "Win32_Foundation",

@@ -41,7 +41,7 @@ fn texts(config: &Config, lang: Lang) -> SideTexts {
         .filter_map(|choice| {
             let (_, keys) = config.hotkeys.bindings().into_iter().find(|(action, _)| *action == action_of(choice))?;
             let first = keys.first().filter(|k| !k.is_empty())?;
-            Some((choice, vixeeny_ui::settings_panel::shortcut_label(first, lang)))
+            Some((choice, vixeeny_overlay::settings::shortcut_label(first, lang)))
         })
         .collect();
     SideTexts {

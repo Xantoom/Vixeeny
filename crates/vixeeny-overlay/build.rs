@@ -5,7 +5,7 @@
 fn main() {
     use std::fmt::Write as _;
 
-    let source = "../vixeeny-ui/ui/icons.slint";
+    let source = "icons.slint";
     println!("cargo:rerun-if-changed={source}");
     let text = std::fs::read_to_string(source).unwrap_or_else(|e| panic!("{source}: {e}"));
     let mut out = String::new();

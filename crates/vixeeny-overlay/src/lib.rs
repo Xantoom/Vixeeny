@@ -20,6 +20,7 @@ pub mod pin;
 pub mod popup;
 mod scene;
 pub mod scroll;
+pub mod settings;
 pub mod side;
 pub mod svg;
 pub mod theme;

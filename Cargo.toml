@@ -65,25 +65,11 @@ opt-level = 2
 [profile.dev.package.vixeeny-stitch]
 opt-level = 2
 
-# The settings window's tests render whole pages in software, dozens of times: Slint's renderer, unoptimized, takes
-# seconds. Built once (dependencies are cached).
-[profile.dev.package.i-slint-renderer-software]
-opt-level = 2
-
-[profile.dev.package.i-slint-core]
-opt-level = 2
-
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
-
-# The interface's generated code is not where the time goes (Slint's renderer is, optimized for
-# speed): built in parallel and for size, it compiles in half the time and is a third smaller.
-[profile.release.package.vixeeny-ui]
-codegen-units = 16
-opt-level = "s"
 
 # For trying a change in the real app: optimized like a release, without its link-time optimization and with the
 # crates built in parallel and incrementally; a few times faster to rebuild. Releases keep `release`.

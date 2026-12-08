@@ -782,7 +782,7 @@ fn pick(
         session,
         scale,
         &screens,
-        vixeeny_ui::theme::default_look(),
+        crate::settings::look_of(&config),
         move |command, session| {
             // The zone copied or saved is the one the shortcut of the last zone takes again.
             if matches!(command, Command::Copy | Command::CopyText | Command::Save | Command::SaveAs)
@@ -934,7 +934,7 @@ fn edit_picture(config: Config, args: &[String]) -> anyhow::Result<()> {
         session,
         scale,
         &screens,
-        vixeeny_ui::theme::default_look(),
+        crate::settings::look_of(&config),
         move |command, session| {
             output_command(&config, &snapshot, ActionId::CaptureRegion, command, session, None).unwrap_or(false)
         },

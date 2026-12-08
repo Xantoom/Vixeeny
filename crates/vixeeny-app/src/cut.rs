@@ -243,7 +243,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         .context("no monitor")?;
     let u = monitor.dpi.max(48) as f32 / 96.0;
     let geometry = vixeeny_overlay::cutter::placement(monitor.work, u, frames.aspect);
-    let cutter = Cutter::new(geometry, monitor.dpi, vixeeny_ui::theme::default_look(), frames, texts(lang, &path))
+    let cutter = Cutter::new(geometry, monitor.dpi, crate::settings::look_of(&config), frames, texts(lang, &path))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let options = export_options(&clip, lang);

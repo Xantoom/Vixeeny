@@ -799,25 +799,6 @@ fn game_lists(config: &Config) -> vixeeny_platform::games::Lists<'_> {
     vixeeny_platform::games::Lists { always: &config.replay.always, never: &config.replay.never }
 }
 
-/// Light or dark, the system accent, the title-bar styling: what every window of this process starts from.
-fn init_look(config: &Config) {
-    vixeeny_ui::theme::set_default(settings::look_of(config));
-    vixeeny_ui::theme::set_dresser(|handle, look| {
-        let id = vixeeny_platform::WindowId(handle);
-        // Slint's icon does not reach the taskbar: the executable's own does.
-        vixeeny_platform::set_exe_icon(id);
-        let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
-        // With Windows' transparency effects off, Windows draws a plain colour instead: the window draws its own.
-        vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id)
-    });
-    vixeeny_ui::theme::set_foreground(vixeeny_platform::foreground_handle);
-    vixeeny_ui::theme::set_colour_watcher(|handle, f| {
-        vixeeny_platform::on_colour_change(vixeeny_platform::WindowId(handle), f);
-    });
-    // The settings as they are on the disk now: the theme `system` follows Windows.
-    vixeeny_ui::theme::set_look_source(|| settings::look_of(&Config::current()));
-}
-
 fn run() -> anyhow::Result<()> {
     if let Err(e) = vixeeny_platform::set_app_id() {
         tracing::warn!("{e}");
@@ -835,10 +816,7 @@ fn run() -> anyhow::Result<()> {
         // The recording widget, a process of its own (see `widget`).
         Some("--widget") => return widget::run_child(&config, &args[1..]),
         // The settings window, a process of its own (see `settings`).
-        Some("--settings") => {
-            init_look(&config);
-            return settings::run_child(config, &args[1..]);
-        }
+        Some("--settings") => return settings::run_child(config, &args[1..]),
         // A notification card (see `toast`).
         Some("--toast") => return toast::run_child(&args[1..]),
         Some("--toast-host") => return toast::run_host(),

@@ -382,7 +382,7 @@ fn annotate(
         session,
         scale,
         &screens,
-        vixeeny_ui::theme::default_look(),
+        crate::settings::look_of(&config),
         move |command, session| {
             crate::region::output_command(
                 &config,

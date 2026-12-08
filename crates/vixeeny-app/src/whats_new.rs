@@ -101,22 +101,6 @@ pub fn overlay_notes(notes: &str) -> Vec<UiNoteLine> {
         .collect()
 }
 
-/// Markdown release notes as the Slint settings window shows them.
-pub fn ui_notes(notes: &str) -> Vec<vixeeny_ui::NoteLine> {
-    use vixeeny_updater::release::{NoteKind, note_lines};
-    note_lines(notes)
-        .into_iter()
-        .map(|line| {
-            let (kind, level) = match line.kind {
-                NoteKind::Text => (0, 0),
-                NoteKind::Heading => (1, 0),
-                NoteKind::Item { level } => (2, i32::from(level)),
-            };
-            vixeeny_ui::NoteLine { kind, level, text: line.text.into() }
-        })
-        .collect()
-}
-
 pub fn run_child(config: &Config) -> anyhow::Result<()> {
     vixeeny_platform::ensure_dpi_aware();
     let lang = crate::lang(&config.general.language);

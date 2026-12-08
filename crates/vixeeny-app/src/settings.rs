@@ -10,9 +10,8 @@ use anyhow::Context;
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::{Key, Lang, tr};
 use vixeeny_common::ipc::{self, ControlRequest, Endpoint, Hello};
+use vixeeny_overlay::settings::{Bell, Line, PanelHandle, SettingsPanel, UpdateStage, UpdateView};
 use vixeeny_settings::Section;
-use vixeeny_ui::ComponentHandle;
-use vixeeny_ui::settings_panel::{Line, PanelHandle, SettingsPanel, UpdateStage, UpdateView};
 use vixeeny_updater::client;
 use vixeeny_updater::state::State as UpdateState;
 
@@ -137,12 +136,12 @@ fn update_view(lang: Lang) -> UpdateView {
     let (notes_title, notes) = match offered {
         Some(release) => (
             tr(Key::UpdateNotesOf, lang).replace("{version}", &release.version),
-            crate::whats_new::ui_notes(release.notes_in(lang)),
+            crate::whats_new::overlay_notes(release.notes_in(lang)),
         ),
         None => vixeeny_updater::changelog::running(lang)
             .or_else(|| state.notes_of(current, lang))
             .map_or_else(Default::default, |notes| {
-                (tr(Key::UpdateNotes, lang).to_owned(), crate::whats_new::ui_notes(notes))
+                (tr(Key::UpdateNotes, lang).to_owned(), crate::whats_new::overlay_notes(notes))
             }),
     };
     let view = update_card(&state, current, lang);
@@ -430,9 +429,10 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     };
     let look = look_of(&config);
-    let panel = SettingsPanel::new(config, vixeeny_platform::user_locale(), env!("CARGO_PKG_VERSION"), look)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    panel.capture_keys();
+    let panel = Rc::new(
+        SettingsPanel::new(config, vixeeny_platform::user_locale(), env!("CARGO_PKG_VERSION"), look)
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    );
     panel.set_audio_source(audio_devices);
     panel.set_machine_source(vixeeny_platform::machine::machine);
     panel.set_display(vixeeny_settings::Display {
@@ -447,7 +447,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     panel.on_meter(meter(handle.clone()));
     // The shortcuts the daemon could not register (it registers them again after each change). Windows tells when the
     // settings file or the taken shortcuts change.
-    let (config_changed, taken_changed) = (vixeeny_ui::bell::Bell::new(), vixeeny_ui::bell::Bell::new());
+    let (config_changed, taken_changed) = (Bell::new(), Bell::new());
     // Closed with the window: what listens to them holds the window's state, which goes then.
     let mut bells = vec![config_changed.clone(), taken_changed.clone()];
     if let (Some(config_dir), Some(taken)) =
@@ -474,10 +474,8 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         &taken_changed,
     );
 
-    let weak = panel.window().as_weak();
     // Saved once the changes stop for a moment: a slider sends one per step, and each save makes the daemon reload.
     // Closing the window saves what is left.
-    let saving = vixeeny_ui::slint::Timer::default();
     let unsaved = Rc::new(RefCell::new(None::<Config>));
     let pending = Rc::clone(&unsaved);
     // Others may write the file too: the window shows what they wrote and keeps it when it saves.
@@ -502,21 +500,18 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     );
     let writer = Rc::clone(&file);
     let shown_look = std::cell::Cell::new(look);
+    let panel_ref = Rc::clone(&panel);
     panel.on_change(move |config| {
         *pending.borrow_mut() = Some(config.clone());
         let (pending, writer) = (Rc::clone(&pending), Rc::clone(&writer));
-        saving.start(vixeeny_ui::slint::TimerMode::SingleShot, SAVE_DELAY, move || {
+        panel_ref.schedule_save(SAVE_DELAY.as_millis() as u32, move || {
             if let Some(config) = pending.borrow_mut().take() {
                 writer.borrow_mut().write(&config);
             }
         });
-        // Only when the look changes: dressing the window again (icon, title bar, Mica) on every change made the
-        // switches stutter.
         let look = look_of(config);
-        if shown_look.replace(look) != look
-            && let Some(w) = weak.upgrade()
-        {
-            vixeeny_ui::theme::apply(&w, look);
+        if shown_look.replace(look) != look {
+            panel_ref.apply_look(look);
         }
     });
     panel.on_browse(|current| {
@@ -529,9 +524,9 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
 
     {
         let handle = handle.clone();
-        let weak = panel.window().as_weak();
+        let panel_ref = Rc::clone(&panel);
         panel.on_section(move |section| {
-            let lang = weak.upgrade().map_or(lang, |_| crate::lang(&Config::current().general.language));
+            let lang = crate::lang(&panel_ref.config().general.language);
             match section {
                 Section::About => {
                     handle.set_lines(about_lines(lang));
@@ -626,8 +621,9 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
 
     // Keep the navigation badge current when the background updater writes its state.
     panel.set_update(&update_view(lang));
+    let mut _update_mailbox = None;
     if let Some(path) = vixeeny_updater::state::file() {
-        let changed = vixeeny_ui::bell::Bell::new();
+        let changed = Bell::new();
         bells.push(changed.clone());
         if let Some(dir) = path.parent() {
             let bell = changed.clone();
@@ -637,32 +633,26 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         }
         let stamp = move || std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
         let mut last = stamp();
-        let weak = panel.window().as_weak();
         let update_handle = panel.handle();
-        changed.on_ring(move || {
+        _update_mailbox = changed.on_ring(move || {
             let now = stamp();
             if now == last {
                 return;
             }
             last = now;
-            if let Some(window) = weak.upgrade() {
-                // An operation in this window supplies its own progress and final state.
-                if matches!(window.get_update_state(), 1 | 3 | 6) {
-                    return;
-                }
-                let lang = crate::lang(&Config::current().general.language);
-                update_handle.set_update(update_view(lang));
+            if update_handle.is_update_busy() {
+                return;
             }
+            let lang = crate::lang(&Config::current().general.language);
+            update_handle.set_update(update_view(lang));
         });
     }
     panel.select_section(if open_updates { Section::Updates } else { Section::General });
     // A second launch finds the window by this mark and brings it forward.
-    vixeeny_ui::theme::when_native(panel.window(), |handle| {
-        if let Err(e) = vixeeny_platform::tag_window(vixeeny_platform::WindowId(handle), SETTINGS_TAG) {
-            tracing::warn!("{e}");
-        }
-    });
-    let result = panel.window().run().map_err(|e| anyhow::anyhow!("{e}"));
+    if let Err(e) = vixeeny_platform::tag_window(panel.window_id(), SETTINGS_TAG) {
+        tracing::warn!("{e}");
+    }
+    let result = panel.run().map_err(|e| anyhow::anyhow!("{e}"));
     for bell in &bells {
         bell.close();
     }
@@ -681,8 +671,8 @@ fn now() -> u64 {
 }
 
 /// Light or dark by the setting (or the system), with the accent colour of the system.
-pub fn look_of(config: &Config) -> vixeeny_ui::theme::Look {
-    vixeeny_ui::theme::Look::new(crate::dark(config), vixeeny_platform::system_accent(), true)
+pub fn look_of(config: &Config) -> vixeeny_overlay::Look {
+    vixeeny_overlay::Look::new(crate::dark(config), vixeeny_platform::system_accent(), true)
 }
 
 /// The programs, microphones and outputs the audio page offers.

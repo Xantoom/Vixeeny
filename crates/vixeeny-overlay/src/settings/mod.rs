@@ -1,0 +1,1233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native Direct2D + DirectComposition settings window.
+
+mod paint;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use vixeeny_common::config::Config;
+use vixeeny_common::i18n::{Lang, tr};
+use vixeeny_common::ipc::ActionId;
+use vixeeny_encode::probe::ProbeResult;
+use vixeeny_platform::PhysicalRect;
+use vixeeny_settings::machine::Overview;
+use vixeeny_settings::{Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, rows, search};
+use windows::Win32::Foundation::LRESULT;
+use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, PostQuitMessage, SetTimer, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+};
+use windows::core::Result;
+
+use crate::controls::{Box2, NoteLine};
+use crate::gfx::Gfx;
+use crate::popup::{self, Mailbox, Popup, Sender, WM_MOUSELEAVE};
+use crate::theme::{Look, Theme};
+use crate::window::{Capture, Pointer};
+
+use self::paint::{Flyout, Hit, PaintInput, Target};
+
+const SAVE_TIMER_ID: usize = 1;
+
+/// One line of the about page.
+#[derive(Debug, Clone, Default)]
+pub struct Line {
+    pub text: String,
+    pub detail: String,
+}
+
+/// Where the update stands, for the card of the updates page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateStage {
+    #[default]
+    Idle,
+    Checking,
+    Available,
+    Downloading,
+    Ready,
+    Failed,
+    Restarting,
+}
+
+/// What the update card shows.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateView {
+    pub stage: UpdateStage,
+    pub title: String,
+    pub detail: String,
+    pub progress: f32,
+    pub action: String,
+    pub notes_title: String,
+    pub notes: Vec<NoteLine>,
+}
+
+/// The label of an action in the shortcuts table.
+pub fn action_label(action: ActionId, lang: Lang) -> &'static str {
+    tr(action.label(), lang)
+}
+
+/// Formats a stored hotkey string (`Ctrl+Shift+KeyR`) for display (`CTRL + SHIFT + R`).
+pub fn shortcut_label(raw: &str, _lang: Lang) -> String {
+    raw.split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|part| match part {
+            "Ctrl" | "Control" => "CTRL".to_owned(),
+            "Shift" => "SHIFT".to_owned(),
+            "Alt" => "ALT".to_owned(),
+            "Super" | "Meta" | "Win" => "WIN".to_owned(),
+            "PrintScreen" => "PRINTSCREEN".to_owned(),
+            "Space" => "SPACE".to_owned(),
+            s if s.starts_with("Key") && s.len() == 4 => s[3..].to_ascii_uppercase(),
+            s if s.starts_with("Digit") && s.len() == 6 => s[5..].to_owned(),
+            s => s.to_ascii_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// Cross-thread event bell routed onto the settings window's message loop with zero polling.
+#[derive(Clone, Default)]
+pub struct Bell {
+    tx: Arc<Mutex<Option<Sender<()>>>>,
+}
+
+impl Bell {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ring(&self) {
+        if let Ok(guard) = self.tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            tx.send(());
+        }
+    }
+
+    pub fn on_ring(&self, f: impl FnMut() + 'static) -> Option<Mailbox> {
+        let cb = RefCell::new(f);
+        let (mb, sender) = popup::mailbox::<()>(move |()| {
+            (cb.borrow_mut())();
+        })
+        .ok()?;
+        if let Ok(mut guard) = self.tx.lock() {
+            *guard = Some(sender);
+        }
+        Some(mb)
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            *guard = None;
+        }
+    }
+}
+
+enum Mail {
+    Lines(Vec<Line>),
+    Extra(String),
+    Update(UpdateView),
+    MicLevel(f32),
+    Probe(Option<ProbeResult>),
+    Audio(AudioDevices),
+    Machine(Machine),
+    Close,
+}
+
+/// Thread-safe handle to update the settings window from background workers.
+#[derive(Clone)]
+pub struct PanelHandle {
+    tx: Sender<Mail>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PanelHandle {
+    pub fn set_lines(&self, lines: Vec<Line>) {
+        self.tx.send(Mail::Lines(lines));
+    }
+
+    pub fn set_extra(&self, text: String) {
+        self.tx.send(Mail::Extra(text));
+    }
+
+    pub fn set_update(&self, view: UpdateView) {
+        let is_busy = matches!(view.stage, UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::Restarting);
+        self.busy.store(is_busy, std::sync::atomic::Ordering::Relaxed);
+        self.tx.send(Mail::Update(view));
+    }
+
+    pub fn is_update_busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_mic_level(&self, level: f32) {
+        self.tx.send(Mail::MicLevel(level));
+    }
+
+    pub fn close(&self) {
+        self.tx.send(Mail::Close);
+    }
+}
+
+type ChangeCb = Rc<dyn Fn(&Config)>;
+type BrowseCb = Rc<dyn Fn(&str) -> Option<String>>;
+type ActionCb = Rc<dyn Fn(Section, &str, &str)>;
+type SectionCb = Rc<dyn Fn(Section)>;
+type MeterCb = Rc<dyn Fn(Option<String>)>;
+type RecordingCb = Rc<dyn Fn(bool)>;
+type SaveTimerCb = Rc<dyn Fn()>;
+
+struct Inner {
+    gfx: Rc<Gfx>,
+    popup: Popup,
+    surface: Option<IDCompositionSurface>,
+    surface_size: (u32, u32),
+    look: Look,
+    mica_avail: bool,
+    active: bool,
+    scale: f32,
+    version: String,
+    locale: Option<String>,
+    config: Config,
+    env: Env,
+    section: Section,
+    rows_cache: Vec<Row>,
+    overview: Overview,
+    search_query: String,
+    search_focused: bool,
+    search_caret: usize,
+    search_hits: Vec<Found>,
+    scroll_y: f32,
+    max_scroll: f32,
+    hits: Vec<Hit>,
+    flyout_hits: Vec<Hit>,
+    hover: Option<Target>,
+    pressed: Option<Target>,
+    dragging_slider: Option<(String, Box2, i64, i64, i64)>,
+    focused_text: Option<(String, String, usize)>,
+    flyout: Option<Flyout>,
+    recording_shortcut: Option<ActionId>,
+    held_chord: String,
+    taken_shortcuts: HashSet<String>,
+    mic_level: f32,
+    update: UpdateView,
+    notes_open: bool,
+    about_lines: Vec<Line>,
+    extra: String,
+    on_change: Option<ChangeCb>,
+    on_browse: Option<BrowseCb>,
+    on_page_action: Option<ActionCb>,
+    on_section: Option<SectionCb>,
+    on_meter: Option<MeterCb>,
+    on_recording: Option<RecordingCb>,
+    on_save_timer: Option<SaveTimerCb>,
+    audio_source: Option<Arc<dyn Fn() -> AudioDevices + Send + Sync>>,
+    audio_loaded: bool,
+    mail_tx: Option<Sender<Mail>>,
+    mailboxes: Vec<Mailbox>,
+}
+
+impl Inner {
+    fn lang(&self) -> Lang {
+        Lang::resolve(&self.config.general.language, self.locale.as_deref())
+    }
+
+    fn theme(&self) -> Theme {
+        Theme::with_mica(self.look, self.mica_avail && self.active)
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.env.lang = self.lang();
+        self.env.auto_lang = Lang::resolve("auto", self.locale.as_deref());
+        if self.section.is_rows() {
+            self.rows_cache = rows(self.section, &self.env, &self.config);
+        } else {
+            self.rows_cache.clear();
+        }
+        if self.section == Section::General {
+            self.overview = vixeeny_settings::machine::overview(&self.env);
+        }
+        if !self.search_query.trim().is_empty() {
+            self.search_hits = search(&self.search_query, &self.env, &self.config);
+        } else {
+            self.search_hits.clear();
+        }
+    }
+
+    fn apply_look(&mut self, look: Look) {
+        if self.look == look {
+            return;
+        }
+        self.look = look;
+        let id = vixeeny_platform::WindowId(self.popup.hwnd.0 as usize as u64);
+        let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
+        self.mica_avail = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
+    }
+
+    fn notify_change(&mut self) {
+        self.rebuild_rows();
+        if let Some(cb) = self.on_change.clone() {
+            cb(&self.config);
+        }
+        self.update_meter();
+    }
+
+    fn update_meter(&self) {
+        if let Some(cb) = &self.on_meter {
+            let spec = if self.section == Section::Recording {
+                self.config
+                    .video
+                    .audio
+                    .tracks
+                    .iter()
+                    .flat_map(|tr| tr.sources.iter())
+                    .find(|s| s.starts_with("mic:"))
+                    .cloned()
+            } else {
+                None
+            };
+            cb(spec);
+        }
+    }
+
+    fn set_recording(&mut self, action: Option<ActionId>) {
+        if self.recording_shortcut == action {
+            return;
+        }
+        let was = self.recording_shortcut.is_some();
+        self.recording_shortcut = action;
+        self.held_chord.clear();
+        let now = action.is_some();
+        if was != now
+            && let Some(cb) = self.on_recording.clone()
+        {
+            cb(now);
+        }
+    }
+
+    fn commit_text_edit(&mut self) {
+        let Some((id, text, _)) = self.focused_text.take() else {
+            return;
+        };
+        if let Some(row) = find_row(&self.rows_cache, &id)
+            && row.apply(&mut self.config, Value::Text(text)).is_ok()
+        {
+            self.notify_change();
+        }
+    }
+
+    fn paint(&mut self) -> Result<()> {
+        let (w, h) = self.popup.client_size();
+        if self.surface_size != (w, h) || self.surface.is_none() {
+            let s = self.gfx.surface(w, h)?;
+            // SAFETY: live visual and surface of this device.
+            unsafe { self.popup.root.SetContent(&s)? };
+            self.surface = Some(s);
+            self.surface_size = (w, h);
+        }
+        let Some(surface) = self.surface.as_ref() else {
+            return Ok(());
+        };
+        let inp = PaintInput {
+            w,
+            h,
+            u: self.scale,
+            t: self.theme(),
+            lang: self.lang(),
+            version: &self.version,
+            section: self.section,
+            config: &self.config,
+            rows: &self.rows_cache,
+            overview: &self.overview,
+            search_query: &self.search_query,
+            search_focused: self.search_focused,
+            search_caret: self.search_caret,
+            search_hits: &self.search_hits,
+            scroll_y: self.scroll_y,
+            hover: &self.hover,
+            pressed: &self.pressed,
+            focused_text: &self.focused_text,
+            flyout: &self.flyout,
+            recording_shortcut: self.recording_shortcut,
+            held_chord: &self.held_chord,
+            taken_shortcuts: &self.taken_shortcuts,
+            mic_level: self.mic_level,
+            update: &self.update,
+            notes_open: self.notes_open,
+            about_lines: &self.about_lines,
+            extra: &self.extra,
+        };
+        let mut out = None;
+        self.gfx.draw(surface, w, h, |c| {
+            out = Some(paint::paint(c, &inp)?);
+            Ok(())
+        })?;
+        if let Some(out) = out {
+            self.hits = out.hits;
+            self.flyout_hits = out.flyout_hits;
+            self.max_scroll = (out.content_h - out.view_h).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+        }
+        // SAFETY: live DirectComposition device.
+        unsafe { self.gfx.dcomp.Commit() }
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<Target> {
+        if self.flyout.is_some() {
+            for h in self.flyout_hits.iter().rev() {
+                if h.rect.contains(x, y) {
+                    return Some(h.target.clone());
+                }
+            }
+            return None;
+        }
+        for h in self.hits.iter().rev() {
+            if h.rect.contains(x, y) {
+                return Some(h.target.clone());
+            }
+        }
+        None
+    }
+
+    fn select_section(&mut self, section: Section) {
+        self.commit_text_edit();
+        self.set_recording(None);
+        self.flyout = None;
+        self.section = section;
+        self.scroll_y = 0.0;
+        self.rebuild_rows();
+        if section == Section::Recording && !self.audio_loaded {
+            self.audio_loaded = true;
+            if let (Some(src), Some(tx)) = (self.audio_source.clone(), self.mail_tx.clone()) {
+                std::thread::spawn(move || {
+                    tx.send(Mail::Audio(src()));
+                });
+            }
+        }
+        if let Some(cb) = self.on_section.clone() {
+            cb(section);
+        }
+        self.update_meter();
+    }
+
+    fn update_slider_at(&mut self, x: f32) {
+        let Some((id, box2, min, max, step)) = self.dragging_slider.clone() else {
+            return;
+        };
+        let frac = ((x - box2.x) / box2.w.max(1.0)).clamp(0.0, 1.0);
+        let raw = min as f64 + f64::from(frac) * (max - min) as f64;
+        let step = step.max(1);
+        let snapped = (((raw - min as f64) / step as f64).round() as i64 * step + min).clamp(min, max);
+        if let Some(row) = find_row(&self.rows_cache, &id)
+            && row.value(&self.config) != Value::Int(snapped)
+            && row.apply(&mut self.config, Value::Int(snapped)).is_ok()
+        {
+            self.notify_change();
+        }
+    }
+
+    fn activate(&mut self, target: Target, rect: Box2) {
+        if !matches!(target, Target::RowText(_)) {
+            self.commit_text_edit();
+        }
+        if !matches!(target, Target::SearchBox) {
+            self.search_focused = false;
+        }
+        if !matches!(target, Target::ShortcutRecord(_)) {
+            self.set_recording(None);
+        }
+        match target {
+            Target::Nav(sec) => {
+                self.search_query.clear();
+                self.search_hits.clear();
+                self.select_section(sec);
+            }
+            Target::SearchBox => {
+                self.search_focused = true;
+                self.search_caret = self.search_query.len();
+            }
+            Target::SearchClear => {
+                self.search_query.clear();
+                self.search_caret = 0;
+                self.search_hits.clear();
+            }
+            Target::SearchHit(sec) => {
+                self.search_query.clear();
+                self.search_hits.clear();
+                self.select_section(sec);
+            }
+            Target::RowToggle(id) => {
+                if let Some(row) = find_row(&self.rows_cache, &id) {
+                    let cur = matches!(row.value(&self.config), Value::Bool(true));
+                    if row.apply(&mut self.config, Value::Bool(!cur)).is_ok() {
+                        self.notify_change();
+                    }
+                }
+            }
+            Target::RowCombo(id) => {
+                if self.flyout.as_ref().is_some_and(|f| f.row_id == id && !f.is_unit) {
+                    self.flyout = None;
+                } else if let Some(row) = find_row(&self.rows_cache, &id)
+                    && let Kind::Choice(opts) = &row.kind
+                {
+                    let cur = match row.value(&self.config) {
+                        Value::Text(s) => s,
+                        _ => String::new(),
+                    };
+                    self.flyout = Some(Flyout {
+                        row_id: id,
+                        is_unit: false,
+                        anchor: rect,
+                        options: opts.clone(),
+                        selected: cur,
+                        scroll: 0,
+                    });
+                }
+            }
+            Target::RowUnitCombo(id) => {
+                if self.flyout.as_ref().is_some_and(|f| f.row_id == id && f.is_unit) {
+                    self.flyout = None;
+                } else if let Some(row) = find_row(&self.rows_cache, &id)
+                    && let Kind::Choice(opts) = &row.kind
+                {
+                    let cur = match row.value(&self.config) {
+                        Value::Text(s) => s,
+                        _ => String::new(),
+                    };
+                    self.flyout = Some(Flyout {
+                        row_id: id,
+                        is_unit: true,
+                        anchor: rect,
+                        options: opts.clone(),
+                        selected: cur,
+                        scroll: 0,
+                    });
+                }
+            }
+            Target::FlyoutItem(idx) => {
+                if let Some(fly) = self.flyout.take()
+                    && let Some(opt) = fly.options.get(idx)
+                    && !opt.heading
+                    && let Some(row) = find_row(&self.rows_cache, &fly.row_id)
+                    && row.apply(&mut self.config, Value::Text(opt.value.clone())).is_ok()
+                {
+                    self.notify_change();
+                }
+            }
+            Target::RowNumDec(id) | Target::RowNumInc(id) => {
+                let inc = matches!(self.pressed, Some(Target::RowNumInc(_)));
+                if let Some(row) = find_row(&self.rows_cache, &id)
+                    && let Kind::Number { min, max, step } = row.kind
+                    && let Value::Int(cur) = row.value(&self.config)
+                {
+                    let step = step.max(1);
+                    let next = if inc { (cur + step).min(max) } else { (cur - step).max(min) };
+                    if next != cur && row.apply(&mut self.config, Value::Int(next)).is_ok() {
+                        self.notify_change();
+                    }
+                }
+            }
+            Target::RowText(id) => {
+                if let Some(row) = find_row(&self.rows_cache, &id)
+                    && let Value::Text(cur) = row.value(&self.config)
+                {
+                    let len = cur.len();
+                    self.focused_text = Some((id, cur, len));
+                }
+            }
+            Target::RowBrowse(id) => {
+                if let Some(row) = find_row(&self.rows_cache, &id)
+                    && let Value::Text(cur) = row.value(&self.config)
+                    && let Some(cb) = self.on_browse.clone()
+                    && let Some(chosen) = cb(&cur)
+                    && row.apply(&mut self.config, Value::Text(chosen)).is_ok()
+                {
+                    self.notify_change();
+                }
+            }
+            Target::RowOpenFolder(id) => {
+                if let Some(row) = find_row(&self.rows_cache, &id)
+                    && let Value::Text(cur) = row.value(&self.config)
+                    && let Some(cb) = self.on_page_action.clone()
+                {
+                    cb(self.section, "open-folder", &cur);
+                }
+            }
+            Target::RowExpander(id) => {
+                if !self.env.open.remove(&id) {
+                    self.env.open.insert(id);
+                }
+                self.rebuild_rows();
+            }
+            Target::RowButton(id) => {
+                if let Some(cb) = self.on_page_action.clone() {
+                    cb(self.section, &id, "");
+                }
+            }
+            Target::RowPreview(id) => {
+                if let Some(cb) = self.on_page_action.clone() {
+                    cb(self.section, &id, "");
+                }
+            }
+            Target::RowEdge(id, val) | Target::RowCorner(id, val) | Target::RowSwatch(id, val) => {
+                if let Some(row) = find_row(&self.rows_cache, &id)
+                    && row.apply(&mut self.config, Value::Text(val)).is_ok()
+                {
+                    self.notify_change();
+                }
+            }
+            Target::ShortcutRecord(action) => {
+                self.set_recording(Some(action));
+            }
+            Target::ShortcutReset(action) => {
+                let default = Config::default()
+                    .hotkeys
+                    .bindings()
+                    .into_iter()
+                    .find(|(a, _)| *a == action)
+                    .and_then(|(_, keys)| keys.first().cloned())
+                    .unwrap_or_default();
+                if vixeeny_settings::shortcuts::set(&mut self.config, action, 0, &default).is_ok() {
+                    self.notify_change();
+                }
+            }
+            Target::UpdateAction => {
+                let act = match self.update.stage {
+                    UpdateStage::Available => "update-download",
+                    UpdateStage::Ready => "update-restart",
+                    _ => "update-check",
+                };
+                if let Some(cb) = self.on_page_action.clone() {
+                    cb(Section::Updates, act, "");
+                }
+            }
+            Target::UpdateNotesToggle => {
+                self.notes_open = !self.notes_open;
+            }
+            Target::AboutAction(act) => {
+                if let Some(cb) = self.on_page_action.clone() {
+                    cb(Section::About, act, "");
+                }
+            }
+            Target::RowSlider(_) => {}
+        }
+    }
+
+    fn handle_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        if self.search_focused {
+            let pos = self.search_caret.min(self.search_query.len());
+            self.search_query.insert(pos, ch);
+            self.search_caret = pos + ch.len_utf8();
+            self.search_hits = search(&self.search_query, &self.env, &self.config);
+            self.scroll_y = 0.0;
+            return;
+        }
+        if let Some((_, ref mut buf, ref mut pos)) = self.focused_text {
+            let p = (*pos).min(buf.len());
+            buf.insert(p, ch);
+            *pos = p + ch.len_utf8();
+        }
+    }
+
+    fn handle_keydown(&mut self, vk: u16) -> bool {
+        if let Some(action) = self.recording_shortcut {
+            if vk == VK_ESCAPE.0 {
+                self.set_recording(None);
+                return true;
+            }
+            if vk == VK_BACK.0 || vk == VK_DELETE.0 {
+                self.set_recording(None);
+                if vixeeny_settings::shortcuts::set(&mut self.config, action, 0, "").is_ok() {
+                    self.notify_change();
+                }
+                return true;
+            }
+            if let Some(key_name) = vk_to_key_name(vk) {
+                let mut parts = Vec::new();
+                if key_down(VK_CONTROL.0) {
+                    parts.push("Ctrl");
+                }
+                if key_down(VK_SHIFT.0) {
+                    parts.push("Shift");
+                }
+                if key_down(VK_MENU.0) {
+                    parts.push("Alt");
+                }
+                parts.push(key_name);
+                let combo = parts.join("+");
+                self.set_recording(None);
+                if vixeeny_settings::shortcuts::set(&mut self.config, action, 0, &combo).is_ok() {
+                    self.notify_change();
+                }
+            } else {
+                // Modifier held: show live preview.
+                let mut parts = Vec::new();
+                if key_down(VK_CONTROL.0) {
+                    parts.push("Ctrl");
+                }
+                if key_down(VK_SHIFT.0) {
+                    parts.push("Shift");
+                }
+                if key_down(VK_MENU.0) {
+                    parts.push("Alt");
+                }
+                self.held_chord = parts.join("+");
+            }
+            return true;
+        }
+
+        if vk == VK_ESCAPE.0 && self.flyout.is_some() {
+            self.flyout = None;
+            return true;
+        }
+
+        if self.search_focused {
+            if edit_key(&mut self.search_query, &mut self.search_caret, vk) {
+                self.search_hits = if self.search_query.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    search(&self.search_query, &self.env, &self.config)
+                };
+                return true;
+            }
+            if vk == VK_ESCAPE.0 {
+                self.search_focused = false;
+                self.search_query.clear();
+                self.search_hits.clear();
+                return true;
+            }
+            return false;
+        }
+
+        if let Some((_, ref mut buf, ref mut pos)) = self.focused_text {
+            if vk == VK_RETURN.0 {
+                self.commit_text_edit();
+                return true;
+            }
+            if vk == VK_ESCAPE.0 {
+                self.focused_text = None;
+                return true;
+            }
+            return edit_key(buf, pos, vk);
+        }
+        false
+    }
+}
+
+fn edit_key(buf: &mut String, pos: &mut usize, vk: u16) -> bool {
+    let p = (*pos).min(buf.len());
+    match vk {
+        x if x == VK_BACK.0 => {
+            if p > 0
+                && let Some((prev, _)) = buf[..p].char_indices().next_back()
+            {
+                buf.drain(prev..p);
+                *pos = prev;
+                return true;
+            }
+        }
+        x if x == VK_DELETE.0 => {
+            if p < buf.len()
+                && let Some(ch) = buf[p..].chars().next()
+            {
+                buf.drain(p..p + ch.len_utf8());
+                return true;
+            }
+        }
+        x if x == VK_LEFT.0 => {
+            if p > 0
+                && let Some((prev, _)) = buf[..p].char_indices().next_back()
+            {
+                *pos = prev;
+                return true;
+            }
+        }
+        x if x == VK_RIGHT.0 => {
+            if p < buf.len()
+                && let Some(ch) = buf[p..].chars().next()
+            {
+                *pos = p + ch.len_utf8();
+                return true;
+            }
+        }
+        x if x == VK_HOME.0 => {
+            *pos = 0;
+            return true;
+        }
+        x if x == VK_END.0 => {
+            *pos = buf.len();
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: plain query of current keyboard state.
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
+}
+
+fn vk_to_key_name(vk: u16) -> Option<&'static str> {
+    Some(match vk {
+        0x41 => "KeyA",
+        0x42 => "KeyB",
+        0x43 => "KeyC",
+        0x44 => "KeyD",
+        0x45 => "KeyE",
+        0x46 => "KeyF",
+        0x47 => "KeyG",
+        0x48 => "KeyH",
+        0x49 => "KeyI",
+        0x4A => "KeyJ",
+        0x4B => "KeyK",
+        0x4C => "KeyL",
+        0x4D => "KeyM",
+        0x4E => "KeyN",
+        0x4F => "KeyO",
+        0x50 => "KeyP",
+        0x51 => "KeyQ",
+        0x52 => "KeyR",
+        0x53 => "KeyS",
+        0x54 => "KeyT",
+        0x55 => "KeyU",
+        0x56 => "KeyV",
+        0x57 => "KeyW",
+        0x58 => "KeyX",
+        0x59 => "KeyY",
+        0x5A => "KeyZ",
+        0x30 => "Digit0",
+        0x31 => "Digit1",
+        0x32 => "Digit2",
+        0x33 => "Digit3",
+        0x34 => "Digit4",
+        0x35 => "Digit5",
+        0x36 => "Digit6",
+        0x37 => "Digit7",
+        0x38 => "Digit8",
+        0x39 => "Digit9",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
+        x if x == VK_SNAPSHOT.0 => "PrintScreen",
+        x if x == VK_SPACE.0 => "Space",
+        x if x == VK_TAB.0 => "Tab",
+        _ => return None,
+    })
+}
+
+fn find_row<'a>(rows: &'a [Row], id: &str) -> Option<&'a Row> {
+    rows.iter().find_map(|r| if r.id == id { Some(r) } else { r.unit_choice.as_deref().filter(|u| u.id == id) })
+}
+
+/// Native Direct2D + DirectComposition settings window.
+pub struct SettingsPanel {
+    inner: Rc<RefCell<Inner>>,
+    _mailbox: Mailbox,
+    handle: PanelHandle,
+}
+
+impl SettingsPanel {
+    pub fn new(config: Config, locale: Option<String>, version: &str, look: Look) -> Result<Self> {
+        let gfx = Gfx::shared()?;
+        let monitors = vixeeny_platform::monitors().unwrap_or_default();
+        let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
+        let scale = primary.map_or(1.0, |m| m.scale_factor() as f32).max(1.0);
+        let (w, h) = ((960.0 * scale).round() as u32, (680.0 * scale).round() as u32);
+        let (x, y) = primary.map_or((100, 80), |m| {
+            (m.rect.x + (m.rect.width as i32 - w as i32) / 2, m.rect.y + (m.rect.height as i32 - h as i32) / 2)
+        });
+        let (popup, mica_avail) =
+            Popup::new_titled(&gfx, PhysicalRect::new(x, y, w, h), "Vixeeny", false, Capture::Shown, look)?;
+        let lang = Lang::resolve(&config.general.language, locale.as_deref());
+        let auto_lang = Lang::resolve("auto", locale.as_deref());
+        let mut env = Env::new(lang, version);
+        env.auto_lang = auto_lang;
+        env.accent = look.accent;
+        let inner = Rc::new(RefCell::new(Inner {
+            gfx,
+            popup,
+            surface: None,
+            surface_size: (0, 0),
+            look,
+            mica_avail,
+            active: true,
+            scale,
+            version: version.to_owned(),
+            locale,
+            config,
+            env,
+            section: Section::General,
+            rows_cache: Vec::new(),
+            overview: Overview::default(),
+            search_query: String::new(),
+            search_focused: false,
+            search_caret: 0,
+            search_hits: Vec::new(),
+            scroll_y: 0.0,
+            max_scroll: 0.0,
+            hits: Vec::new(),
+            flyout_hits: Vec::new(),
+            hover: None,
+            pressed: None,
+            dragging_slider: None,
+            focused_text: None,
+            flyout: None,
+            recording_shortcut: None,
+            held_chord: String::new(),
+            taken_shortcuts: HashSet::new(),
+            mic_level: 0.0,
+            update: UpdateView::default(),
+            notes_open: false,
+            about_lines: Vec::new(),
+            extra: String::new(),
+            on_change: None,
+            on_browse: None,
+            on_page_action: None,
+            on_section: None,
+            on_meter: None,
+            on_recording: None,
+            on_save_timer: None,
+            audio_source: None,
+            audio_loaded: false,
+            mail_tx: None,
+            mailboxes: Vec::new(),
+        }));
+        let st = Rc::clone(&inner);
+        let (mailbox, tx) = popup::mailbox::<Mail>(move |mail| {
+            let mut s = st.borrow_mut();
+            match mail {
+                Mail::Lines(lines) => s.about_lines = lines,
+                Mail::Extra(text) => s.extra = text,
+                Mail::Update(view) => s.update = view,
+                Mail::MicLevel(level) => s.mic_level = level,
+                Mail::Probe(probe) => {
+                    s.env.probe = probe;
+                    s.env.detecting = false;
+                    s.rebuild_rows();
+                }
+                Mail::Audio(audio) => {
+                    s.env.audio = audio;
+                    s.rebuild_rows();
+                }
+                Mail::Machine(machine) => {
+                    s.env.machine = machine;
+                    s.rebuild_rows();
+                }
+                Mail::Close => {
+                    // SAFETY: closes the message loop.
+                    unsafe { PostQuitMessage(0) };
+                    return;
+                }
+            }
+            let _ = s.paint();
+        })?;
+        inner.borrow_mut().mail_tx = Some(tx.clone());
+        inner.borrow_mut().rebuild_rows();
+        let handle = PanelHandle { tx, busy: Arc::new(std::sync::atomic::AtomicBool::new(false)) };
+        Ok(Self { inner, _mailbox: mailbox, handle })
+    }
+
+    pub fn window_id(&self) -> vixeeny_platform::WindowId {
+        vixeeny_platform::WindowId(self.inner.borrow().popup.hwnd.0 as usize as u64)
+    }
+
+    pub fn handle(&self) -> PanelHandle {
+        self.handle.clone()
+    }
+
+    pub fn config(&self) -> Config {
+        self.inner.borrow().config.clone()
+    }
+
+    pub fn apply_look(&self, look: Look) {
+        let mut s = self.inner.borrow_mut();
+        s.apply_look(look);
+        let _ = s.paint();
+    }
+
+    pub fn schedule_save(&self, delay_ms: u32, cb: impl Fn() + 'static) {
+        let mut s = self.inner.borrow_mut();
+        s.on_save_timer = Some(Rc::new(cb));
+        // SAFETY: live window of this thread.
+        unsafe { SetTimer(Some(s.popup.hwnd), SAVE_TIMER_ID, delay_ms, None) };
+    }
+
+    pub fn on_change(&self, f: impl Fn(&Config) + 'static) {
+        self.inner.borrow_mut().on_change = Some(Rc::new(f));
+    }
+
+    pub fn flush(&self) {
+        self.inner.borrow_mut().commit_text_edit();
+    }
+
+    pub fn on_browse(&self, f: impl Fn(&str) -> Option<String> + 'static) {
+        self.inner.borrow_mut().on_browse = Some(Rc::new(f));
+    }
+
+    pub fn on_page_action(&self, f: impl Fn(Section, &str, &str) + 'static) {
+        self.inner.borrow_mut().on_page_action = Some(Rc::new(f));
+    }
+
+    pub fn on_section(&self, f: impl Fn(Section) + 'static) {
+        self.inner.borrow_mut().on_section = Some(Rc::new(f));
+    }
+
+    pub fn on_meter(&self, f: impl Fn(Option<String>) + 'static) {
+        self.inner.borrow_mut().on_meter = Some(Rc::new(f));
+    }
+
+    pub fn on_recording(&self, f: impl Fn(bool) + 'static) {
+        self.inner.borrow_mut().on_recording = Some(Rc::new(f));
+    }
+
+    pub fn set_display(&self, display: Display) {
+        let mut s = self.inner.borrow_mut();
+        s.env.display = display;
+        s.rebuild_rows();
+    }
+
+    pub fn set_print_screen_kept(&self, _kept: bool) {}
+
+    pub fn set_admin(&self, admin: Admin) {
+        let mut s = self.inner.borrow_mut();
+        s.env.admin = admin;
+        s.rebuild_rows();
+    }
+
+    pub fn set_audio_source(&self, source: impl Fn() -> AudioDevices + Send + Sync + 'static) {
+        self.inner.borrow_mut().audio_source = Some(Arc::new(source));
+    }
+
+    pub fn set_machine_source(&self, source: impl FnOnce() -> Machine + Send + 'static) {
+        let tx = self.handle.tx.clone();
+        std::thread::spawn(move || {
+            tx.send(Mail::Machine(source()));
+        });
+    }
+
+    pub fn set_probe(&self, probe: Option<ProbeResult>, detecting: bool) {
+        let mut s = self.inner.borrow_mut();
+        s.env.probe = probe;
+        s.env.detecting = detecting;
+        s.rebuild_rows();
+    }
+
+    pub fn watch_probe(&self, run: impl FnOnce() -> Option<ProbeResult> + Send + 'static) {
+        self.inner.borrow_mut().env.detecting = true;
+        let tx = self.handle.tx.clone();
+        std::thread::spawn(move || {
+            tx.send(Mail::Probe(run()));
+        });
+    }
+
+    pub fn watch_taken_shortcuts(&self, read: impl Fn() -> Vec<String> + 'static, changed: &Bell) {
+        let initial = read();
+        self.inner.borrow_mut().taken_shortcuts = initial.into_iter().collect();
+        let st = Rc::clone(&self.inner);
+        if let Some(mb) = changed.on_ring(move || {
+            let mut s = st.borrow_mut();
+            s.taken_shortcuts = read().into_iter().collect();
+            let _ = s.paint();
+        }) {
+            self.inner.borrow_mut().mailboxes.push(mb);
+        }
+    }
+
+    pub fn watch_config(&self, read: impl Fn(&Config) -> Option<Config> + 'static, changed: &Bell) {
+        let st = Rc::clone(&self.inner);
+        if let Some(mb) = changed.on_ring(move || {
+            let mut s = st.borrow_mut();
+            if let Some(fresh) = read(&s.config) {
+                s.config = fresh;
+                s.rebuild_rows();
+                let _ = s.paint();
+            }
+        }) {
+            self.inner.borrow_mut().mailboxes.push(mb);
+        }
+    }
+
+    pub fn set_update(&self, view: &UpdateView) {
+        self.handle.set_update(view.clone());
+    }
+
+    pub fn select_section(&self, section: Section) {
+        self.inner.borrow_mut().select_section(section);
+    }
+
+    pub fn run(&self) -> Result<()> {
+        {
+            let mut s = self.inner.borrow_mut();
+            let st = Rc::clone(&self.inner);
+            s.popup.on_message(move |msg, wparam, lparam| {
+                let mut s = st.borrow_mut();
+                match msg {
+                    WM_SIZE => {
+                        let _ = s.paint();
+                        Some(LRESULT(0))
+                    }
+                    WM_ACTIVATE => {
+                        let active = (wparam.0 & 0xffff) != 0;
+                        if s.active != active {
+                            s.active = active;
+                            let _ = s.paint();
+                        }
+                        None
+                    }
+                    WM_TIMER if wparam.0 == SAVE_TIMER_ID => {
+                        // SAFETY: live window of this thread.
+                        let _ = unsafe { KillTimer(Some(s.popup.hwnd), SAVE_TIMER_ID) };
+                        if let Some(cb) = s.on_save_timer.clone() {
+                            drop(s);
+                            cb();
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_MOUSEWHEEL => {
+                        let delta = (wparam.0 >> 16) as u16 as i16 as f32;
+                        if let Some(fly) = s.flyout.as_mut() {
+                            if delta < 0.0 {
+                                fly.scroll = (fly.scroll + 2).min(fly.options.len().saturating_sub(1));
+                            } else {
+                                fly.scroll = fly.scroll.saturating_sub(2);
+                            }
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
+                        let step = -delta / 120.0 * 56.0 * s.scale;
+                        let next = (s.scroll_y + step).clamp(0.0, s.max_scroll);
+                        if (next - s.scroll_y).abs() > 0.5 {
+                            s.scroll_y = next;
+                            let _ = s.paint();
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_MOUSEMOVE => {
+                        s.popup.track_leave();
+                        let (x, y) = popup::point(lparam);
+                        if s.dragging_slider.is_some() {
+                            s.update_slider_at(x);
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
+                        let hit = s.hit_at(x, y);
+                        if s.hover != hit {
+                            s.hover = hit;
+                            let _ = s.paint();
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_MOUSELEAVE => {
+                        if s.hover.is_some() && s.dragging_slider.is_none() {
+                            s.hover = None;
+                            let _ = s.paint();
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_SETCURSOR => {
+                        let p = if s.hover.is_some() { Pointer::Hand } else { Pointer::Arrow };
+                        popup::set_pointer(p);
+                        Some(LRESULT(1))
+                    }
+                    WM_LBUTTONDOWN => {
+                        let (x, y) = popup::point(lparam);
+                        if s.flyout.is_some() {
+                            if let Some(h) = s.flyout_hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned() {
+                                s.pressed = Some(h.target);
+                            } else {
+                                s.flyout = None;
+                            }
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
+                        if let Some(h) = s.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned() {
+                            if let (Target::RowSlider(id), Some((min, max, step))) = (&h.target, h.slider_range) {
+                                s.dragging_slider = Some((id.clone(), h.rect, min, max, step));
+                                s.pressed = Some(h.target);
+                                s.update_slider_at(x);
+                            } else {
+                                s.pressed = Some(h.target);
+                            }
+                        } else {
+                            s.commit_text_edit();
+                            s.search_focused = false;
+                            s.set_recording(None);
+                        }
+                        let _ = s.paint();
+                        Some(LRESULT(0))
+                    }
+                    WM_LBUTTONUP => {
+                        let (x, y) = popup::point(lparam);
+                        if s.dragging_slider.take().is_some() {
+                            s.pressed = None;
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
+                        let was = s.pressed.clone();
+                        let found = if s.flyout.is_some() {
+                            s.flyout_hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned()
+                        } else {
+                            s.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned()
+                        };
+                        if let (Some(was_t), Some(h)) = (was, found)
+                            && was_t == h.target
+                        {
+                            s.activate(h.target, h.rect);
+                        }
+                        s.pressed = None;
+                        let _ = s.paint();
+                        Some(LRESULT(0))
+                    }
+                    WM_CHAR => {
+                        if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                            s.handle_char(ch);
+                            let _ = s.paint();
+                        }
+                        Some(LRESULT(0))
+                    }
+                    WM_KEYDOWN | WM_SYSKEYDOWN => {
+                        if s.handle_keydown(wparam.0 as u16) {
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
+                        None
+                    }
+                    WM_CLOSE => {
+                        s.commit_text_edit();
+                        s.set_recording(None);
+                        // SAFETY: closes the message loop.
+                        unsafe { PostQuitMessage(0) };
+                        Some(LRESULT(0))
+                    }
+                    _ => None,
+                }
+            });
+            s.paint()?;
+            s.popup.show(&s.gfx)?;
+        }
+        popup::pump_while(|| true);
+        Ok(())
+    }
+}
