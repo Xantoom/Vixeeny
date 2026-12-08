@@ -363,6 +363,7 @@ pub struct Picture {
 
 struct PictureTile {
     part: (u32, u32, u32, u32),
+    bgra: bool,
     surface: IDCompositionSurface,
     bitmap: ID2D1Bitmap1,
     visual: IDCompositionVisual2,
@@ -377,7 +378,9 @@ impl Picture {
     pub fn set(&self, gfx: &Gfx, img: &RgbaImage, part: (u32, u32, u32, u32), x: f32, y: f32) -> Result<()> {
         let parts = tiles(part);
         let mut kept = self.tiles.borrow_mut();
-        if kept.len() == parts.len() && kept.iter().zip(&parts).all(|(tile, part)| tile.part == *part) {
+        if kept.len() == parts.len()
+            && kept.iter().zip(&parts).all(|(tile, part)| tile.part == *part && tile.bgra == img.bgra)
+        {
             for tile in kept.iter() {
                 gfx.update_bitmap(&tile.bitmap, img, tile.part)?;
                 gfx.draw_picture(&tile.surface, &tile.bitmap, (tile.part.2, tile.part.3))?;
@@ -399,7 +402,7 @@ impl Picture {
                 v.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
             }
             set_offset(&v, x + (tile.0 - part.0) as f32, y + (tile.1 - part.1) as f32)?;
-            made.push(PictureTile { part: tile, surface, bitmap, visual: v });
+            made.push(PictureTile { part: tile, bgra: img.bgra, surface, bitmap, visual: v });
         }
         // SAFETY: plain tree calls on visuals of this device.
         unsafe { self.visual.RemoveAllVisuals()? };

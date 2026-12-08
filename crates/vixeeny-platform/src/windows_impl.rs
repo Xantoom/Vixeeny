@@ -900,7 +900,11 @@ pub fn on_game_windows(pid: u32, changed: impl Fn() + Send + 'static) -> Option<
                 hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
                 hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, pid),
             ];
-            let Some(hooks) = hooks.into_iter().collect::<Option<Vec<_>>>() else {
+            let Some(hooks) = hooks.iter().copied().collect::<Option<Vec<_>>>() else {
+                for installed in hooks.into_iter().flatten() {
+                    // SAFETY: installed above on this thread.
+                    let _ = unsafe { UnhookWinEvent(installed) };
+                }
                 let _ = tx.send(None);
                 return;
             };

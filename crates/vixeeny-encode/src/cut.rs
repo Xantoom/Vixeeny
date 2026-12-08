@@ -81,8 +81,8 @@ fn indexed_frames(input: &mut format::context::Input, video: usize) -> Option<Ve
         if count <= 0 || i64::from(count) != (*stream).nb_frames {
             return None;
         }
-        // A stream whose header allows reordered frames (B-frames) may start without any and reorder later, past
-        // what the first packets show: its frames are read from the packets.
+        // A stream whose header allows reordered frames (B-frames) may start without any and reorder later, past what
+        // the first packets show: its frames are read from the packets.
         if (*(*stream).codecpar).video_delay > 0 {
             return None;
         }
@@ -903,8 +903,8 @@ impl Sound {
                 Some(n) if n > 0 => return Ok(Some(self.mix(n))),
                 Some(_) => {}
             }
-            // A track far behind the others has ended before them (the file interleaves its tracks much closer): it
-            // is silent from there, rather than the whole rest of the file read into memory waiting for it.
+            // A track far behind the others has ended before them (the file interleaves its tracks much closer): it is
+            // silent from there, rather than the whole rest of the file read into memory waiting for it.
             let most = self.tracks.iter().map(|t| t.pending.len()).max().unwrap_or(0);
             if most >= TRACK_ENDED_SAMPLES {
                 for track in &mut self.tracks {
@@ -982,8 +982,8 @@ impl Sound {
                 let Some(resampler) = track.resampler.as_mut() else {
                     continue;
                 };
-                // Room for all the frame gives at the new rate and what the resampler kept from the last one: with
-                // as many samples as came in (what an empty frame gets), a 44.1 kHz clip would leave some behind every
+                // Room for all the frame gives at the new rate and what the resampler kept from the last one: with as
+                // many samples as came in (what an empty frame gets), a 44.1 kHz clip would leave some behind every
                 // time and its sound would fall further and further behind.
                 let rate = u64::from(decoded.rate().max(1));
                 let room = (decoded.samples() as u64 * u64::from(SOUND_RATE)).div_ceil(rate) as usize + 4096;
@@ -1428,7 +1428,7 @@ fn write_cut(
         new
     };
     let mut write_encoded = |out: &mut VideoOut, octx: &mut format::context::Output| {
-        while out.encoder.receive_packet(&mut encoded).is_ok() {
+        while crate::recorder::received(out.encoder.receive_packet(&mut encoded))? {
             if encoded.duration() <= 0 {
                 encoded.set_duration(frame_ticks);
             }
@@ -1440,8 +1440,9 @@ fn write_cut(
     };
 
     let mut video_done = false;
-    // Without a sound copied as it is, nothing is left to read once the video is done.
-    let copies_sound = map.iter().enumerate().any(|(i, m)| i != clip.video && m.is_some());
+    // Track per-stream completion for copied audio tracks so multi-track cuts don't truncate sibling tracks.
+    let mut audio_done: Vec<bool> = map.iter().enumerate().map(|(i, m)| i == clip.video || m.is_none()).collect();
+    let copies_sound = audio_done.iter().any(|&d| !d);
     for (s, mut packet) in input.packets() {
         if cancel.load(Ordering::Relaxed) {
             return Err(RecordError::Config("cancelled".into()));
@@ -1506,8 +1507,13 @@ fn write_cut(
             };
             let t = seconds(pts, tb);
             if t < start_s || t >= end_s {
-                if t >= end_s && video_done {
-                    break;
+                if t >= end_s {
+                    if let Some(done_slot) = audio_done.get_mut(index) {
+                        *done_slot = true;
+                    }
+                    if video_done && audio_done.iter().all(|&d| d) {
+                        break;
+                    }
                 }
                 continue;
             }

@@ -304,7 +304,12 @@ fn encode(toast: &Toast, thumb: Option<&Thumb>) -> Vec<u8> {
     line.pop();
     line.push_str(&format!("\t{}x{}\n", thumb.width, thumb.height));
     let mut out = line.into_bytes();
-    out.extend_from_slice(&thumb.data);
+    if thumb.bgra {
+        let rgba = thumb.clone().into_rgba();
+        out.extend_from_slice(&rgba.data);
+    } else {
+        out.extend_from_slice(&thumb.data);
+    }
     out
 }
 

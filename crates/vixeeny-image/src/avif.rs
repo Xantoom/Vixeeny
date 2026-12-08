@@ -392,6 +392,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
         decoder.receive_frame(&mut picture).map_err(err("decode"))?;
     }
     let (width, height) = (picture.width(), picture.height());
+    if width == 0 || height == 0 {
+        return Err(ImageError::Avif("empty picture".into()));
+    }
+    crate::decode::check_size(u64::from(width), u64::from(height))?;
     if picture.color_transfer_characteristic() == TransferCharacteristic::SMPTE2084 {
         return decode_hdr(&picture);
     }

@@ -347,7 +347,11 @@ pub fn pick_auto_for<'a>(
             .filter(|e| size.is_none_or(|size| probe.fits(&e.id, size)))
             .min_by_key(|e| (Some(e.family) != family, e.family.preference(), e.vendor.preference()))
     });
-    best.or_else(|| registry.get("libx264").filter(|e| needs.met_by(e))).or_else(|| {
+    best.or_else(|| {
+        family.and_then(|f| registry.encoders().find(|e| e.kind == Kind::Software && e.family == f && needs.met_by(e)))
+    })
+    .or_else(|| registry.get("libx264").filter(|e| needs.met_by(e)))
+    .or_else(|| {
         registry
             .encoders()
             .filter(|e| e.kind == Kind::Software && needs.met_by(e))

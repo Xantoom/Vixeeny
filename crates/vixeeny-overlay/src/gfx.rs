@@ -330,9 +330,10 @@ impl Gfx {
         let start = y as usize * stride as usize + x as usize * 4;
         let pixels = img.data.get(start..).filter(|p| p.len() >= (h as usize - 1) * stride as usize + w as usize * 4);
         let Some(pixels) = pixels else { return Err(E_INVALIDARG.into()) };
-        // SAFETY: a plain query on a live bitmap.
-        let size = unsafe { bitmap.GetPixelSize() };
-        if (size.width, size.height) != (w, h) {
+        // SAFETY: plain queries on a live bitmap.
+        let (size, fmt) = unsafe { (bitmap.GetPixelSize(), bitmap.GetPixelFormat().format) };
+        let expected = if img.bgra { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+        if (size.width, size.height) != (w, h) || fmt != expected {
             return Err(E_INVALIDARG.into());
         }
         // SAFETY: the validated rectangle supplies h rows of w pixels in the image; the cached bitmap has this size.

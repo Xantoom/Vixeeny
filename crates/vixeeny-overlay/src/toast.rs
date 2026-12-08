@@ -819,13 +819,20 @@ impl Toasts {
         let piece = Piece::new(gfx, true)?;
         scene::add(&popup.root, &piece.visual)?;
         let bitmap = |picture: &Option<RgbaImage>| match picture {
-            Some(t) => match gfx.rgba_bitmap(t.width, t.height, &t.data) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    tracing::warn!("notification picture: {e}");
-                    None
+            Some(t) => {
+                let res = if t.bgra {
+                    gfx.bgra_bitmap(t.width, t.height, &t.data)
+                } else {
+                    gfx.rgba_bitmap(t.width, t.height, &t.data)
+                };
+                match res {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        tracing::warn!("notification picture: {e}");
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
         let (thumb, app_icon) = (bitmap(&content.thumb), bitmap(&content.app_icon));

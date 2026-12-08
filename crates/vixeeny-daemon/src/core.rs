@@ -92,6 +92,10 @@ impl Core {
         self.recording.unwrap_or(RecState::Idle)
     }
 
+    pub fn hotkeys_paused(&self) -> bool {
+        self.hotkeys_paused
+    }
+
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
         let mut fx = Vec::new();
         match event {

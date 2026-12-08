@@ -467,8 +467,10 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
                 if old.general.autostart != self.config.general.autostart {
                     self.apply_autostart();
                 }
-                // Registering them again would also repeat the warning about a taken shortcut.
-                if old.hotkeys != self.config.hotkeys || old.overlay.enabled != self.config.overlay.enabled {
+                // Registering them again would also repeat the warning about a taken shortcut, and must wait if paused.
+                if !self.core.hotkeys_paused()
+                    && (old.hotkeys != self.config.hotkeys || old.overlay.enabled != self.config.overlay.enabled)
+                {
                     self.apply_hotkeys();
                 }
                 tracing::debug!("config reloaded");

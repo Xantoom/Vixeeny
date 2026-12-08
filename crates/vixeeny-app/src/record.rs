@@ -86,11 +86,15 @@ impl Saving {
 
 impl Drop for Saving {
     fn drop(&mut self) {
-        {
+        let done = {
             let mut count = saves();
             *count = count.saturating_sub(1);
-        }
+            *count == 0
+        };
         SAVING.1.notify_all();
+        if done {
+            changed();
+        }
     }
 }
 

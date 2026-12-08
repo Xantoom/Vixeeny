@@ -209,6 +209,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
 
         let mut info = ffi::JxlBasicInfo::default();
         let mut is_pq = false;
+        let mut got_image = false;
         let mut icc: Option<Vec<u8>> = None;
         let mut rgba8: Vec<u8> = Vec::new();
         let mut rgb_f32: Vec<f32> = Vec::new();
@@ -296,19 +297,24 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
                         "set out buffer",
                     )?;
                 }
-            } else if status == ffi::JxlDecoderStatus_JXL_DEC_FULL_IMAGE
-                || status == ffi::JxlDecoderStatus_JXL_DEC_SUCCESS
-            {
+            } else if status == ffi::JxlDecoderStatus_JXL_DEC_FULL_IMAGE {
+                got_image = true;
+                break;
+            } else if status == ffi::JxlDecoderStatus_JXL_DEC_SUCCESS {
                 break;
             } else {
                 return Err(ImageError::Decode(format!("jxl decode failed (status {status})")));
             }
         }
 
-        if info.xsize == 0 || info.ysize == 0 {
-            return Err(ImageError::Decode("jxl: empty image".into()));
+        if !got_image || info.xsize == 0 || info.ysize == 0 {
+            return Err(ImageError::Decode("jxl: no image frame".into()));
         }
+        let pixels = info.xsize as usize * info.ysize as usize;
         if is_pq {
+            if rgb_f32.len() != pixels * 3 {
+                return Err(ImageError::Decode("jxl: truncated HDR frame".into()));
+            }
             let signal: Vec<[f32; 3]> = rgb_f32.as_chunks::<3>().0.to_vec();
             Ok(crate::Decoded {
                 width: info.xsize,
@@ -316,6 +322,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
                 bgra: crate::hdr::pq_to_sdr(info.xsize, info.ysize, &signal),
             })
         } else {
+            if rgba8.len() != pixels * 4 {
+                return Err(ImageError::Decode("jxl: truncated SDR frame".into()));
+            }
             Ok(crate::decode::finish(info.xsize, info.ysize, rgba8, icc.as_deref()))
         }
     }
