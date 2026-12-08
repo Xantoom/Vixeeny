@@ -58,7 +58,7 @@ The installer asks who Vixeeny is for:
 
 ## Build from source
 
-Vixeeny is written in Rust, with a [Slint](https://slint.dev) interface and FFmpeg for video.
+Vixeeny is written in Rust, with a native Direct2D interface and FFmpeg for video.
 
 It builds for Windows only (`x86_64-pc-windows-msvc`, or `cargo xwin` from Linux) and links
 FFmpeg and pinned native libraries (`cargo xtask build-native`). The commands, with the features
