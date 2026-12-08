@@ -7,7 +7,9 @@ use std::rc::Rc;
 use vixeeny_platform::PhysicalRect;
 use windows::Win32::Foundation::{LRESULT, RECT};
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, PostQuitMessage, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -450,6 +452,24 @@ impl WhatsNewPanel {
                         if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
                             // SAFETY: closes the window.
                             unsafe { PostQuitMessage(0) };
+                            return Some(LRESULT(0));
+                        }
+                        let page = (s.sb_view_h - 32.0 * s.scale).max(48.0 * s.scale);
+                        let line = 48.0 * s.scale;
+                        let next = match vk {
+                            x if x == VK_UP.0 => Some((s.scroll_y - line).clamp(0.0, s.max_scroll)),
+                            x if x == VK_DOWN.0 => Some((s.scroll_y + line).clamp(0.0, s.max_scroll)),
+                            x if x == VK_PRIOR.0 => Some((s.scroll_y - page).clamp(0.0, s.max_scroll)),
+                            x if x == VK_NEXT.0 => Some((s.scroll_y + page).clamp(0.0, s.max_scroll)),
+                            x if x == VK_HOME.0 => Some(0.0),
+                            x if x == VK_END.0 => Some(s.max_scroll),
+                            _ => None,
+                        };
+                        if let Some(next) = next {
+                            if (next - s.scroll_y).abs() > 0.5 {
+                                s.scroll_y = next;
+                                let _ = s.paint();
+                            }
                             return Some(LRESULT(0));
                         }
                         None

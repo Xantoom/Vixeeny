@@ -429,16 +429,22 @@ pub fn paint_text_box_anim(
     } else {
         (text, t.text)
     };
-    let inner = rect(b.x + pad, b.y, (b.w - 2.0 * pad).max(4.0), b.h);
+    let inner_w = (b.w - 2.0 * pad).max(4.0);
+    let inner = rect(b.x + pad, b.y, inner_w, b.h);
     let layout = c.gfx.layout(shown, font_size, Font::Ui)?;
     let (_, th) = c.gfx.measure(if shown.is_empty() { "A" } else { shown }, font_size, Font::Ui)?;
     let ty = b.y + (b.h - th) * 0.5;
-    c.push_round_clip(inner, 2.0)?;
-    c.text_layout(&layout, inner.left, ty, color)?;
-    if focused && let Some(byte_pos) = caret {
+    let caret_rel = if focused && let Some(byte_pos) = caret {
         let utf16_pos = text[..byte_pos.min(text.len())].encode_utf16().count() as u32;
-        let cx = inner.left + Gfx::caret_x(&layout, utf16_pos);
-        c.fill_rect(rect(cx, b.y + 6.0 * u, 1.5, b.h - 12.0 * u), t.accent)?;
+        Some(Gfx::caret_x(&layout, utf16_pos))
+    } else {
+        None
+    };
+    let scroll_x = caret_rel.map_or(0.0, |cx| (cx - (inner_w - 4.0 * u)).max(0.0));
+    c.push_round_clip(inner, 2.0)?;
+    c.text_layout(&layout, inner.left - scroll_x, ty, color)?;
+    if let Some(cx) = caret_rel {
+        c.fill_rect(rect(inner.left + cx - scroll_x, b.y + 6.0 * u, 1.5, b.h - 12.0 * u), t.accent)?;
     }
     c.pop_layer();
     Ok(())

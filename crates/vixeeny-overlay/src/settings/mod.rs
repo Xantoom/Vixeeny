@@ -5,17 +5,19 @@ mod anim;
 mod paint;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use vixeeny_common::config::Config;
-use vixeeny_common::i18n::{Lang, tr};
+use vixeeny_common::hotkey::HotkeyError;
+use vixeeny_common::i18n::{Key, Lang, tr};
 use vixeeny_common::ipc::ActionId;
 use vixeeny_encode::probe::ProbeResult;
 use vixeeny_platform::PhysicalRect;
 use vixeeny_settings::machine::Overview;
+use vixeeny_settings::shortcuts::Refusal;
 use vixeeny_settings::{
     Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, replay_problems, rows, search,
     video_problems,
@@ -27,16 +29,17 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SCROLL,
+    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     IsZoomed, KillTimer, MINMAXINFO, NCCALCSIZE_PARAMS, PostQuitMessage, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
     SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 use windows::core::Result;
 
@@ -47,7 +50,7 @@ use crate::theme::{Look, Theme};
 use crate::window::Pointer;
 
 use self::anim::{Animator, Ease};
-use self::paint::{Flyout, Hit, PaintInput, Target};
+use self::paint::{FLYOUT_MAX_VIS, Flyout, Hit, PaintInput, Target, row_scroll_offset};
 
 const SAVE_TIMER_ID: usize = 1;
 const ANIM_TIMER_ID: usize = 2;
@@ -247,6 +250,7 @@ struct Inner {
     env: Env,
     section: Section,
     rows_cache: Vec<Row>,
+    row_icons: HashMap<String, ID2D1Bitmap1>,
     seen_row_ids: HashSet<String>,
     highlight_id: Option<String>,
     overview: Overview,
@@ -281,6 +285,8 @@ struct Inner {
     recording_shortcut: Option<(ActionId, usize)>,
     held_chord: String,
     taken_shortcuts: HashSet<String>,
+    print_screen_kept: bool,
+    shortcut_error: Option<(ActionId, usize, String)>,
     mic_level: f32,
     update: UpdateView,
     notes_open: bool,
@@ -357,6 +363,12 @@ impl Inner {
                 if animate_new && !self.seen_row_ids.contains(&r.id) {
                     self.anim.kick(&format!("row:{}", r.id), 0.0, 1.0, 180, Ease::Standard, now);
                 }
+            }
+            if let Some(icon) = &r.icon
+                && !self.row_icons.contains_key(&r.id)
+                && let Ok(bmp) = self.gfx.rgba_bitmap(icon.width, icon.height, &icon.rgba)
+            {
+                self.row_icons.insert(r.id.clone(), bmp);
             }
         }
         self.seen_row_ids = current_ids;
@@ -448,12 +460,30 @@ impl Inner {
         let Some((id, text, _)) = self.focused_text.take() else {
             return false;
         };
-        if let Some(row) = find_row(&self.rows_cache, &id)
-            && row.value(&self.config) != Value::Text(text.clone())
-            && row.apply(&mut self.config, Value::Text(text)).is_ok()
-        {
-            self.notify_change();
-            return true;
+        let Some(row) = find_row(&self.rows_cache, &id) else {
+            return false;
+        };
+        match row.kind {
+            Kind::Number { min, max, .. } => {
+                let cleaned: String = text.chars().filter(|c| c.is_ascii_digit() || *c == '-').collect();
+                if let Ok(parsed) = cleaned.parse::<i64>() {
+                    let clamped = parsed.clamp(min, max);
+                    if row.value(&self.config) != Value::Int(clamped)
+                        && row.apply(&mut self.config, Value::Int(clamped)).is_ok()
+                    {
+                        self.notify_change();
+                        return true;
+                    }
+                }
+            }
+            _ => {
+                if row.value(&self.config) != Value::Text(text.clone())
+                    && row.apply(&mut self.config, Value::Text(text)).is_ok()
+                {
+                    self.notify_change();
+                    return true;
+                }
+            }
         }
         false
     }
@@ -528,6 +558,7 @@ impl Inner {
             section: self.section,
             config: &self.config,
             rows: &self.rows_cache,
+            row_icons: &self.row_icons,
             highlight_id: self.highlight_id.as_deref(),
             overview: &self.overview,
             notice: &self.notice,
@@ -547,6 +578,8 @@ impl Inner {
             recording_shortcut: self.recording_shortcut,
             held_chord: &self.held_chord,
             taken_shortcuts: &self.taken_shortcuts,
+            print_screen_kept: self.print_screen_kept,
+            shortcut_error: self.shortcut_error.as_ref().map(|(a, s, m)| (*a, *s, m.as_str())),
             mic_level: self.mic_level,
             update: &self.update,
             notes_open: self.notes_open,
@@ -611,6 +644,7 @@ impl Inner {
         self.scroll_y = 0.0;
         self.scroll_target = 0.0;
         self.highlight_id = None;
+        self.shortcut_error = None;
         self.extra.clear();
         self.rebuild_rows(false);
         if matches!(section, Section::Recording | Section::Replay) && !self.audio_loaded {
@@ -644,8 +678,8 @@ impl Inner {
         }
     }
 
-    fn activate(&mut self, target: Target, rect: Box2) -> Option<Deferred> {
-        if !matches!(target, Target::RowText(_)) {
+    fn activate(&mut self, target: Target, rect: Box2, pt: (f32, f32)) -> Option<Deferred> {
+        if !matches!(target, Target::RowText(_) | Target::RowNumEdit(_)) {
             self.commit_text_edit();
         }
         if !matches!(target, Target::SearchBox) {
@@ -706,11 +740,36 @@ impl Inner {
                 self.search_query.clear();
                 self.search_caret = 0;
                 self.search_hits.clear();
+                self.scroll_y = 0.0;
+                self.scroll_target = 0.0;
             }
-            Target::SearchHit(sec) => {
+            Target::SearchHit(sec, id) => {
                 self.search_query.clear();
+                self.search_caret = 0;
                 self.search_hits.clear();
                 self.select_section(sec);
+                // Reveal hidden rows inside collapsed expanders before measuring the target row's offset.
+                for _ in 0..3 {
+                    if find_row(&self.rows_cache, &id).is_some() {
+                        break;
+                    }
+                    let mut opened = false;
+                    for r in &self.rows_cache {
+                        if r.kind == Kind::Expander && self.env.open.insert(r.id.clone()) {
+                            opened = true;
+                        }
+                    }
+                    if !opened {
+                        break;
+                    }
+                    self.rebuild_rows(false);
+                }
+                if let Some(off) = row_scroll_offset(&self.rows_cache, &id, self.scale) {
+                    self.scroll_y = off;
+                    self.scroll_target = off;
+                }
+                self.highlight_id = Some(id);
+                self.anim.kick("row:flash", 1.0, 0.0, 600, Ease::Out, Instant::now());
             }
             Target::RowToggle(id) => {
                 if let Some(row) = find_row(&self.rows_cache, &id) {
@@ -730,13 +789,14 @@ impl Inner {
                         Value::Text(s) => s,
                         _ => String::new(),
                     };
+                    let scroll = flyout_initial_scroll(opts, &cur);
                     self.flyout = Some(Flyout {
                         row_id: id,
                         is_unit: false,
                         anchor: rect,
                         options: opts.clone(),
                         selected: cur,
-                        scroll: 0,
+                        scroll,
                     });
                     self.anim.kick("flyout:open", 0.0, 1.0, 180, Ease::Standard, Instant::now());
                 }
@@ -751,13 +811,14 @@ impl Inner {
                         Value::Text(s) => s,
                         _ => String::new(),
                     };
+                    let scroll = flyout_initial_scroll(opts, &cur);
                     self.flyout = Some(Flyout {
                         row_id: id,
                         is_unit: true,
                         anchor: rect,
                         options: opts.clone(),
                         selected: cur,
-                        scroll: 0,
+                        scroll,
                     });
                     self.anim.kick("flyout:open", 0.0, 1.0, 180, Ease::Standard, Instant::now());
                 }
@@ -783,6 +844,19 @@ impl Inner {
                     if next != cur && row.apply(&mut self.config, Value::Int(next)).is_ok() {
                         self.notify_change();
                     }
+                }
+            }
+            Target::RowNumEdit(id) => {
+                if self.focused_text.as_ref().is_some_and(|(cur_id, _, _)| cur_id == &id) {
+                    return None;
+                }
+                self.commit_text_edit();
+                if let Some(row) = find_row(&self.rows_cache, &id)
+                    && let Value::Int(n) = row.value(&self.config)
+                {
+                    let cur = n.to_string();
+                    let len = cur.len();
+                    self.focused_text = Some((id, cur, len));
                 }
             }
             Target::RowText(id) => {
@@ -827,13 +901,32 @@ impl Inner {
                     self.notify_change();
                 }
             }
+            Target::RowCornerCustom(id) => {
+                let u = self.scale;
+                let margin = (10.0 * u).round();
+                let pw = (34.0 * u).round();
+                let ph = (20.0 * u).round();
+                let usable_w = (rect.w - pw - 2.0 * margin).max(1.0);
+                let usable_h = (rect.h - ph - 2.0 * margin).max(1.0);
+                let fx = ((pt.0 - rect.x - margin - pw * 0.5) / usable_w).clamp(0.0, 1.0);
+                let fy = ((pt.1 - rect.y - margin - ph * 0.5) / usable_h).clamp(0.0, 1.0);
+                let val = format!("custom:{}:{}", (fx * 1000.0).round() as u32, (fy * 1000.0).round() as u32);
+                if let Some(row) = find_row(&self.rows_cache, &id)
+                    && row.apply(&mut self.config, Value::Text(val)).is_ok()
+                {
+                    self.notify_change();
+                }
+            }
             Target::ShortcutRecord(action, slot) => {
+                self.shortcut_error = None;
                 self.set_recording(Some((action, slot)));
             }
             Target::ShortcutAdd(action) => {
+                self.shortcut_error = None;
                 self.set_recording(Some((action, 1)));
             }
             Target::ShortcutClear(action, slot) => {
+                self.shortcut_error = None;
                 if vixeeny_settings::shortcuts::set(&mut self.config, action, slot, "").is_ok() {
                     self.notify_change();
                 }
@@ -867,7 +960,14 @@ impl Inner {
             self.search_caret = pos + ch.len_utf8();
             self.search_hits = search(&self.search_query, &self.env, &self.config);
             self.scroll_y = 0.0;
+            self.scroll_target = 0.0;
             return;
+        }
+        if let Some((ref id, _, _)) = self.focused_text {
+            let is_num = find_row(&self.rows_cache, id).is_some_and(|r| matches!(r.kind, Kind::Number { .. }));
+            if is_num && !ch.is_ascii_digit() && ch != '-' {
+                return;
+            }
         }
         if let Some((_, ref mut buf, ref mut pos)) = self.focused_text {
             let p = (*pos).min(buf.len());
@@ -876,10 +976,53 @@ impl Inner {
         }
     }
 
+    fn record_shortcut_key(&mut self, action: ActionId, slot: usize, key_name: &str) {
+        let mut parts = current_modifier_parts();
+        parts.push(key_name);
+        let combo = parts.join("+");
+        self.set_recording(None);
+        match vixeeny_settings::shortcuts::set(&mut self.config, action, slot, &combo) {
+            Ok(()) => {
+                self.shortcut_error = None;
+                self.notify_change();
+            }
+            Err(refusal) => {
+                self.shortcut_error = Some((action, slot, format_refusal(&refusal, self.lang())));
+            }
+        }
+    }
+
+    fn handle_keyup(&mut self, vk: u16) -> bool {
+        let Some((action, slot)) = self.recording_shortcut else {
+            return false;
+        };
+        if vk == VK_SNAPSHOT.0 {
+            self.record_shortcut_key(action, slot, "PrintScreen");
+            return true;
+        }
+        let next = current_modifier_parts().join("+");
+        if self.held_chord != next {
+            self.held_chord = next;
+            return true;
+        }
+        false
+    }
+
     fn handle_keydown(&mut self, vk: u16) -> bool {
         if self.confirming != 0 {
             if vk == VK_ESCAPE.0 {
                 self.confirming = 0;
+                return true;
+            }
+            if vk == VK_RETURN.0 {
+                let kind = self.confirming;
+                self.confirming = 0;
+                if kind == 1 {
+                    self.reset_current_page();
+                } else if kind == 2 {
+                    self.config = Config::default();
+                    self.notify_change();
+                }
                 return true;
             }
             return false;
@@ -889,70 +1032,103 @@ impl Inner {
                 self.set_recording(None);
                 return true;
             }
-            if vk == VK_BACK.0 || vk == VK_DELETE.0 {
+            let any_mod = !current_modifier_parts().is_empty();
+            if !any_mod && (vk == VK_BACK.0 || vk == VK_DELETE.0) {
                 self.set_recording(None);
+                self.shortcut_error = None;
                 if vixeeny_settings::shortcuts::set(&mut self.config, action, slot, "").is_ok() {
                     self.notify_change();
                 }
                 return true;
             }
             if let Some(key_name) = vk_to_key_name(vk) {
-                let mut parts = Vec::new();
-                if key_down(VK_CONTROL.0) {
-                    parts.push("Ctrl");
-                }
-                if key_down(VK_SHIFT.0) {
-                    parts.push("Shift");
-                }
-                if key_down(VK_MENU.0) {
-                    parts.push("Alt");
-                }
-                parts.push(key_name);
-                let combo = parts.join("+");
-                self.set_recording(None);
-                if vixeeny_settings::shortcuts::set(&mut self.config, action, slot, &combo).is_ok() {
-                    self.notify_change();
-                }
+                self.record_shortcut_key(action, slot, key_name);
             } else {
-                let mut parts = Vec::new();
-                if key_down(VK_CONTROL.0) {
-                    parts.push("Ctrl");
-                }
-                if key_down(VK_SHIFT.0) {
-                    parts.push("Shift");
-                }
-                if key_down(VK_MENU.0) {
-                    parts.push("Alt");
-                }
-                self.held_chord = parts.join("+");
+                self.held_chord = current_modifier_parts().join("+");
             }
             return true;
         }
 
-        if vk == VK_ESCAPE.0 && self.flyout.is_some() {
-            self.flyout = None;
+        if let Some(fly) = self.flyout.as_mut() {
+            if vk == VK_ESCAPE.0 {
+                self.flyout = None;
+                return true;
+            }
+            if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                let cur = fly.options.iter().position(|o| !o.heading && o.value == fly.selected);
+                let next_idx = if vk == VK_DOWN.0 {
+                    let start = cur.map_or(0, |i| i + 1);
+                    (start..fly.options.len()).find(|&i| !fly.options[i].heading)
+                } else {
+                    let end = cur.unwrap_or(fly.options.len());
+                    (0..end).rev().find(|&i| !fly.options[i].heading)
+                };
+                if let Some(idx) = next_idx {
+                    fly.selected = fly.options[idx].value.clone();
+                    if idx < fly.scroll {
+                        fly.scroll = idx;
+                    } else if idx >= fly.scroll + FLYOUT_MAX_VIS {
+                        fly.scroll = (idx + 1).saturating_sub(FLYOUT_MAX_VIS);
+                    }
+                    return true;
+                }
+                return false;
+            }
+            if vk == VK_RETURN.0 {
+                if let Some(fly) = self.flyout.take()
+                    && let Some(row) = find_row(&self.rows_cache, &fly.row_id)
+                    && row.apply(&mut self.config, Value::Text(fly.selected)).is_ok()
+                {
+                    self.notify_change();
+                }
+                return true;
+            }
+            return false;
+        }
+
+        let ctrl = key_down(VK_CONTROL.0) && !key_down(VK_MENU.0);
+        if ctrl && vk == 0x46 {
+            // Ctrl+F focuses the search box.
+            self.commit_text_edit();
+            self.search_focused = true;
+            self.search_caret = self.search_query.len();
             return true;
         }
 
         if self.search_focused {
+            if ctrl && edit_clipboard(&mut self.search_query, &mut self.search_caret, vk, false) {
+                self.search_hits = if self.search_query.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    search(&self.search_query, &self.env, &self.config)
+                };
+                self.scroll_y = 0.0;
+                self.scroll_target = 0.0;
+                return true;
+            }
             if edit_key(&mut self.search_query, &mut self.search_caret, vk) {
                 self.search_hits = if self.search_query.trim().is_empty() {
                     Vec::new()
                 } else {
                     search(&self.search_query, &self.env, &self.config)
                 };
+                self.scroll_y = 0.0;
+                self.scroll_target = 0.0;
                 return true;
             }
             if vk == VK_ESCAPE.0 {
                 self.search_focused = false;
                 self.search_query.clear();
+                self.search_caret = 0;
                 self.search_hits.clear();
+                self.scroll_y = 0.0;
+                self.scroll_target = 0.0;
                 return true;
             }
             return false;
         }
 
-        if let Some((_, ref mut buf, ref mut pos)) = self.focused_text {
+        if self.focused_text.is_some() {
             if vk == VK_RETURN.0 {
                 self.commit_text_edit();
                 return true;
@@ -961,10 +1137,115 @@ impl Inner {
                 self.focused_text = None;
                 return true;
             }
-            return edit_key(buf, pos, vk);
+            let is_num = self
+                .focused_text
+                .as_ref()
+                .and_then(|(id, _, _)| find_row(&self.rows_cache, id))
+                .is_some_and(|r| matches!(r.kind, Kind::Number { .. }));
+            if let Some((_, ref mut buf, ref mut pos)) = self.focused_text {
+                if ctrl && edit_clipboard(buf, pos, vk, is_num) {
+                    return true;
+                }
+                return edit_key(buf, pos, vk);
+            }
+        }
+
+        // Keyboard scrolling when no text field or modal holds focus.
+        let page = (self.sb_view_h - 48.0 * self.scale).max(96.0 * self.scale);
+        let line = 64.0 * self.scale;
+        let next = match vk {
+            x if x == VK_UP.0 => Some((self.scroll_target - line).clamp(0.0, self.max_scroll)),
+            x if x == VK_DOWN.0 => Some((self.scroll_target + line).clamp(0.0, self.max_scroll)),
+            x if x == VK_PRIOR.0 => Some((self.scroll_target - page).clamp(0.0, self.max_scroll)),
+            x if x == VK_NEXT.0 => Some((self.scroll_target + page).clamp(0.0, self.max_scroll)),
+            x if x == VK_HOME.0 => Some(0.0),
+            x if x == VK_END.0 => Some(self.max_scroll),
+            _ => None,
+        };
+        if let Some(next) = next
+            && ((next - self.scroll_target).abs() > 0.2 || (next - self.scroll_y).abs() > 0.2)
+        {
+            self.scroll_target = next;
+            return true;
         }
         false
     }
+}
+
+fn edit_clipboard(buf: &mut String, pos: &mut usize, vk: u16, digits_only: bool) -> bool {
+    match vk {
+        // Ctrl+A moves the caret to the end so Ctrl+C/X/V or Backspace act predictably on the whole field.
+        0x41 => {
+            *pos = buf.len();
+            true
+        }
+        // Ctrl+C copies the field text.
+        0x43 => {
+            let _ = vixeeny_platform::clipboard::copy_text(buf);
+            true
+        }
+        // Ctrl+X cuts the field text.
+        0x58 => {
+            let _ = vixeeny_platform::clipboard::copy_text(buf);
+            buf.clear();
+            *pos = 0;
+            true
+        }
+        // Ctrl+V pastes plain single-line text at the caret.
+        0x56 => {
+            if let Some(clip) = vixeeny_platform::clipboard::read_text() {
+                let pasted: String = clip
+                    .chars()
+                    .filter(|c| !c.is_control() && (!digits_only || c.is_ascii_digit() || *c == '-'))
+                    .collect();
+                if !pasted.is_empty() {
+                    let p = (*pos).min(buf.len());
+                    buf.insert_str(p, &pasted);
+                    *pos = p + pasted.len();
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn current_modifier_parts() -> Vec<&'static str> {
+    let mut parts = Vec::with_capacity(4);
+    if key_down(VK_CONTROL.0) {
+        parts.push("Ctrl");
+    }
+    if key_down(VK_SHIFT.0) {
+        parts.push("Shift");
+    }
+    if key_down(VK_MENU.0) {
+        parts.push("Alt");
+    }
+    if key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
+        parts.push("Win");
+    }
+    parts
+}
+
+fn format_refusal(refusal: &Refusal, lang: Lang) -> String {
+    match refusal {
+        Refusal::Duplicate => tr(Key::ShortcutDuplicate, lang).to_owned(),
+        Refusal::Conflict(other) => tr(Key::ShortcutConflict, lang).replace("{action}", action_label(*other, lang)),
+        Refusal::Invalid(HotkeyError::NeedsModifier(key)) => {
+            tr(Key::ShortcutNeedsModifier, lang).replace("{key}", &shortcut_label(key, lang))
+        }
+        Refusal::Invalid(HotkeyError::UnknownKey(key)) => tr(Key::ShortcutUnknownKey, lang).replace("{key}", key),
+        Refusal::Invalid(HotkeyError::ModifierOnly | HotkeyError::Empty) => {
+            tr(Key::ShortcutModifierOnly, lang).to_owned()
+        }
+    }
+}
+
+fn flyout_initial_scroll(opts: &[vixeeny_settings::Opt], selected: &str) -> usize {
+    let sel_idx = opts.iter().position(|o| !o.heading && o.value == selected).unwrap_or(0);
+    let max_scroll = opts.len().saturating_sub(FLYOUT_MAX_VIS);
+    sel_idx.saturating_sub(FLYOUT_MAX_VIS / 2).min(max_scroll)
 }
 
 fn edit_key(buf: &mut String, pos: &mut usize, vk: u16) -> bool {
@@ -1071,9 +1352,34 @@ fn vk_to_key_name(vk: u16) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0x7C => "F13",
+        0x7D => "F14",
+        0x7E => "F15",
+        0x7F => "F16",
+        0x80 => "F17",
+        0x81 => "F18",
+        0x82 => "F19",
+        0x83 => "F20",
+        0x84 => "F21",
+        0x85 => "F22",
+        0x86 => "F23",
+        0x87 => "F24",
         x if x == VK_SNAPSHOT.0 => "PrintScreen",
+        x if x == VK_PAUSE.0 => "Pause",
+        x if x == VK_SCROLL.0 => "ScrollLock",
         x if x == VK_SPACE.0 => "Space",
+        x if x == VK_RETURN.0 => "Enter",
         x if x == VK_TAB.0 => "Tab",
+        x if x == VK_INSERT.0 => "Insert",
+        x if x == VK_DELETE.0 => "Delete",
+        x if x == VK_HOME.0 => "Home",
+        x if x == VK_END.0 => "End",
+        x if x == VK_PRIOR.0 => "PageUp",
+        x if x == VK_NEXT.0 => "PageDown",
+        x if x == VK_UP.0 => "ArrowUp",
+        x if x == VK_DOWN.0 => "ArrowDown",
+        x if x == VK_LEFT.0 => "ArrowLeft",
+        x if x == VK_RIGHT.0 => "ArrowRight",
         _ => return None,
     })
 }
@@ -1138,6 +1444,7 @@ impl SettingsPanel {
             env,
             section: Section::General,
             rows_cache: Vec::new(),
+            row_icons: HashMap::new(),
             seen_row_ids: HashSet::new(),
             highlight_id: None,
             overview: Overview::default(),
@@ -1172,6 +1479,8 @@ impl SettingsPanel {
             recording_shortcut: None,
             held_chord: String::new(),
             taken_shortcuts: HashSet::new(),
+            print_screen_kept: false,
+            shortcut_error: None,
             mic_level: 0.0,
             update: UpdateView::default(),
             notes_open: true,
@@ -1204,6 +1513,7 @@ impl SettingsPanel {
                 }
                 Mail::Audio(audio) => {
                     s.env.audio = audio;
+                    s.row_icons.clear();
                     s.rebuild_rows(false);
                 }
                 Mail::Machine(machine) => {
@@ -1310,7 +1620,11 @@ impl SettingsPanel {
         s.rebuild_rows(false);
     }
 
-    pub fn set_print_screen_kept(&self, _kept: bool) {}
+    pub fn set_print_screen_kept(&self, kept: bool) {
+        let mut s = self.inner.borrow_mut();
+        s.print_screen_kept = kept;
+        let _ = s.paint();
+    }
 
     pub fn set_admin(&self, admin: Admin) {
         let mut s = self.inner.borrow_mut();
@@ -1470,6 +1784,7 @@ impl SettingsPanel {
                         Some(LRESULT(HTCLIENT as isize))
                     }
                     WM_DPICHANGED => {
+                        s.flyout = None;
                         let dpi = (wparam.0 & 0xffff) as f32;
                         if dpi >= 96.0 {
                             s.scale = dpi / 96.0;
@@ -1497,6 +1812,7 @@ impl SettingsPanel {
                         if wparam.0 == SIZE_MINIMIZED as usize {
                             return Some(LRESULT(0));
                         }
+                        s.flyout = None;
                         let _ = s.paint();
                         Some(LRESULT(0))
                     }
@@ -1527,8 +1843,9 @@ impl SettingsPanel {
                         }
                         let delta = (wparam.0 >> 16) as u16 as i16 as f32;
                         if let Some(fly) = s.flyout.as_mut() {
+                            let max_sc = fly.options.len().saturating_sub(FLYOUT_MAX_VIS);
                             if delta < 0.0 {
-                                fly.scroll = (fly.scroll + 2).min(fly.options.len().saturating_sub(1));
+                                fly.scroll = (fly.scroll + 2).min(max_sc);
                             } else {
                                 fly.scroll = fly.scroll.saturating_sub(2);
                             }
@@ -1684,7 +2001,7 @@ impl SettingsPanel {
                         let deferred = if let (Some(was_t), Some(h)) = (was, found)
                             && was_t == h.target
                         {
-                            s.activate(h.target, h.rect)
+                            s.activate(h.target, h.rect, (x, y))
                         } else {
                             None
                         };
@@ -1728,6 +2045,13 @@ impl SettingsPanel {
                     }
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
                         if s.handle_keydown(wparam.0 as u16) {
+                            let _ = s.paint();
+                            return Some(LRESULT(0));
+                        }
+                        None
+                    }
+                    WM_KEYUP | WM_SYSKEYUP => {
+                        if s.handle_keyup(wparam.0 as u16) {
                             let _ = s.paint();
                             return Some(LRESULT(0));
                         }
@@ -1782,6 +2106,47 @@ mod tests {
         assert_eq!(snap_slider(0.910, 0, 100, 1, Some(90)), 91);
     }
 
+    #[test]
+    fn shortcut_key_names_cover_extended_keys() {
+        assert_eq!(vk_to_key_name(0x7C), Some("F13"));
+        assert_eq!(vk_to_key_name(0x87), Some("F24"));
+        assert_eq!(vk_to_key_name(VK_SNAPSHOT.0), Some("PrintScreen"));
+        assert_eq!(vk_to_key_name(VK_PAUSE.0), Some("Pause"));
+        assert_eq!(vk_to_key_name(VK_SCROLL.0), Some("ScrollLock"));
+        assert_eq!(vk_to_key_name(VK_INSERT.0), Some("Insert"));
+        assert_eq!(vk_to_key_name(VK_DELETE.0), Some("Delete"));
+        assert_eq!(vk_to_key_name(VK_PRIOR.0), Some("PageUp"));
+        assert_eq!(vk_to_key_name(VK_NEXT.0), Some("PageDown"));
+        assert_eq!(vk_to_key_name(VK_UP.0), Some("ArrowUp"));
+    }
+
+    #[test]
+    fn flyout_initial_scroll_keeps_selection_visible() {
+        let opts: Vec<vixeeny_settings::Opt> = (0..15)
+            .map(|i| vixeeny_settings::Opt {
+                value: format!("v{i}"),
+                label: format!("Item {i}"),
+                heading: false,
+                caution: false,
+                recommended: false,
+            })
+            .collect();
+        assert_eq!(flyout_initial_scroll(&opts, "v0"), 0);
+        assert_eq!(flyout_initial_scroll(&opts, "v14"), 15 - FLYOUT_MAX_VIS);
+        let mid = flyout_initial_scroll(&opts, "v8");
+        assert!(mid <= 8 && 8 < mid + FLYOUT_MAX_VIS);
+    }
+
+    #[test]
+    fn format_refusal_produces_translated_messages() {
+        let msg = format_refusal(&Refusal::Duplicate, Lang::En);
+        assert!(!msg.is_empty());
+        let conflict = format_refusal(&Refusal::Conflict(ActionId::ReplaySave), Lang::Fr);
+        assert!(!conflict.contains("{action}"));
+        let needs = format_refusal(&Refusal::Invalid(HotkeyError::NeedsModifier("KeyA".into())), Lang::En);
+        assert!(needs.contains('A') && !needs.contains("{key}"));
+    }
+
     fn save_bgra_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) {
         let mut rgba = Vec::with_capacity(bgra.len());
         for px in bgra.as_chunks::<4>().0 {
@@ -1826,6 +2191,7 @@ mod tests {
             let overview = Overview::default();
             let update = UpdateView::default();
             let taken = HashSet::new();
+            let row_icons = HashMap::new();
             let mut anim = Animator::new(false);
             let inp = PaintInput {
                 w,
@@ -1839,6 +2205,7 @@ mod tests {
                 section,
                 config: &config,
                 rows: &rows_cache,
+                row_icons: &row_icons,
                 highlight_id: None,
                 overview: &overview,
                 notice: "",
@@ -1858,6 +2225,8 @@ mod tests {
                 recording_shortcut: None,
                 held_chord: "",
                 taken_shortcuts: &taken,
+                print_screen_kept: false,
+                shortcut_error: None,
                 mic_level: 0.0,
                 update: &update,
                 notes_open: true,

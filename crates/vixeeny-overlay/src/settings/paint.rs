@@ -3,14 +3,14 @@
 //! (frameless Mica title bar, sidebar, grouped cards, multi-slot shortcuts, about page, reset modal, tooltips, and
 //! smooth cubic-bezier animations).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::{Key, Lang, tr};
 use vixeeny_common::ipc::ActionId;
 use vixeeny_settings::machine::{Overview, Tile, TileKind};
-use vixeeny_settings::{Found, Kind, Opt, Picker, Row, Section, Value};
+use vixeeny_settings::{Found, Kind, Opt, Picker, Row, Section, Value, shortcuts};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::Result;
 
@@ -19,11 +19,13 @@ use crate::controls::{
     measure_notes, paint_button, paint_button_danger, paint_card, paint_combo_box, paint_notes, paint_progress_bar,
     paint_scrollbar, paint_slider_anim, paint_text_box_anim, paint_toggle_anim,
 };
-use crate::gfx::{Align, Canvas, Font, rect};
+use crate::gfx::{Align, Canvas, Font, Gfx, rect};
 use crate::theme::{Rgba, Theme};
 
 use super::anim::{Animator, Ease, lerp_rgba};
 use super::{Line, UpdateStage, UpdateView, action_label, shortcut_label};
+
+pub(super) const FLYOUT_MAX_VIS: usize = 9;
 
 /// Interactive target produced during layout for hit-testing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +36,7 @@ pub(super) enum Target {
     Nav(Section),
     SearchBox,
     SearchClear,
-    SearchHit(Section),
+    SearchHit(Section, String),
     ResetPage,
     ResetAll,
     ModalCancel,
@@ -46,6 +48,7 @@ pub(super) enum Target {
     RowSlider(String),
     RowNumDec(String),
     RowNumInc(String),
+    RowNumEdit(String),
     RowText(String),
     RowBrowse(String),
     RowOpenFolder(String),
@@ -54,6 +57,7 @@ pub(super) enum Target {
     RowPreview(String),
     RowEdge(String, String),
     RowCorner(String, String),
+    RowCornerCustom(String),
     RowSwatch(String, String),
     FlyoutItem(usize),
     ShortcutRecord(ActionId, usize),
@@ -96,6 +100,7 @@ pub(super) struct PaintInput<'a> {
     pub section: Section,
     pub config: &'a Config,
     pub rows: &'a [Row],
+    pub row_icons: &'a HashMap<String, ID2D1Bitmap1>,
     pub highlight_id: Option<&'a str>,
     pub overview: &'a Overview,
     pub notice: &'a str,
@@ -115,6 +120,8 @@ pub(super) struct PaintInput<'a> {
     pub recording_shortcut: Option<(ActionId, usize)>,
     pub held_chord: &'a str,
     pub taken_shortcuts: &'a HashSet<String>,
+    pub print_screen_kept: bool,
+    pub shortcut_error: Option<(ActionId, usize, &'a str)>,
     pub mic_level: f32,
     pub update: &'a UpdateView,
     pub notes_open: bool,
@@ -246,7 +253,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         }
         match inp.section {
             Section::Shortcuts => {
-                y = paint_shortcuts(c, inp, col_x, y, col_w, &mut hits)?;
+                y = paint_shortcuts(c, inp, col_x, y, col_w, &mut hits, &mut tip_zones)?;
             }
             Section::About => {
                 y = paint_about(c, inp, col_x, y, col_w, &mut hits)?;
@@ -598,7 +605,7 @@ fn paint_search_results(
         if i > 0 {
             c.fill_rect(rect(x + 20.0 * u, rb.y, w - 40.0 * u, 1.0), t.divider)?;
         }
-        let target = Target::SearchHit(hit.section);
+        let target = Target::SearchHit(hit.section, hit.id.clone());
         let st = ctrl_state(&target, inp.hover, inp.pressed, true);
         if st == ControlState::Hover {
             c.fill_round(rb.inset(2.0, 2.0).d2d(), (6.0 * u).round(), t.subtle_hover)?;
@@ -759,6 +766,42 @@ fn paint_rows(
     Ok(y)
 }
 
+/// Approximate vertical scroll offset of `id` within `rows` (in physical pixels) so search jumps bring it into view.
+pub(super) fn row_scroll_offset(rows: &[Row], id: &str, u: f32) -> Option<f32> {
+    let mut y = 0.0_f32;
+    let mut groups: Vec<(bool, Vec<&Row>)> = Vec::new();
+    for row in rows {
+        if row.kind == Kind::Header {
+            groups.push((!row.label.is_empty(), Vec::new()));
+        } else {
+            if groups.is_empty() {
+                groups.push((false, Vec::new()));
+            }
+            if let Some(last) = groups.last_mut() {
+                last.1.push(row);
+            }
+        }
+    }
+    for (gi, (has_heading, items)) in groups.into_iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        if gi > 0 {
+            y += 24.0 * u;
+        }
+        if has_heading {
+            y += 26.0 * u;
+        }
+        for row in items {
+            if row.id == id || row.unit_choice.as_deref().is_some_and(|unit| unit.id == id) {
+                return Some((y - 24.0 * u).max(0.0));
+            }
+            y += row_height(row, u);
+        }
+    }
+    None
+}
+
 fn row_height(row: &Row, u: f32) -> f32 {
     let base = match (&row.kind, row.picker) {
         (Kind::Choice(_), Picker::Edge | Picker::Corner) => 138.0,
@@ -807,10 +850,20 @@ fn paint_row(
 
     let val = row.value(inp.config);
     let is_folder = matches!(row.kind, Kind::Folder);
-    let lead = if is_folder { (36.0 * u).round() } else { 0.0 };
+    let row_icon = (!is_folder).then(|| inp.row_icons.get(&row.id)).flatten();
+    let lead = if is_folder {
+        (36.0 * u).round()
+    } else if row_icon.is_some() {
+        (32.0 * u).round()
+    } else {
+        0.0
+    };
     if is_folder {
         let isz = (20.0 * u).round();
         c.icon(crate::icons::FOLDER, b.x + pad + indent + 1.0 * u, b.y + (b.h - isz) * 0.5, isz, fg)?;
+    } else if let Some(bmp) = row_icon {
+        let isz = (22.0 * u).round();
+        c.picture(bmp, rect(b.x + pad + indent, b.y + (b.h - isz) * 0.5, isz, isz))?;
     }
 
     let sub_text = if is_folder {
@@ -972,13 +1025,22 @@ fn paint_row(
                     )?;
                     let pw = (34.0 * u).round();
                     let ph = (20.0 * u).round();
+                    let margin = (10.0 * u).round();
+                    let allow_custom = options.iter().any(|o| !o.heading && o.value == "custom");
+                    if enabled && allow_custom {
+                        hits.push(Hit {
+                            rect: sb,
+                            target: Target::RowCornerCustom(row.id.clone()),
+                            slider_range: None,
+                        });
+                    }
                     let places = [
-                        ("top_left", sb.x + 10.0 * u, sb.y + 10.0 * u),
-                        ("top_center", sb.x + (sb.w - pw) * 0.5, sb.y + 10.0 * u),
-                        ("top_right", sb.x + sb.w - pw - 10.0 * u, sb.y + 10.0 * u),
-                        ("bottom_left", sb.x + 10.0 * u, sb.y + sb.h - ph - 10.0 * u),
-                        ("bottom_center", sb.x + (sb.w - pw) * 0.5, sb.y + sb.h - ph - 10.0 * u),
-                        ("bottom_right", sb.x + sb.w - pw - 10.0 * u, sb.y + sb.h - ph - 10.0 * u),
+                        ("top_left", sb.x + margin, sb.y + margin),
+                        ("top_center", sb.x + (sb.w - pw) * 0.5, sb.y + margin),
+                        ("top_right", sb.x + sb.w - pw - margin, sb.y + margin),
+                        ("bottom_left", sb.x + margin, sb.y + sb.h - ph - margin),
+                        ("bottom_center", sb.x + (sb.w - pw) * 0.5, sb.y + sb.h - ph - margin),
+                        ("bottom_right", sb.x + sb.w - pw - margin, sb.y + sb.h - ph - margin),
                     ];
                     let base_cur = cur.split(':').next().unwrap_or(cur);
                     for (name, px, py) in places {
@@ -1000,6 +1062,17 @@ fn paint_row(
                         if enabled {
                             hits.push(Hit { rect: pb, target, slider_range: None });
                         }
+                    }
+                    if base_cur == "custom" {
+                        let mut parts = cur.split(':').skip(1);
+                        let fx = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(500.0).clamp(0.0, 1000.0)
+                            / 1000.0;
+                        let fy =
+                            parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 1000.0) / 1000.0;
+                        let px = sb.x + margin + fx * (sb.w - pw - 2.0 * margin).max(0.0);
+                        let py = sb.y + margin + fy * (sb.h - ph - 2.0 * margin).max(0.0);
+                        let pb = Box2::new(px, py, pw, ph);
+                        c.fill_round(pb.d2d(), 4.0 * u, t.accent)?;
                     }
                 }
             }
@@ -1032,8 +1105,8 @@ fn paint_row(
                 inp.now,
             );
             let mark = row.mark.map(|m| (m - *min) as f32 / span);
-            let shown = format_num(n, row);
-            let max_sample = format_num(*max, row);
+            let shown = row.number_text(n, inp.lang);
+            let max_sample = row.number_text(*max, inp.lang);
             let (mw, _) = c.gfx.measure(&max_sample, 13.0 * u, Font::Ui)?;
             let (sw, _) = c.gfx.measure(&shown, 13.0 * u, Font::Ui)?;
             let val_txt_w = mw.max(sw).ceil().clamp((24.0 * u).ceil(), (72.0 * u).ceil());
@@ -1057,7 +1130,8 @@ fn paint_row(
                 Value::Int(v) => v,
                 _ => 0,
             };
-            let shown = format_num(n, row);
+            let shown = row.number_text(n, inp.lang);
+            let focused = inp.focused_text.as_ref().is_some_and(|(id, _, _)| id == &row.id);
             let unit_w = if row.unit_choice.is_some() { (96.0 * u).round() } else { 0.0 };
             let gap_u = if row.unit_choice.is_some() { 6.0 * u } else { 0.0 };
             let box_w = (val_w - unit_w - gap_u).max(90.0 * u);
@@ -1065,10 +1139,16 @@ fn paint_row(
             let nb = Box2::new(val_x, cy, box_w, ch);
             c.fill_round(nb.d2d(), 6.0 * u, t.control)?;
             c.stroke_round(nb.inset(0.5, 0.5).d2d(), 6.0 * u, 1.0, t.control_stroke)?;
+            if focused {
+                let uh = (2.0 * u).round().max(2.0);
+                c.fill_round(rect(nb.x + 2.0 * u, nb.y + nb.h - uh, nb.w - 4.0 * u, uh), uh * 0.5, t.accent)?;
+            }
             let dec = Box2::new(nb.x, nb.y, step_w, nb.h);
             let inc = Box2::new(nb.x + nb.w - step_w, nb.y, step_w, nb.h);
+            let mid = Box2::new(nb.x + step_w, nb.y, (nb.w - 2.0 * step_w).max(20.0), nb.h);
             let dec_t = Target::RowNumDec(row.id.clone());
             let inc_t = Target::RowNumInc(row.id.clone());
+            let edit_t = Target::RowNumEdit(row.id.clone());
             if ctrl_state(&dec_t, inp.hover, inp.pressed, enabled) == ControlState::Hover {
                 c.fill_round(dec.inset(2.0, 2.0).d2d(), 4.0 * u, t.subtle_hover)?;
             }
@@ -1077,8 +1157,24 @@ fn paint_row(
             }
             c.text("−", dec.d2d(), 14.0 * u, fg, Align::Centre)?;
             c.text("+", inc.d2d(), 14.0 * u, fg, Align::Centre)?;
-            c.text(&shown, rect(nb.x + step_w, nb.y, nb.w - 2.0 * step_w, nb.h), 12.5 * u, fg, Align::Centre)?;
+            if focused && let Some((_, buf, pos)) = inp.focused_text.as_ref() {
+                let font_size = 13.0 * u;
+                let layout = c.gfx.layout(buf, font_size, Font::Ui)?;
+                let (tw, th) = c.gfx.measure(if buf.is_empty() { "0" } else { buf.as_str() }, font_size, Font::Ui)?;
+                let inner = rect(mid.x + 4.0 * u, mid.y, (mid.w - 8.0 * u).max(4.0), mid.h);
+                let tx = inner.left + ((inner.right - inner.left - tw) * 0.5).max(0.0);
+                let ty = mid.y + (mid.h - th) * 0.5;
+                let utf16_pos = buf[..(*pos).min(buf.len())].encode_utf16().count() as u32;
+                let cx = tx + Gfx::caret_x(&layout, utf16_pos);
+                c.push_round_clip(inner, 2.0)?;
+                c.text_layout(&layout, tx, ty, fg)?;
+                c.fill_rect(rect(cx, mid.y + 6.0 * u, 1.5, mid.h - 12.0 * u), t.accent)?;
+                c.pop_layer();
+            } else {
+                c.text(&shown, mid.d2d(), 12.5 * u, fg, Align::Centre)?;
+            }
             if enabled {
+                hits.push(Hit { rect: mid, target: edit_t, slider_range: None });
                 hits.push(Hit { rect: dec, target: dec_t, slider_range: None });
                 hits.push(Hit { rect: inc, target: inc_t, slider_range: None });
             }
@@ -1114,7 +1210,13 @@ fn paint_row(
             } else {
                 (cur, None)
             };
-            let tb = Box2::new(val_x, cy, val_w, ch);
+            let suf_w = if row.suffix.is_empty() {
+                0.0
+            } else {
+                let (sw, _) = c.gfx.measure(&row.suffix, 13.0 * u, Font::Ui)?;
+                sw.ceil() + 8.0 * u
+            };
+            let tb = Box2::new(val_x, cy, (val_w - suf_w).max(80.0 * u), ch);
             let target = Target::RowText(row.id.clone());
             let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
             let fk =
@@ -1127,6 +1229,15 @@ fn paint_row(
                 TextBoxProps { text: shown, placeholder: "", focused, caret, state: st },
                 fk,
             )?;
+            if !row.suffix.is_empty() {
+                c.text(
+                    &row.suffix,
+                    rect(tb.x + tb.w + 6.0 * u, cy, (suf_w - 6.0 * u).max(4.0), ch),
+                    13.0 * u,
+                    t.text_3,
+                    Align::Leading,
+                )?;
+            }
             if enabled {
                 hits.push(Hit { rect: tb, target, slider_range: None });
             }
@@ -1202,52 +1313,66 @@ fn paint_row(
                 Value::Text(s) => s.as_str(),
                 _ => "",
             };
-            let dot = (22.0 * u).round();
+            let dot = (20.0 * u).round();
             let gap = (6.0 * u).round();
             let mut sx = b.x + b.w - pad;
-            for &(a, b_col) in pairs.iter().rev().take(5) {
-                sx -= dot;
-                let code =
-                    format!("#{:02x}{:02x}{:02x},#{:02x}{:02x}{:02x}", a[0], a[1], a[2], b_col[0], b_col[1], b_col[2]);
-                let sb = Box2::new(sx, b.y + (b.h - dot) * 0.5, dot, dot);
-                let chosen = cur.eq_ignore_ascii_case(&code);
-                c.gradient(
-                    sb.d2d(),
-                    dot * 0.5,
-                    (sb.x, sb.y),
-                    (sb.x + dot, sb.y + dot),
-                    &[(0.0, Rgba::rgb8(a)), (1.0, Rgba::rgb8(b_col))],
-                )?;
-                c.stroke_circle(
-                    sb.x + dot * 0.5,
-                    sb.y + dot * 0.5,
-                    dot * 0.5,
-                    if chosen { 2.0 } else { 1.0 },
-                    if chosen { t.accent } else { t.stroke_strong },
-                )?;
-                if enabled {
-                    hits.push(Hit { rect: sb, target: Target::RowSwatch(row.id.clone(), code), slider_range: None });
+            if !pairs.is_empty() {
+                for &(a, b_col) in pairs.iter().rev() {
+                    sx -= dot;
+                    let code = format!(
+                        "#{:02x}{:02x}{:02x},#{:02x}{:02x}{:02x}",
+                        a[0], a[1], a[2], b_col[0], b_col[1], b_col[2]
+                    );
+                    let sb = Box2::new(sx, b.y + (b.h - dot) * 0.5, dot, dot);
+                    let chosen = cur.eq_ignore_ascii_case(&code);
+                    c.gradient(
+                        sb.d2d(),
+                        dot * 0.5,
+                        (sb.x, sb.y),
+                        (sb.x + dot, sb.y + dot),
+                        &[(0.0, Rgba::rgb8(a)), (1.0, Rgba::rgb8(b_col))],
+                    )?;
+                    c.stroke_circle(
+                        sb.x + dot * 0.5,
+                        sb.y + dot * 0.5,
+                        dot * 0.5,
+                        if chosen { 2.0 } else { 1.0 },
+                        if chosen { t.accent } else { t.stroke_strong },
+                    )?;
+                    if enabled {
+                        hits.push(Hit {
+                            rect: sb,
+                            target: Target::RowSwatch(row.id.clone(), code),
+                            slider_range: None,
+                        });
+                    }
+                    sx -= gap;
                 }
-                sx -= gap;
-            }
-            for &rgb in swatches.iter().rev().take(6) {
-                sx -= dot;
-                let code = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-                let sb = Box2::new(sx, b.y + (b.h - dot) * 0.5, dot, dot);
-                let chosen = cur.eq_ignore_ascii_case(&code);
-                c.fill_circle(sb.x + dot * 0.5, sb.y + dot * 0.5, dot * 0.5, Rgba::rgb8(rgb))?;
-                c.stroke_circle(
-                    sb.x + dot * 0.5,
-                    sb.y + dot * 0.5,
-                    dot * 0.5,
-                    if chosen { 2.0 } else { 1.0 },
-                    if chosen { t.accent } else { t.stroke_strong },
-                )?;
-                if enabled {
-                    hits.push(Hit { rect: sb, target: Target::RowSwatch(row.id.clone(), code), slider_range: None });
+            } else {
+                for &rgb in swatches.iter().rev() {
+                    sx -= dot;
+                    let code = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                    let sb = Box2::new(sx, b.y + (b.h - dot) * 0.5, dot, dot);
+                    let chosen = cur.eq_ignore_ascii_case(&code);
+                    c.fill_circle(sb.x + dot * 0.5, sb.y + dot * 0.5, dot * 0.5, Rgba::rgb8(rgb))?;
+                    c.stroke_circle(
+                        sb.x + dot * 0.5,
+                        sb.y + dot * 0.5,
+                        dot * 0.5,
+                        if chosen { 2.0 } else { 1.0 },
+                        if chosen { t.accent } else { t.stroke_strong },
+                    )?;
+                    if enabled {
+                        hits.push(Hit {
+                            rect: sb,
+                            target: Target::RowSwatch(row.id.clone(), code),
+                            slider_range: None,
+                        });
+                    }
+                    sx -= gap;
                 }
-                sx -= gap;
             }
+            ctl_left = sx + gap;
         }
         Kind::Header => {}
     }
@@ -1274,13 +1399,6 @@ fn paint_row(
         tip_zones.push((pb, tr(Key::SetPreview, inp.lang).to_owned()));
     }
     Ok(())
-}
-
-fn format_num(n: i64, row: &Row) -> String {
-    if n == 0 && !row.zero.is_empty() {
-        return row.zero.clone();
-    }
-    if row.unit.is_empty() { n.to_string() } else { format!("{n} {}", row.unit) }
 }
 
 fn shortcut_group_title(action: ActionId) -> Key {
@@ -1312,12 +1430,17 @@ fn paint_shortcuts(
     mut y: f32,
     w: f32,
     hits: &mut Vec<Hit>,
+    tip_zones: &mut Vec<(Box2, String)>,
 ) -> Result<f32> {
     let u = inp.u;
     let t = &inp.t;
     let pad = (16.0 * u).round();
     let row_h = (56.0 * u).round();
-    let table = vixeeny_settings::shortcuts::table(inp.config);
+    if let Some((_, _, msg)) = inp.shortcut_error {
+        y = paint_info_bar(c, t, u, x, y, w, msg)?;
+        y += 16.0 * u;
+    }
+    let table = shortcuts::table(inp.config);
 
     type ShortcutGroup = (Key, Vec<(ActionId, [String; 2])>);
     // Group actions by category (Image captures, Recording, Replay, Overlay).
@@ -1377,6 +1500,7 @@ fn paint_shortcuts(
                 }
                 c.icon(crate::icons::ADD, ab.x + 8.0 * u, ab.y + 8.0 * u, 16.0 * u, t.text_2)?;
                 hits.push(Hit { rect: ab, target: at, slider_range: None });
+                tip_zones.push((ab, tr(Key::UiAddShortcut, inp.lang).to_owned()));
                 fx -= 8.0 * u;
             }
 
@@ -1386,7 +1510,20 @@ fn paint_shortcuts(
                 let fb = Box2::new(fx, rb.y + (rb.h - field_h) * 0.5, field_w, field_h);
                 let raw = slots[slot].as_str();
                 let is_rec = inp.recording_shortcut == Some((action, slot));
-                let taken = !raw.is_empty() && inp.taken_shortcuts.contains(raw);
+                let slot_err = inp.shortcut_error.filter(|(a, s, _)| *a == action && *s == slot).map(|(_, _, m)| m);
+                let warn_tip: Option<&str> = if let Some(msg) = slot_err {
+                    Some(msg)
+                } else if !raw.is_empty() && inp.taken_shortcuts.iter().any(|tk| shortcuts::same(tk, raw)) {
+                    Some(tr(Key::ShortcutTaken, inp.lang))
+                } else if !raw.is_empty() && shortcuts::kept_by_windows(raw) {
+                    Some(tr(Key::ShortcutWindows, inp.lang))
+                } else if inp.print_screen_kept && !raw.is_empty() && shortcuts::same(raw, "PrintScreen") {
+                    Some(tr(Key::ShortcutSnipping, inp.lang))
+                } else {
+                    None
+                };
+                let is_err = slot_err.is_some();
+                let has_warn = warn_tip.is_some();
                 let rec_t = Target::ShortcutRecord(action, slot);
                 let kst = ctrl_state(&rec_t, inp.hover, inp.pressed, true);
 
@@ -1399,7 +1536,9 @@ fn paint_shortcuts(
                 };
                 let border = if is_rec {
                     t.accent
-                } else if taken {
+                } else if is_err {
+                    t.danger
+                } else if has_warn {
                     t.warning
                 } else {
                     t.control_stroke
@@ -1420,7 +1559,9 @@ fn paint_shortcuts(
                 };
                 let text_col = if is_rec {
                     t.accent
-                } else if taken {
+                } else if is_err {
+                    t.danger
+                } else if has_warn {
                     t.warning
                 } else if raw.is_empty() {
                     t.text_3
@@ -1436,6 +1577,9 @@ fn paint_shortcuts(
                     Align::Leading,
                 )?;
                 hits.push(Hit { rect: fb, target: rec_t, slider_range: None });
+                if let Some(tip) = warn_tip {
+                    tip_zones.push((fb, tip.to_owned()));
+                }
 
                 if !raw.is_empty() && !is_rec {
                     let cb = Box2::new(fb.x + fb.w - 26.0 * u, fb.y + 4.0 * u, 22.0 * u, fb.h - 8.0 * u);
@@ -1677,15 +1821,20 @@ fn paint_flyout(
     let t = &inp.t;
     let k = anim.get("flyout:open", 1.0, inp.now).clamp(0.05, 1.0);
     let item_h = (34.0 * u).round();
-    let max_vis = 9usize;
-    let vis = fly.options.len().min(max_vis);
+    let vis = fly.options.len().min(FLYOUT_MAX_VIS);
     let pad = (6.0 * u).round();
     let full_h = vis as f32 * item_h + 2.0 * pad;
     let menu_h = (full_h * k).max(16.0 * u);
+    let rec_label = tr(Key::OptRecommended, inp.lang);
+    let (rec_tw, _) = c.gfx.measure(rec_label, 11.0 * u, Font::Ui)?;
+    let rec_badge_w = rec_tw.ceil() + 14.0 * u;
+    let has_sb = fly.options.len() > vis;
+    let sb_pad = if has_sb { 10.0 * u } else { 0.0 };
     let mut max_opt_w = fly.anchor.w.max(160.0 * u);
     for opt in &fly.options {
         if let Ok((tw, _)) = c.gfx.measure(&opt.label, 13.0 * u, Font::Ui) {
-            max_opt_w = max_opt_w.max((tw + 44.0 * u).ceil());
+            let extra = if opt.recommended { rec_badge_w + 8.0 * u } else { 0.0 };
+            max_opt_w = max_opt_w.max((tw + 44.0 * u + extra + sb_pad).ceil());
         }
     }
     let menu_w = max_opt_w.min(inp.w as f32 - 24.0 * u);
@@ -1704,8 +1853,9 @@ fn paint_flyout(
 
     c.push_round_clip(mb.inset(1.0, 1.0).d2d(), 9.0 * u)?;
     let start = fly.scroll.min(fly.options.len().saturating_sub(vis));
+    let item_w = mb.w - 2.0 * pad - sb_pad;
     for (slot, opt) in fly.options.iter().enumerate().skip(start).take(vis) {
-        let ib = Box2::new(mb.x + pad, mb.y + pad + (slot - start) as f32 * item_h, mb.w - 2.0 * pad, item_h);
+        let ib = Box2::new(mb.x + pad, mb.y + pad + (slot - start) as f32 * item_h, item_w, item_h);
         if opt.heading {
             if opt.label.is_empty() {
                 c.fill_rect(rect(ib.x + 6.0 * u, ib.y + ib.h * 0.5, ib.w - 12.0 * u, 1.0), t.divider)?;
@@ -1729,7 +1879,21 @@ fn paint_flyout(
             c.fill_round(ib.d2d(), 6.0 * u, t.subtle_hover)?;
         }
         let fg = if opt.caution { t.warning } else { t.text };
-        c.text(&opt.label, rect(ib.x + 10.0 * u, ib.y, ib.w - 28.0 * u, ib.h), 13.0 * u, fg, Align::Leading)?;
+        let right_reserve = 28.0 * u + if opt.recommended { rec_badge_w + 8.0 * u } else { 0.0 };
+        c.text(
+            &opt.label,
+            rect(ib.x + 10.0 * u, ib.y, (ib.w - 10.0 * u - right_reserve).max(20.0), ib.h),
+            13.0 * u,
+            fg,
+            Align::Leading,
+        )?;
+        if opt.recommended {
+            let bh = (18.0 * u).round();
+            let bx = ib.x + ib.w - 26.0 * u - rec_badge_w;
+            let bb = Box2::new(bx, ib.y + (ib.h - bh) * 0.5, rec_badge_w, bh);
+            c.fill_round(bb.d2d(), bh * 0.5, t.accent_soft)?;
+            c.text(rec_label, bb.d2d(), 11.0 * u, t.accent, Align::Centre)?;
+        }
         if chosen {
             c.icon(
                 crate::icons::CHECKMARK,
@@ -1740,6 +1904,21 @@ fn paint_flyout(
             )?;
         }
         hits.push(Hit { rect: ib, target, slider_range: None });
+    }
+    if has_sb {
+        let track = Box2::new(mb.x + mb.w - 10.0 * u, mb.y + pad, 8.0 * u, (mb.h - 2.0 * pad).max(10.0));
+        paint_scrollbar(
+            c,
+            t,
+            u,
+            track,
+            ScrollMetrics {
+                scroll_y: start as f32 * item_h,
+                view_h: vis as f32 * item_h,
+                content_h: fly.options.len() as f32 * item_h,
+                hover: false,
+            },
+        )?;
     }
     c.pop_layer();
     Ok(())

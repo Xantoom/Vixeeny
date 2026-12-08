@@ -175,6 +175,42 @@ pub fn copy_text(text: &str) -> crate::Result<()> {
     with_clipboard(|put| put_bytes(put, CF_UNICODETEXT, &utf16_z(text)))
 }
 
+/// Reads plain text from the clipboard (`CF_UNICODETEXT`), returning `None` if unavailable or empty.
+pub fn read_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: balanced with `CloseClipboard` below on success.
+    unsafe { OpenClipboard(None).ok()? };
+    let text = (|| {
+        // SAFETY: clipboard is open; handle is owned by the clipboard until `CloseClipboard`.
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT).ok()? };
+        let hg = HGLOBAL(handle.0);
+        // SAFETY: `hg` is a valid global memory handle returned by `GetClipboardData`.
+        let bytes = unsafe { GlobalSize(hg) };
+        if bytes < 2 {
+            return None;
+        }
+        // SAFETY: `hg` is valid and unlocked before returning.
+        let ptr = unsafe { GlobalLock(hg) }.cast::<u16>();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` points to at least `bytes / 2` readable `u16` units while locked.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, bytes / 2) };
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let s = String::from_utf16_lossy(&slice[..len]);
+        // SAFETY: balances `GlobalLock` above.
+        let _ = unsafe { GlobalUnlock(hg) };
+        Some(s)
+    })();
+    // SAFETY: balances `OpenClipboard` above.
+    let _ = unsafe { CloseClipboard() };
+    text
+}
+
 /// What goes on the clipboard with an image.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ImageClip<'a> {
