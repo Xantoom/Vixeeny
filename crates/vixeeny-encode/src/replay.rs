@@ -144,17 +144,26 @@ impl SegInner {
     }
 }
 
-/// One file of packet data; deleted when the last packet that lives in it is forgotten (a save in progress keeps it
-/// alive).
+/// One file of packet data; deleted asynchronously when the last packet that lives in it is forgotten (a save in
+/// progress keeps it alive).
 struct Segment {
     path: PathBuf,
+    /// Separate read handle for lock-free positional reads of already-flushed bytes during replay saves.
+    reader: File,
+    flushed: std::sync::atomic::AtomicU64,
     inner: Mutex<SegInner>,
 }
 
 impl Segment {
     fn create(path: PathBuf) -> io::Result<Arc<Self>> {
         let file = File::options().read(true).write(true).create(true).truncate(true).open(&path)?;
-        Ok(Arc::new(Self { path, inner: Mutex::new(SegInner { file, pending: Vec::new(), flushed: 0 }) }))
+        let reader = file.try_clone()?;
+        Ok(Arc::new(Self {
+            path,
+            reader,
+            flushed: std::sync::atomic::AtomicU64::new(0),
+            inner: Mutex::new(SegInner { file, pending: Vec::new(), flushed: 0 }),
+        }))
     }
 
     fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, SegInner>> {
@@ -168,6 +177,7 @@ impl Segment {
         inner.pending.extend_from_slice(data);
         if inner.pending.len() >= WRITE_BLOCK {
             inner.flush()?;
+            self.flushed.store(inner.flushed, std::sync::atomic::Ordering::Release);
         }
         Ok(offset)
     }
@@ -177,8 +187,13 @@ impl Segment {
     }
 
     fn read_into(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
-        let mut inner = self.lock()?;
         let end = offset.checked_add(data.len() as u64).ok_or_else(|| io::Error::other("packet offset overflow"))?;
+        // Fast path: packet lies completely within already-flushed bytes — read lock-free without stalling the live
+        // encoder thread on `self.inner`.
+        if end <= self.flushed.load(std::sync::atomic::Ordering::Acquire) {
+            return read_exact_at(&self.reader, offset, data);
+        }
+        let mut inner = self.lock()?;
         if end > inner.flushed + inner.pending.len() as u64 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "packet exceeds replay segment"));
         }
@@ -194,9 +209,44 @@ impl Segment {
     }
 }
 
+fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = file.seek_read(buf, offset)?;
+        #[cfg(unix)]
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in replay segment"));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn delete_async(path: PathBuf) {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<PathBuf>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+        let _ = std::thread::Builder::new().name("replay-rm".into()).stack_size(64 * 1024).spawn(move || {
+            while let Ok(p) = rx.recv() {
+                let _ = std::fs::remove_file(p);
+            }
+        });
+        tx
+    });
+    if tx.send(path.clone()).is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 impl Drop for Segment {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        delete_async(std::mem::take(&mut self.path));
     }
 }
 

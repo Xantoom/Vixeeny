@@ -20,10 +20,19 @@ enum Msg {
 struct ChannelSink {
     source: usize,
     tx: Sender<Msg>,
+    origin: i64,
+    denoise: Option<Denoise>,
 }
 
 impl AudioSink for ChannelSink {
-    fn on_audio(&mut self, chunk: AudioChunk) {
+    fn on_audio(&mut self, mut chunk: AudioChunk) {
+        chunk.time_ns -= self.origin;
+        if let Some(filter) = &mut self.denoise {
+            match filter.apply(chunk) {
+                Some(filtered) => chunk = filtered,
+                None => return,
+            }
+        }
         let _ = self.tx.send(Msg::Chunk(self.source, chunk));
     }
 
@@ -89,12 +98,9 @@ impl Denoise {
 }
 
 pub struct Rig {
-    denoise: Vec<Option<Denoise>>,
     sources: Vec<(SourceSpec, OsSource)>,
     rx: Receiver<Msg>,
     tracks: Vec<TrackRt>,
-    /// Master-clock time of the recording's zero.
-    origin: i64,
     /// The settings, for the notification when a source is lost.
     notice: Config,
 }
@@ -131,34 +137,23 @@ impl Rig {
             })
             .collect();
         for (i, (spec, source)) in sources.iter_mut().enumerate() {
-            let sink = ChannelSink { source: i, tx: tx.clone() };
+            // Run microphone FFT denoising on the WASAPI capture thread so it never stalls the video recording thread.
+            let denoise = (mic_denoise && matches!(spec.kind, vixeeny_audio::SourceKind::Microphone(_)))
+                .then(Denoise::new)
+                .flatten();
+            let sink = ChannelSink { source: i, tx: tx.clone(), origin, denoise };
             if let Err(e) = source.start(Box::new(sink)) {
                 tracing::warn!("audio source `{}` did not start: {e}", spec.name);
             }
         }
-        let denoise = sources
-            .iter()
-            .map(|(spec, _)| {
-                (mic_denoise && matches!(spec.kind, vixeeny_audio::SourceKind::Microphone(_)))
-                    .then(Denoise::new)
-                    .flatten()
-            })
-            .collect();
-        Self { denoise, sources, rx, tracks, origin, notice }
+        Self { sources, rx, tracks, notice }
     }
 
     /// Moves what arrived into the mixers and the final blocks to the recorder.
     pub fn pump(&mut self, now_ns: i64, recorder: &Recorder) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Chunk(source, mut chunk) => {
-                    chunk.time_ns -= self.origin;
-                    if let Some(Some(filter)) = self.denoise.get_mut(source) {
-                        match filter.apply(chunk) {
-                            Some(filtered) => chunk = filtered,
-                            None => continue,
-                        }
-                    }
+                Msg::Chunk(source, chunk) => {
                     for track in &mut self.tracks {
                         for (pos, member) in track.members.iter().enumerate() {
                             if *member == source {
@@ -185,8 +180,18 @@ impl Rig {
             }
         }
         for (i, track) in self.tracks.iter_mut().enumerate() {
-            for block in track.mixer.drain(now_ns) {
-                recorder.push_audio(i, block.samples);
+            let blocks = track.mixer.drain(now_ns);
+            if blocks.len() == 1 {
+                if let Some(block) = blocks.into_iter().next() {
+                    recorder.push_audio(i, block.samples);
+                }
+            } else if blocks.len() > 1 {
+                let total: usize = blocks.iter().map(|b| b.samples.len()).sum();
+                let mut merged = Vec::with_capacity(total);
+                for block in blocks {
+                    merged.extend_from_slice(&block.samples);
+                }
+                recorder.push_audio(i, merged);
             }
         }
     }

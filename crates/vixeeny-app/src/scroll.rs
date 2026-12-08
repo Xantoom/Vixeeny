@@ -39,12 +39,19 @@ fn texts(lang: Lang) -> ScrollTexts {
     }
 }
 
-fn tight(frame: &CpuFrame) -> Option<Frame> {
-    let mut data = Vec::with_capacity(frame.width as usize * frame.height as usize * 4);
-    for y in 0..frame.height {
-        data.extend_from_slice(frame.row(y));
+fn tight_into(frame: &CpuFrame, data: &mut Vec<u8>) -> Option<Frame> {
+    let row_bytes = frame.width as usize * 4;
+    let total = row_bytes * frame.height as usize;
+    data.clear();
+    data.reserve(total.saturating_sub(data.capacity()));
+    if frame.stride == row_bytes {
+        data.extend_from_slice(frame.data.get(..total)?);
+    } else {
+        for y in 0..frame.height {
+            data.extend_from_slice(frame.row(y));
+        }
     }
-    Frame::new(frame.width, frame.height, data)
+    Frame::new(frame.width, frame.height, std::mem::take(data))
 }
 
 /// An HDR screen: its levels, and a quick SDR rendering of its half floats for matching and for the preview (the
@@ -75,11 +82,13 @@ impl HdrScreen {
         Self { info, quick }
     }
 
-    /// A frame of RGBA half floats: its quick rendering (BGRA), and its rows as they are.
-    fn frame(&self, frame: &CpuFrame) -> Option<(Frame, Vec<u8>)> {
+    /// A frame of RGBA half floats: its quick rendering (BGRA), and its rows as they are, reusing scratch buffers.
+    fn frame_into(&self, frame: &CpuFrame, bgra: &mut Vec<u8>, layer: &mut Vec<u8>) -> Option<Frame> {
         let (w, h) = (frame.width as usize, frame.height as usize);
-        let mut bgra = Vec::with_capacity(w * h * 4);
-        let mut layer = Vec::with_capacity(w * h * 8);
+        bgra.clear();
+        bgra.reserve((w * h * 4).saturating_sub(bgra.capacity()));
+        layer.clear();
+        layer.reserve((w * h * 8).saturating_sub(layer.capacity()));
         for y in 0..h {
             let row = frame.data.get(y * frame.stride..)?.get(..w * 8)?;
             layer.extend_from_slice(row);
@@ -88,7 +97,7 @@ impl HdrScreen {
                 bgra.extend_from_slice(&[c(4), c(2), c(0), 255]);
             }
         }
-        Some((Frame::new(frame.width, frame.height, bgra)?, layer))
+        Frame::new(frame.width, frame.height, std::mem::take(bgra))
     }
 }
 
@@ -216,6 +225,9 @@ fn capture_loop(
     // The preview is shown at most this often; the last change always shows.
     let mut shown: Option<Instant> = None;
     let mut unshown = false;
+    // Reusable scratch buffers so 60 fps scrolling never allocates 33–99 MB per frame.
+    let mut bgra_buf: Vec<u8> = Vec::new();
+    let mut layer_buf: Vec<u8> = Vec::new();
     loop {
         if shared.cancel.load(Ordering::Relaxed) {
             return Ok(None);
@@ -223,13 +235,16 @@ fn capture_loop(
         // Every frame, in order: the smaller the step between two, the surer the match.
         let mut changed = false;
         while let Some(captured) = stream.recv(Duration::ZERO)? {
-            let pushed = match &hdr {
-                Some(hdr) if captured.hdr => hdr.frame(&captured.frame).map(|(f, l)| (f, Some(l))),
-                _ => tight(&captured.frame).map(|f| (f, None)),
+            let is_hdr = hdr.is_some() && captured.hdr;
+            let frame = match &hdr {
+                Some(hdr) if captured.hdr => hdr.frame_into(&captured.frame, &mut bgra_buf, &mut layer_buf),
+                _ => tight_into(&captured.frame, &mut bgra_buf),
             };
             buffers.give(captured.frame.data);
-            let (frame, layer) = pushed.context("unexpected frame")?;
-            match stitcher.push_layered(&frame, layer.as_deref())? {
+            let frame = frame.context("unexpected frame")?;
+            let push_res = stitcher.push_layered(&frame, is_hdr.then_some(layer_buf.as_slice()));
+            bgra_buf = frame.data;
+            match push_res? {
                 Push::Full if !warned_full => {
                     warned_full = true;
                     let msg = tr(Key::ScrollTruncated, lang).replace("{height}", &stitcher.height().to_string());
@@ -423,7 +438,8 @@ mod tests {
         }
         let captured = CpuFrame::from_raw(8, 4, stride, data).unwrap();
         let screen = HdrScreen::new(info);
-        let (frame, layer) = screen.frame(&captured).unwrap();
+        let (mut bgra, mut layer) = (Vec::new(), Vec::new());
+        let frame = screen.frame_into(&captured, &mut bgra, &mut layer).unwrap();
         assert_eq!((frame.width, frame.height), (8, 4));
         assert_eq!(layer.len(), 8 * 4 * 8);
         // Green at the SDR white is full; blue above it too; red 0 is black.

@@ -232,7 +232,7 @@ enum Last {
 
 enum Cmd {
     Frame(i64, Box<Input>),
-    Audio(usize, Vec<f32>),
+    AudioWake,
     Tick(i64),
     Pause(i64),
     Resume(i64),
@@ -297,6 +297,8 @@ impl ReplaySave {
 
 pub struct Recorder {
     tx: SyncSender<Cmd>,
+    /// Dedicated unbounded audio channel so audio bursts never block the capture thread or cause false video drops.
+    audio_tx: std::sync::mpsc::Sender<(usize, Vec<f32>)>,
     join: JoinHandle<Result<Summary, RecordError>>,
     stats: Arc<Stats>,
     /// Where the pixels of a frame the queue had no room for go back.
@@ -311,6 +313,7 @@ impl Recorder {
     pub fn start(config: RecordConfig, namer: Namer) -> Result<Self, RecordError> {
         let stats = Arc::new(Stats::default());
         let (tx, rx) = sync_channel(config.queue.max(1));
+        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = sync_channel(1);
         let worker_stats = stats.clone();
         let buffers = config.buffers.clone();
@@ -329,11 +332,11 @@ impl Recorder {
                         return Err(e);
                     }
                 };
-                worker.run(&rx)
+                worker.run(&rx, &audio_rx)
             })
             .map_err(|e| RecordError::Io(e.to_string()))?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx, join, stats, buffers }),
+            Ok(Ok(())) => Ok(Self { tx, audio_tx, join, stats, buffers }),
             Ok(Err(message)) => {
                 let _ = join.join();
                 Err(RecordError::Config(message))
@@ -378,7 +381,9 @@ impl Recorder {
     /// `vixeeny_audio::Mixer` produces exactly that. Blocks when the encoder is behind, so no audio is ever dropped (a
     /// dropped block would shift the track).
     pub fn push_audio(&self, track: usize, samples: Vec<f32>) {
-        let _ = self.tx.send(Cmd::Audio(track, samples));
+        if self.audio_tx.send((track, samples)).is_ok() {
+            let _ = self.tx.try_send(Cmd::AudioWake);
+        }
     }
 
     /// Call regularly (a few times per second) so a static screen keeps its frame rate.
@@ -575,8 +580,14 @@ struct Worker {
     hdr16: Vec<u8>,
     /// Downloaded GPU frames (NV12 / P010) to the encoder's planar format: a reshuffle, no colour conversion.
     unpack: Option<(scaling::Context, Pixel)>,
+    /// Persistent system-memory buffer for `Feed::Download` GPU transfers.
+    download_buf: frame::Video,
+    /// Reusable software YUV frames so frame-threaded/lookahead encoders do not reallocate every frame.
+    sw_pool: Vec<frame::Video>,
     last: Option<Last>,
     out: Option<Output>,
+    /// Previous split parts finalizing their trailers off the encoder thread.
+    closing: Vec<JoinHandle<Result<(), RecordError>>>,
     audio: Vec<AudioTrack>,
     /// Time zero of the media: the first video frame; `None` until it arrives.
     anchored: bool,
@@ -663,8 +674,11 @@ impl Worker {
             converter: None,
             hdr16: Vec::new(),
             unpack: None,
+            download_buf: frame::Video::empty(),
+            sw_pool: Vec::new(),
             last: None,
             out: None,
+            closing: Vec::new(),
             audio: Vec::new(),
             anchored: false,
             horizon: i64::MIN,
@@ -821,18 +835,41 @@ impl Worker {
         Ok(ReplayTake { snapshot, layout: self.layout() })
     }
 
-    fn run(mut self, rx: &Receiver<Cmd>) -> Result<Summary, RecordError> {
+    fn drain_audio(&mut self, audio_rx: &Receiver<(usize, Vec<f32>)>) -> Result<(), RecordError> {
+        while let Ok((track, samples)) = audio_rx.try_recv() {
+            self.audio_in(track, samples)?;
+        }
+        Ok(())
+    }
+
+    fn set_last(&mut self, next: Last) {
+        if let Some(Last::Sw(prev)) = self.last.replace(next)
+            && self.sw_pool.len() < 16
+        {
+            self.sw_pool.push(prev);
+        }
+    }
+
+    fn take_sw_frame(&mut self, w: u32, h: u32) -> frame::Video {
+        if let Some(i) =
+            self.sw_pool.iter().position(|f| (f.format(), f.width(), f.height()) == (self.pix, w, h) && writable(f))
+        {
+            return self.sw_pool.swap_remove(i);
+        }
+        frame::Video::new(self.pix, w, h)
+    }
+
+    fn run(mut self, rx: &Receiver<Cmd>, audio_rx: &Receiver<(usize, Vec<f32>)>) -> Result<Summary, RecordError> {
         let mut stop_at = None;
         while let Ok(cmd) = rx.recv() {
+            self.drain_audio(audio_rx)?;
             let emits = match cmd {
-                Cmd::Audio(track, samples) => {
-                    self.audio_in(track, samples)?;
-                    continue;
-                }
+                Cmd::AudioWake => continue,
                 Cmd::Frame(t, frame) if self.cfg.vfr => {
                     self.anchor(t)?;
                     if let Some(pts) = self.vfr.stamp(t) {
-                        self.last = Some(self.prepare(*frame)?);
+                        let next = self.prepare(*frame)?;
+                        self.set_last(next);
                         self.send(pts)?;
                     } else {
                         (*frame).recycle(&self.cfg.buffers);
@@ -887,6 +924,7 @@ impl Worker {
             let emits = self.cfr.finish(t);
             self.emit(&emits, None)?;
         }
+        self.drain_audio(audio_rx)?;
         self.finish()
     }
 
@@ -896,7 +934,8 @@ impl Worker {
             match *e {
                 Emit::New(i) => {
                     if let Some(input) = new.take() {
-                        self.last = Some(self.prepare(input)?);
+                        let next = self.prepare(input)?;
+                        self.set_last(next);
                         self.send(i)?;
                     }
                 }
@@ -929,26 +968,22 @@ impl Worker {
 
     /// A GPU frame in system memory, in the encoder's pixel format.
     fn download(&mut self, frame: &HwFrame) -> Result<frame::Video, RecordError> {
-        let gpu = self.cfg.gpu.as_ref().ok_or(RecordError::Worker)?;
-        let got = gpu.download(frame)?;
-        if got.format() == self.pix {
-            return Ok(got);
+        let gpu = self.cfg.gpu.as_ref().ok_or(RecordError::Worker)?.clone();
+        gpu.download_into(frame, &mut self.download_buf)?;
+        let (got_fmt, got_w, got_h) =
+            (self.download_buf.format(), self.download_buf.width(), self.download_buf.height());
+        if got_fmt == self.pix {
+            let mut fresh = self.take_sw_frame(got_w, got_h);
+            std::mem::swap(&mut fresh, &mut self.download_buf);
+            return Ok(fresh);
         }
-        if self.unpack.as_ref().is_none_or(|(_, from)| *from != got.format()) {
-            let ctx = scaling::Context::get(
-                got.format(),
-                got.width(),
-                got.height(),
-                self.pix,
-                got.width(),
-                got.height(),
-                scaling::Flags::POINT,
-            )?;
-            self.unpack = Some((ctx, got.format()));
+        if self.unpack.as_ref().is_none_or(|(_, from)| *from != got_fmt) {
+            let ctx = scaling::Context::get(got_fmt, got_w, got_h, self.pix, got_w, got_h, scaling::Flags::POINT)?;
+            self.unpack = Some((ctx, got_fmt));
         }
-        let mut out = frame::Video::new(self.pix, got.width(), got.height());
+        let mut out = self.take_sw_frame(got_w, got_h);
         if let Some((ctx, _)) = &mut self.unpack {
-            ctx.run(&got, &mut out)?;
+            ctx.run(&self.download_buf, &mut out)?;
         }
         Ok(out)
     }
@@ -957,38 +992,30 @@ impl Worker {
         let (ow, oh) = self.cfg.output_size;
         let (left, top, width, height) =
             crate::validate::crop_rect((src.width, src.height), self.cfg.zone, self.cfg.crop);
-        // Half-float HDR frames become 16-bit PQ RGB first; swscale does the rest.
-        let (format, bytes, stride, bpp) = match src.format {
-            FrameFormat::Bgra8 => (Pixel::BGRA, &src.data[..], src.stride, 4),
+        let mut output = self.take_sw_frame(ow, oh);
+        if self.converter.is_none() {
+            self.converter = Some(convert::Converter::new()?);
+        }
+        // Half-float HDR frames become 16-bit PQ RGB first (cropped before PQ conversion); swscale does the rest.
+        let (format, bytes, stride, start) = match src.format {
+            FrameFormat::Bgra8 => {
+                (Pixel::BGRA, &src.data[..], src.stride, top as usize * src.stride + left as usize * 4)
+            }
             FrameFormat::ScRgbHalf => {
-                crate::hdr::scrgb_half_to_pq(&src.data, src.width, src.height, src.stride, &mut self.hdr16)
+                let src_start = top as usize * src.stride + left as usize * 8;
+                let cropped =
+                    src.data.get(src_start..).ok_or_else(|| RecordError::Config("frame buffer too small".into()))?;
+                crate::hdr::scrgb_half_to_pq(cropped, width, height, src.stride, &mut self.hdr16)
                     .ok_or_else(|| RecordError::Config("frame buffer too small".into()))?;
-                (Pixel::RGB48LE, &self.hdr16[..], src.width as usize * 6, 6)
+                (Pixel::RGB48LE, &self.hdr16[..], width as usize * 6, 0)
             }
         };
-        // The crop starts that many bytes in.
-        let start = top as usize * stride + left as usize * bpp;
         let rows = convert::Rows {
             bytes: bytes.get(start..).ok_or_else(|| RecordError::Config("frame buffer too small".into()))?,
             stride,
             width,
             height,
             format,
-        };
-        if self.converter.is_none() {
-            self.converter = Some(convert::Converter::new()?);
-        }
-        // The previous frame is reused once the encoder holds no reference to it any more.
-        let mut output = match self.last.take() {
-            Some(Last::Sw(frame))
-                if (frame.format(), frame.width(), frame.height()) == (self.pix, ow, oh) && writable(&frame) =>
-            {
-                frame
-            }
-            last => {
-                self.last = last;
-                frame::Video::new(self.pix, ow, oh)
-            }
         };
         if let Some(converter) = &mut self.converter {
             converter.run(&rows, &mut output, self.cfg.hdr)?;
@@ -1061,7 +1088,7 @@ impl Worker {
             // The audio before the cut belongs to the part that ends.
             let cut = self.pts_to_samples(packet.pts().unwrap_or(0));
             self.write_audio_before(cut - 1)?;
-            self.close_part()?;
+            self.close_part(true)?;
             self.part += 1;
             let path = (self.namer)(self.part);
             let octx = format::output_as(&path, self.cfg.container.muxer())?;
@@ -1090,11 +1117,23 @@ impl Worker {
         self.write_ready_audio()
     }
 
-    /// Writes the trailer (a hybrid MP4 then turns classic).
-    fn close_part(&mut self) -> Result<(), RecordError> {
+    /// Writes the trailer (a hybrid MP4 then turns classic). During live splits, `background` finalizes the old file
+    /// off the encoder thread so rewriting a large hybrid MP4 never drops frames.
+    fn close_part(&mut self, background: bool) -> Result<(), RecordError> {
         let Some(mut out) = self.out.take() else {
             return Ok(());
         };
+        if background {
+            let handle = std::thread::Builder::new()
+                .name("vixeeny-trailer".into())
+                .spawn(move || {
+                    out.octx.write_trailer()?;
+                    Ok(())
+                })
+                .map_err(|e| RecordError::Io(e.to_string()))?;
+            self.closing.push(handle);
+            return Ok(());
+        }
         out.octx.write_trailer()?;
         Ok(())
     }
@@ -1103,7 +1142,10 @@ impl Worker {
         self.encoder.send_eof()?;
         self.drain()?;
         self.finish_audio()?;
-        self.close_part()?;
+        self.close_part(false)?;
+        for handle in self.closing {
+            handle.join().map_err(|_| RecordError::Worker)??;
+        }
         Ok(Summary {
             files: self.files,
             frames: if self.cfg.vfr { self.stats.encoded.load(Ordering::Relaxed) } else { self.cfr.emitted() },

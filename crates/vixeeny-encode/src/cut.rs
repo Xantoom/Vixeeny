@@ -1089,8 +1089,8 @@ fn out_rate(clip: &Clip, reencode: &Reencode) -> Rational {
 struct VideoOut {
     encoder: encoder::Video,
     scaler: Scaler,
-    /// The picture handed to the encoder, reused once the encoder no longer holds it.
-    frame: Option<frame::Video>,
+    /// Pool of reusable encoder input frames so lookahead/B-frame encoders never force dead-frame `memcpy`s.
+    pool: Vec<frame::Video>,
     pix: Pixel,
     time_base: Rational,
     hdr10: Option<Hdr10>,
@@ -1193,7 +1193,7 @@ fn open_encoder(
         VideoOut {
             encoder,
             scaler: Scaler::new(None)?.smooth(reencode.size.is_some()),
-            frame: None,
+            pool: Vec::new(),
             pix,
             time_base: clip.time_base,
             hdr10: clip.hdr10.filter(|_| hdr_out),
@@ -1207,14 +1207,19 @@ impl VideoOut {
     /// Converts `decoded` to the encoder's format and sends it, stamped `pts`.
     fn send(&mut self, decoded: &frame::Video, pts: i64) -> Result<(), RecordError> {
         let (w, h) = (self.encoder.width(), self.encoder.height());
-        let mut out = self.frame.take().unwrap_or_else(|| frame::Video::new(self.pix, w, h));
-        // SAFETY: a live frame of its own buffers. When the encoder still holds them (it keeps frames to look ahead),
-        // they are copied away first: the encoder's stay untouched.
+        // Reuse any writable frame from the pool; otherwise allocate fresh instead of `av_frame_make_writable`, which
+        // would `memcpy` the entire previous YUV frame right before `scale_into` overwrites it.
+        let mut out = self
+            .pool
+            .iter()
+            .position(|f| {
+                // SAFETY: live frame in the pool.
+                unsafe { ffi::av_frame_is_writable(f.as_ptr().cast_mut()) > 0 }
+            })
+            .map(|i| self.pool.swap_remove(i))
+            .unwrap_or_else(|| frame::Video::new(self.pix, w, h));
+        // SAFETY: `out` is uniquely owned and writable.
         unsafe {
-            let code = ffi::av_frame_make_writable(out.as_mut_ptr());
-            if code < 0 {
-                return Err(ffmpeg_next::Error::from(code).into());
-            }
             let o = out.as_mut_ptr();
             (*o).color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
             if self.sdr.is_some() {
@@ -1234,7 +1239,9 @@ impl VideoOut {
         };
         out.set_pts(Some(pts));
         let sent = scaled.and_then(|()| Ok(self.encoder.send_frame(&out)?));
-        self.frame = Some(out);
+        if self.pool.len() < 16 {
+            self.pool.push(out);
+        }
         sent
     }
 }

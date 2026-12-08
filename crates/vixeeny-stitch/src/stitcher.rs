@@ -125,11 +125,6 @@ impl Canvas {
     fn get_mut(&mut self, p: isize) -> Option<&mut Row> {
         if p >= 0 { self.below.get_mut(p as usize) } else { self.above.get_mut((-1 - p) as usize) }
     }
-
-    /// Every row, top to bottom.
-    fn rows(&self) -> impl Iterator<Item = &Row> {
-        self.above.iter().rev().chain(&self.below)
-    }
 }
 
 /// What is known of a frame to place it.
@@ -284,7 +279,28 @@ impl Stitcher {
             if from > to {
                 continue;
             }
-            let scores: Vec<(isize, Score)> = (from..=to).filter_map(|p| self.score(seen, p).map(|s| (p, s))).collect();
+            let scores: Vec<(isize, Score)> = if !narrow && to - from > 512 {
+                // Coarse-to-fine scan for very wide searches (e.g. `Lost` on tall canvases): step by 4 first, then
+                // evaluate exact positions around the best coarse candidates.
+                const STEP: usize = 4;
+                let mut coarse: Vec<(isize, Score)> =
+                    (from..=to).step_by(STEP).filter_map(|p| self.score(seen, p).map(|s| (p, s))).collect();
+                coarse.sort_by_key(|(_, s)| s.cost);
+                let mut seen_pos = std::collections::HashSet::new();
+                let mut refined = Vec::new();
+                for (center, _) in coarse.into_iter().take(8) {
+                    for p in (center - STEP as isize).max(from)..=(center + STEP as isize).min(to) {
+                        if seen_pos.insert(p)
+                            && let Some(s) = self.score(seen, p)
+                        {
+                            refined.push((p, s));
+                        }
+                    }
+                }
+                refined
+            } else {
+                (from..=to).filter_map(|p| self.score(seen, p).map(|s| (p, s))).collect()
+            };
             if let Some(p) = best(&scores, guess, self.enough(seen), SAME_SHARE) {
                 // At the edge of a narrow search, a better place may lie beyond it.
                 if !narrow || (p > from || from == first) && (p < to || to == last) {
@@ -396,8 +412,18 @@ impl Stitcher {
     /// The image so far, for the live preview (downscaled to fit). Only the rows shown are read.
     pub fn preview(&self, max_width: u32, max_height: u32) -> Option<Frame> {
         let (width, _) = self.size?;
-        let rows: Vec<&[u8]> = self.canvas.rows().map(|r| &*r.pixels).collect();
-        Some(crate::frame::sampled(width, &rows, max_width, max_height))
+        let height = self.canvas.len();
+        if height == 0 {
+            return None;
+        }
+        let lo = self.canvas.lo();
+        Some(crate::frame::sampled_rows(
+            width,
+            height,
+            |y| self.canvas.get(lo + y as isize).map_or(&[], |r| &*r.pixels),
+            max_width,
+            max_height,
+        ))
     }
 
     /// The final image. `None` when no frame was pushed.

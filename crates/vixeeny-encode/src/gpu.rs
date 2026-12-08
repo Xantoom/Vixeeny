@@ -116,16 +116,26 @@ impl GpuPipeline {
         }
     }
 
-    /// [`Feed::Download`]: the pixels of `frame` in system memory (NV12 / P010, or packed
-    /// 4:2:2 / 4:4:4).
-    pub(crate) fn download(&self, frame: &HwFrame) -> Result<ffmpeg_next::frame::Video, RecordError> {
-        let mut out = ffmpeg_next::frame::Video::empty();
-        // SAFETY: `out` is an empty frame: FFmpeg allocates it in the pool's software format.
-        let code = unsafe { ffi::av_hwframe_transfer_data(out.as_mut_ptr(), frame.as_ptr(), 0) };
+    /// [`Feed::Download`]: transfers `frame` into system memory, reusing `dst`'s allocated planes when possible.
+    pub(crate) fn download_into(
+        &self,
+        frame: &HwFrame,
+        dst: &mut ffmpeg_next::frame::Video,
+    ) -> Result<(), RecordError> {
+        // If `dst` is already allocated and writable, FFmpeg transfers straight into its existing buffers; otherwise
+        // start from an empty frame so FFmpeg allocates in the pool's software format without copying old data.
+        // SAFETY: `dst` is a live `AVFrame`.
+        let reuse = unsafe { !(*dst.as_ptr()).buf[0].is_null() && ffi::av_frame_is_writable(dst.as_mut_ptr()) > 0 };
+        if !reuse {
+            *dst = ffmpeg_next::frame::Video::empty();
+        }
+        // SAFETY: `dst` is either empty or writable with matching geometry; `frame` is a live D3D11 `AVFrame`.
+        let code = unsafe { ffi::av_hwframe_transfer_data(dst.as_mut_ptr(), frame.as_ptr(), 0) };
         if code < 0 {
+            *dst = ffmpeg_next::frame::Video::empty();
             return Err(RecordError::Ffmpeg(format!("GPU download: {code}")));
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -339,7 +349,10 @@ mod windows_impl {
             match feed {
                 Feed::Direct => {}
                 Feed::Qsv => drop(pipeline.to_qsv(&test)?),
-                Feed::Download => drop(pipeline.download(&test)?),
+                Feed::Download => {
+                    let mut tmp = ffmpeg_next::frame::Video::empty();
+                    pipeline.download_into(&test, &mut tmp)?;
+                }
             }
             Ok(pipeline)
         }
