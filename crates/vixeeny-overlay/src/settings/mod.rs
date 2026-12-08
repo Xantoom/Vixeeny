@@ -309,7 +309,7 @@ impl Inner {
     }
 
     fn sync_anim_timer(&mut self, now: Instant) {
-        let scrolling = (self.scroll_target - self.scroll_y).abs() > 0.35;
+        let scrolling = (self.scroll_target - self.scroll_y).abs() > 0.15;
         let active = self.anim.is_active(now) || scrolling;
         if active && !self.anim_timer_on {
             self.anim_timer_on = true;
@@ -476,10 +476,10 @@ impl Inner {
         self.last_frame = now;
         if self.anim.enabled {
             let diff = self.scroll_target - self.scroll_y;
-            if diff.abs() <= 0.35 {
+            if diff.abs() <= 0.15 {
                 self.scroll_y = self.scroll_target;
             } else {
-                self.scroll_y += diff * (1.0 - (-dt * 24.0).exp());
+                self.scroll_y += diff * (1.0 - (-dt * 12.0).exp());
             }
         } else {
             self.scroll_y = self.scroll_target;
@@ -1467,9 +1467,9 @@ impl SettingsPanel {
                             let _ = s.paint();
                             return Some(LRESULT(0));
                         }
-                        let step = -delta / 120.0 * 72.0 * s.scale;
+                        let step = -delta / 120.0 * 96.0 * s.scale;
                         let next = (s.scroll_target + step).clamp(0.0, s.max_scroll);
-                        if (next - s.scroll_target).abs() > 0.5 || (next - s.scroll_y).abs() > 0.5 {
+                        if (next - s.scroll_target).abs() > 0.2 || (next - s.scroll_y).abs() > 0.2 {
                             s.scroll_target = next;
                             let _ = s.paint();
                         }
