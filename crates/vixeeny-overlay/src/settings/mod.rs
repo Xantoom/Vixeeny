@@ -1082,7 +1082,9 @@ impl SettingsPanel {
             let mut s = self.inner.borrow_mut();
             let st = Rc::clone(&self.inner);
             s.popup.on_message(move |msg, wparam, lparam| {
-                let mut s = st.borrow_mut();
+                let Ok(mut s) = st.try_borrow_mut() else {
+                    return None;
+                };
                 match msg {
                     WM_SIZE => {
                         let _ = s.paint();
@@ -1225,8 +1227,10 @@ impl SettingsPanel {
                 }
             });
             s.paint()?;
-            s.popup.show(&s.gfx)?;
         }
+        let gfx = Rc::clone(&self.inner.borrow().gfx);
+        // Show outside `borrow_mut`: `ShowWindow` / `SetFocus` synchronously dispatch `WM_ACTIVATE` and `WM_SIZE`.
+        self.inner.borrow().popup.show(&gfx)?;
         popup::pump_while(|| true);
         Ok(())
     }

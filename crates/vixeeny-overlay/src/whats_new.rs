@@ -266,7 +266,9 @@ impl WhatsNewPanel {
             s.on_toggle = Some(Rc::new(on_toggle));
             let st = Rc::clone(&self.state);
             s.popup.on_message(move |msg, wparam, lparam| {
-                let mut s = st.borrow_mut();
+                let Ok(mut s) = st.try_borrow_mut() else {
+                    return None;
+                };
                 match msg {
                     WM_SIZE => {
                         let _ = s.paint();
@@ -362,8 +364,10 @@ impl WhatsNewPanel {
                 }
             });
             s.paint()?;
-            s.popup.show(&s.gfx)?;
         }
+        let gfx = Rc::clone(&self.state.borrow().gfx);
+        // Show outside `borrow_mut`: `ShowWindow` / `SetFocus` synchronously dispatch `WM_ACTIVATE` and `WM_SIZE`.
+        self.state.borrow().popup.show(&gfx)?;
         popup::pump_while(|| true);
         Ok(())
     }
