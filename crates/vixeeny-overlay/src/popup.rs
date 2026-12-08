@@ -98,6 +98,32 @@ impl Popup {
         Self::composed(gfx, window::create_app_window(wndproc, geometry, title)?, Focus::Take)
     }
 
+    /// A standard titled, resizable window with DirectComposition content and Mica when supported. Returns the window
+    /// and whether Windows accepted Mica.
+    pub fn new_titled(
+        gfx: &Gfx,
+        geometry: PhysicalRect,
+        title: &str,
+        topmost: bool,
+        capture: Capture,
+        look: crate::Look,
+    ) -> Result<(Self, bool)> {
+        let (hwnd, mica) = window::create_titled_window(wndproc, geometry, title, topmost, capture, look)?;
+        Ok((Self::composed(gfx, hwnd, Focus::Take)?, mica))
+    }
+
+    /// Client area size in physical pixels (`(width, height)`).
+    pub fn client_size(&self) -> (u32, u32) {
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let mut r = RECT::default();
+        // SAFETY: valid out-pointer on a live window of this thread.
+        if unsafe { GetClientRect(self.hwnd, &mut r) }.is_ok() {
+            ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
+        } else {
+            (1, 1)
+        }
+    }
+
     /// `hwnd` with a visual tree of its own; the window goes if that cannot be made.
     fn composed(gfx: &Gfx, hwnd: HWND, focus: Focus) -> Result<Self> {
         // SAFETY: plain creation calls for a window of this thread.

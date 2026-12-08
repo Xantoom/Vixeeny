@@ -18,9 +18,9 @@ use vixeeny_common::i18n::{Key, Lang, tr};
 use vixeeny_common::ipc::ActionId;
 use vixeeny_editor::{RgbaImage, Session};
 use vixeeny_image::Bgra;
+use vixeeny_overlay::scroll::{ScrollEvent, ScrollPanel, ScrollTexts};
 use vixeeny_platform::{HdrInfo, MonitorInfo, PhysicalRect};
 use vixeeny_stitch::{Frame, Push, Stitched, Stitcher};
-use vixeeny_ui::scroll_panel::{ScrollEvent, ScrollPanel, ScrollTexts};
 
 use crate::still::Snapshot;
 
@@ -196,7 +196,7 @@ fn capture_loop(
     shared: &Arc<Shared>,
     settings: CaptureSettings,
     lang: Lang,
-    preview: &vixeeny_ui::scroll_panel::ScrollHandle,
+    preview: &vixeeny_overlay::scroll::ScrollHandle,
     preview_box: (u32, u32),
 ) -> anyhow::Result<Option<(Stitched, Option<HdrInfo>)>> {
     let CaptureSettings { monitor, rect, max_height, show_cursor } = settings;
@@ -285,19 +285,13 @@ pub fn run(config: &Config, snapshot: Snapshot, zone: PhysicalRect) -> anyhow::R
         (x1 - x0) as u32,
         (y1 - y0) as u32,
     );
-    let panel = ScrollPanel::new(&texts(lang)).map_err(|e| anyhow::anyhow!("window: {e}"))?;
     let at = panel_rect(&monitor.rect, &zone, scale);
-    panel.set_position(at.x, at.y, at.width, at.height);
+    let look = crate::settings::look_of(config);
+    let panel = ScrollPanel::new(&texts(lang), at, scale, look).map_err(|e| anyhow::anyhow!("window: {e}"))?;
 
     let shared = Arc::new(Shared::default());
-    // Out of the capture as soon as Windows made the window.
-    let excluded = shared.clone();
-    vixeeny_ui::theme::when_native(panel.window(), move |handle| {
-        if let Err(e) = vixeeny_platform::exclude_from_capture(vixeeny_platform::WindowId(handle)) {
-            tracing::warn!("the control window may show in the capture: {e}");
-        }
-        excluded.tell(&excluded.shown);
-    });
+    // Excluded from capture at creation (`Capture::Hidden`), before the window is ever shown.
+    shared.tell(&shared.shown);
     let handle = panel.handle();
     let preview_box = ((PANEL_WIDTH * scale) as u32, at.height);
     let worker = {

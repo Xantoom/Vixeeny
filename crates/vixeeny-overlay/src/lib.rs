@@ -4,6 +4,7 @@
 
 pub mod backdrop;
 pub mod brands;
+pub mod controls;
 pub mod cutter;
 mod drawing;
 pub mod gfx;
@@ -18,10 +19,12 @@ pub mod picker;
 pub mod pin;
 pub mod popup;
 mod scene;
+pub mod scroll;
 pub mod side;
 pub mod svg;
 pub mod theme;
 pub mod toast;
+pub mod whats_new;
 pub mod widget;
 mod window;
 

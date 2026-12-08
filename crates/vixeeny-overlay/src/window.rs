@@ -189,6 +189,47 @@ pub fn create_app_window(proc: WndProc, rect: PhysicalRect, title: &str) -> Resu
     }
 }
 
+/// A standard titled, resizable Windows 10/11 application window backed by DirectComposition
+/// (`WS_EX_NOREDIRECTIONBITMAP`), styled with the executable icon, dark/light title bar and Mica when available.
+pub fn create_titled_window(
+    proc: WndProc,
+    rect: PhysicalRect,
+    title: &str,
+    topmost: bool,
+    capture: Capture,
+    look: crate::Look,
+) -> Result<(HWND, bool)> {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW};
+    if !register(POPUP_CLASS, proc, &POPUP_DONE) {
+        return Err(windows::core::Error::from_thread());
+    }
+    let title = windows::core::HSTRING::from(title);
+    let mut ex = WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+    if topmost {
+        ex |= WS_EX_TOPMOST;
+    }
+    let hwnd = new_window(POPUP_CLASS, ex, WS_OVERLAPPEDWINDOW, PCWSTR(title.as_ptr()), rect)?;
+    let id = vixeeny_platform::WindowId(hwnd.0 as usize as u64);
+    vixeeny_platform::set_exe_icon(id);
+    let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
+    let mica = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
+    match capture {
+        Capture::Shown => {}
+        Capture::Hidden => {
+            // SAFETY: plain call on the window just created.
+            if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
+                tracing::error!("a window cannot be excluded from the capture: {e}");
+            }
+        }
+        Capture::Own => {
+            if !vixeeny_platform::own_windows::mark(hwnd.0 as isize) {
+                tracing::error!("a window cannot be excluded from the capture");
+            }
+        }
+    }
+    Ok((hwnd, mica))
+}
+
 /// A message-only window, for the messages other threads post.
 pub fn create_message_window(proc: WndProc) -> Result<HWND> {
     if !register(POPUP_CLASS, proc, &POPUP_DONE) {

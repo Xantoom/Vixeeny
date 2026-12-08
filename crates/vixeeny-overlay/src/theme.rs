@@ -78,10 +78,17 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
     (r + m, g + m, b + m)
 }
 
-/// The colours the editor draws with.
+/// The colours the native windows draw with (exact tokens of the Vixeeny design system).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
+    pub dark: bool,
+    pub mica: bool,
+    pub bg: Rgba,
+    pub card: Rgba,
+    pub card_hover: Rgba,
+    pub card_pressed: Rgba,
     pub flyout: Rgba,
+    pub stroke: Rgba,
     pub stroke_strong: Rgba,
     pub divider: Rgba,
     pub text: Rgba,
@@ -89,6 +96,9 @@ pub struct Theme {
     pub subtle_hover: Rgba,
     pub subtle_pressed: Rgba,
     pub accent: Rgba,
+    pub accent_hover: Rgba,
+    pub accent_pressed: Rgba,
+    pub on_accent: Rgba,
     pub accent_soft: Rgba,
     pub text_2: Rgba,
     pub text_3: Rgba,
@@ -99,19 +109,51 @@ pub struct Theme {
     pub control_stroke: Rgba,
     pub bg_deep: Rgba,
     pub danger: Rgba,
+    pub danger_fill: Rgba,
     pub warning: Rgba,
+    pub warning_fill: Rgba,
+    pub success: Rgba,
     pub record: Rgba,
     pub animations: bool,
 }
 
 impl Theme {
     pub fn new(look: Look) -> Self {
+        Self::with_mica(look, false)
+    }
+
+    pub fn with_mica(look: Look, mica: bool) -> Self {
         let dark = look.dark;
         let base = Rgba::rgb8(look.accent);
         let accent = if dark { base.brighter(0.25) } else { base.darker(0.05) };
+        let accent_hover = if dark { base.brighter(0.15) } else { base.darker(0.15) };
+        let accent_pressed = if dark { base.brighter(0.05) } else { base.darker(0.25) };
         let pick = |d: Rgba, l: Rgba| if dark { d } else { l };
+        let bg = pick(Rgba::hex(0x141416, 255), Rgba::hex(0xf6f6f7, 255)).with_alpha(if mica { 0.8 } else { 1.0 });
+        let card = if mica {
+            pick(Rgba::hex(0xffffff, 0x0d), Rgba::hex(0xffffff, 0xb3))
+        } else {
+            pick(Rgba::hex(0x1c1c1f, 255), Rgba::hex(0xffffff, 255))
+        };
+        let card_hover = if mica {
+            pick(Rgba::hex(0xffffff, 0x14), Rgba::hex(0xf9f9f9, 0x80))
+        } else {
+            pick(Rgba::hex(0x222226, 255), Rgba::hex(0xfafafb, 255))
+        };
+        let card_pressed = if mica {
+            pick(Rgba::hex(0xffffff, 0x08), Rgba::hex(0xf9f9f9, 0x4d))
+        } else {
+            pick(Rgba::hex(0x19191c, 255), Rgba::hex(0xf3f3f4, 255))
+        };
         Self {
+            dark,
+            mica,
+            bg,
+            card,
+            card_hover,
+            card_pressed,
             flyout: pick(Rgba::hex(0x232327, 255), Rgba::hex(0xffffff, 255)),
+            stroke: pick(Rgba::hex(0xffffff, 0x0f), Rgba::hex(0x000000, 0x0f)),
             stroke_strong: pick(Rgba::hex(0xffffff, 0x24), Rgba::hex(0x000000, 0x24)),
             divider: pick(Rgba::hex(0xffffff, 0x0b), Rgba::hex(0x000000, 0x0b)),
             text: pick(Rgba::hex(0xededef, 255), Rgba::hex(0x18181b, 255)),
@@ -119,6 +161,9 @@ impl Theme {
             subtle_hover: pick(Rgba::hex(0xffffff, 0x0d), Rgba::hex(0x000000, 0x0a)),
             subtle_pressed: pick(Rgba::hex(0xffffff, 0x08), Rgba::hex(0x000000, 0x10)),
             accent,
+            accent_hover,
+            accent_pressed,
+            on_accent: pick(Rgba::hex(0x000000, 255), Rgba::hex(0xffffff, 255)),
             accent_soft: accent.with_alpha(0.16),
             text_2: pick(Rgba::hex(0xa1a1aa, 255), Rgba::hex(0x5b5b63, 255)),
             text_3: pick(Rgba::hex(0x71717a, 255), Rgba::hex(0x8e8e96, 255)),
@@ -129,7 +174,10 @@ impl Theme {
             control_stroke: pick(Rgba::hex(0xffffff, 0x12), Rgba::hex(0x000000, 0x14)),
             bg_deep: pick(Rgba::hex(0x0f0f11, 255), Rgba::hex(0xededef, 255)),
             danger: pick(Rgba::hex(0xff8a8a, 255), Rgba::hex(0xc42b1c, 255)),
+            danger_fill: pick(Rgba::hex(0x3a1f21, 255), Rgba::hex(0xfdecec, 255)),
             warning: pick(Rgba::hex(0xf5c451, 255), Rgba::hex(0x9d5d00, 255)),
+            warning_fill: pick(Rgba::hex(0x352c17, 255), Rgba::hex(0xfff6dc, 255)),
+            success: pick(Rgba::hex(0x6ccb5f, 255), Rgba::hex(0x0f7b0f, 255)),
             record: Rgba::hex(0xe5322d, 255),
             animations: look.animations,
         }

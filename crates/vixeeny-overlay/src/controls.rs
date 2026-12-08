@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Shared Direct2D / DirectWrite UI controls for Vixeeny's native windows (scroll panel, what's new, settings, and
+//! overlays), using the exact design tokens of [`crate::theme::Theme`].
+
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::core::Result;
+
+use crate::gfx::{Align, Canvas, Font, Gfx, rect};
+use crate::theme::{Rgba, Theme};
+
+/// Rectangle hit-testing helper in physical pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Box2 {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Box2 {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+
+    pub fn d2d(self) -> D2D_RECT_F {
+        rect(self.x, self.y, self.w, self.h)
+    }
+
+    pub fn inset(self, dx: f32, dy: f32) -> Self {
+        Self::new(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
+    }
+}
+
+/// Interactive state of a control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlState {
+    #[default]
+    Idle,
+    Hover,
+    Pressed,
+    Disabled,
+}
+
+/// Visual kind of a button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ButtonStyle {
+    #[default]
+    Normal,
+    Accent,
+    Subtle,
+}
+
+/// One line of parsed Markdown release notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteKind {
+    Text,
+    Heading,
+    Item { level: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteLine {
+    pub kind: NoteKind,
+    pub text: String,
+}
+
+/// Paints a card container matching `controls.slint`'s `Card`.
+pub fn paint_card(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2) -> Result<()> {
+    let r = (8.0 * u).round();
+    c.fill_round(b.d2d(), r, t.card)?;
+    c.stroke_round(b.inset(0.5, 0.5).d2d(), r, 1.0, t.stroke)
+}
+
+/// Measures a standard button (padding 14×8 logical px, optional 14px icon, min height 32px).
+pub fn measure_button(gfx: &Gfx, u: f32, label: &str, has_icon: bool) -> Result<(f32, f32)> {
+    let (tw, _) = gfx.measure(label, 13.0 * u, Font::Ui)?;
+    let icon = if has_icon { (14.0 + 6.0) * u } else { 0.0 };
+    let w = (tw + icon + 28.0 * u).ceil().max((64.0 * u).ceil());
+    let h = (32.0 * u).round();
+    Ok((w, h))
+}
+
+/// Parameters for [`paint_button`].
+pub struct ButtonProps<'a> {
+    pub label: &'a str,
+    pub icon: Option<&'static str>,
+    pub style: ButtonStyle,
+    pub state: ControlState,
+}
+
+/// Paints a push button matching `controls.slint`'s `Button`.
+pub fn paint_button(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'_>) -> Result<()> {
+    let ButtonProps { label, icon, style, state } = p;
+    let radius = (6.0 * u).round();
+    let (fill, stroke, fg) = match style {
+        ButtonStyle::Accent => match state {
+            ControlState::Disabled => (t.control, None, t.text_off),
+            ControlState::Pressed => (t.accent_pressed, None, t.on_accent),
+            ControlState::Hover => (t.accent_hover, None, t.on_accent),
+            ControlState::Idle => (t.accent, None, t.on_accent),
+        },
+        ButtonStyle::Normal => match state {
+            ControlState::Disabled => (t.control, Some(t.control_stroke), t.text_off),
+            ControlState::Pressed => (t.control_pressed, Some(t.control_stroke), t.text),
+            ControlState::Hover => (t.control_hover, Some(t.control_stroke), t.text),
+            ControlState::Idle => (t.control, Some(t.control_stroke), t.text),
+        },
+        ButtonStyle::Subtle => match state {
+            ControlState::Disabled => (Rgba([0.0; 4]), None, t.text_off),
+            ControlState::Pressed => (t.subtle_pressed, None, t.text),
+            ControlState::Hover => (t.subtle_hover, None, t.text),
+            ControlState::Idle => (Rgba([0.0; 4]), None, t.text_2),
+        },
+    };
+    if fill.0[3] > 0.0 {
+        c.fill_round(b.d2d(), radius, fill)?;
+    }
+    if let Some(stroke) = stroke {
+        c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, 1.0, stroke)?;
+    }
+    let font_size = 13.0 * u;
+    if let Some(svg) = icon {
+        let icon_sz = (14.0 * u).round();
+        let gap = 6.0 * u;
+        let (tw, _) = c.gfx.measure(label, font_size, Font::Ui)?;
+        let total = icon_sz + gap + tw;
+        let x0 = b.x + (b.w - total) * 0.5;
+        let iy = b.y + (b.h - icon_sz) * 0.5;
+        c.icon(svg, x0, iy, icon_sz, fg)?;
+        c.text(label, rect(x0 + icon_sz + gap, b.y, tw + 4.0 * u, b.h), font_size, fg, Align::Leading)?;
+    } else {
+        c.text(label, b.d2d(), font_size, fg, Align::Centre)?;
+    }
+    Ok(())
+}
+
+/// Paints a Windows 11-style pill toggle (40×20 logical px) matching `controls.slint`'s `Toggle`.
+pub fn paint_toggle(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, on: bool, state: ControlState) -> Result<()> {
+    let radius = b.h * 0.5;
+    let (track, border, knob) = if state == ControlState::Disabled {
+        (t.control, Some(t.control_stroke), t.text_off)
+    } else if on {
+        let fill = match state {
+            ControlState::Pressed => t.accent_pressed,
+            ControlState::Hover => t.accent_hover,
+            _ => t.accent,
+        };
+        (fill, None, t.on_accent)
+    } else {
+        let fill = match state {
+            ControlState::Pressed => t.control_pressed,
+            ControlState::Hover => t.control_hover,
+            _ => t.control,
+        };
+        (fill, Some(t.stroke_strong), t.text_2)
+    };
+    c.fill_round(b.d2d(), radius, track)?;
+    if let Some(border) = border {
+        c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, 1.0, border)?;
+    }
+    let knob_r = match state {
+        ControlState::Hover => 6.5 * u,
+        ControlState::Pressed => 5.5 * u,
+        _ => 6.0 * u,
+    };
+    let pad = 4.0 * u + knob_r;
+    let cx = if on { b.x + b.w - pad } else { b.x + pad };
+    let cy = b.y + b.h * 0.5;
+    c.fill_circle(cx, cy, knob_r, knob)
+}
+
+/// Paints a horizontal progress bar (4 logical px high).
+pub fn paint_progress_bar(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, fraction: f32) -> Result<()> {
+    let r = b.h * 0.5;
+    c.fill_round(b.d2d(), r, t.control)?;
+    let w = (b.w * fraction.clamp(0.0, 1.0)).max(if fraction > 0.0 { b.h } else { 0.0 });
+    if w > 0.0 {
+        c.fill_round(rect(b.x, b.y, w, b.h), r, t.accent)?;
+    }
+    let _ = u;
+    Ok(())
+}
+
+/// Paints a horizontal slider with track, filled portion, optional default mark, and thumb.
+pub fn paint_slider(
+    c: &Canvas<'_>,
+    t: &Theme,
+    u: f32,
+    b: Box2,
+    fraction: f32,
+    mark: Option<f32>,
+    state: ControlState,
+) -> Result<()> {
+    let frac = fraction.clamp(0.0, 1.0);
+    let thumb_r = match state {
+        ControlState::Hover => 8.0 * u,
+        ControlState::Pressed => 7.0 * u,
+        _ => 7.5 * u,
+    };
+    let track_h = (4.0 * u).round().max(2.0);
+    let track_x = b.x + thumb_r;
+    let track_w = (b.w - 2.0 * thumb_r).max(1.0);
+    let cy = b.y + b.h * 0.5;
+    let ty = cy - track_h * 0.5;
+    c.fill_round(rect(track_x, ty, track_w, track_h), track_h * 0.5, t.control_stroke)?;
+    let accent = if state == ControlState::Disabled { t.text_off } else { t.accent };
+    if frac > 0.0 {
+        c.fill_round(rect(track_x, ty, track_w * frac, track_h), track_h * 0.5, accent)?;
+    }
+    if let Some(mf) = mark {
+        let mx = track_x + track_w * mf.clamp(0.0, 1.0);
+        c.fill_rect(rect(mx - 1.0, cy - 5.0 * u, 2.0, 10.0 * u), t.text_3)?;
+    }
+    let cx = track_x + track_w * frac;
+    c.fill_circle(cx, cy, thumb_r, t.flyout)?;
+    c.stroke_circle(cx, cy, thumb_r, 1.0, t.stroke_strong)?;
+    let inner = if state == ControlState::Pressed { 3.5 * u } else { 4.5 * u };
+    c.fill_circle(cx, cy, inner, accent)
+}
+
+/// Scroll state for [`paint_scrollbar`].
+pub struct ScrollMetrics {
+    pub scroll_y: f32,
+    pub view_h: f32,
+    pub content_h: f32,
+    pub hover: bool,
+}
+
+/// Paints a slim vertical scrollbar thumb inside `track` when `content_h > view_h`.
+pub fn paint_scrollbar(c: &Canvas<'_>, t: &Theme, u: f32, track: Box2, m: ScrollMetrics) -> Result<()> {
+    let ScrollMetrics { scroll_y, view_h, content_h, hover } = m;
+    if content_h <= view_h + 1.0 || track.h <= 4.0 {
+        return Ok(());
+    }
+    let bar_w = if hover { 6.0 * u } else { 4.0 * u };
+    let thumb_h = ((view_h / content_h) * track.h).max(28.0 * u).min(track.h);
+    let max_scroll = (content_h - view_h).max(1.0);
+    let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let ty = track.y + ratio * (track.h - thumb_h);
+    let tx = track.x + track.w - bar_w - 2.0 * u;
+    let color = if hover { t.text_2 } else { t.stroke_strong };
+    c.fill_round(rect(tx, ty, bar_w, thumb_h), bar_w * 0.5, color)
+}
+
+/// Measures the total height of `lines` laid out in `width` physical pixels.
+pub fn measure_notes(gfx: &Gfx, u: f32, lines: &[NoteLine], width: f32) -> Result<f32> {
+    let mut y = 0.0_f32;
+    for (i, line) in lines.iter().enumerate() {
+        match line.kind {
+            NoteKind::Heading => {
+                if i > 0 {
+                    y += 12.0 * u;
+                }
+                let p = gfx.paragraph(&line.text, 14.0 * u, true, width.max(20.0))?;
+                y += p.height + 6.0 * u;
+            }
+            NoteKind::Text => {
+                let p = gfx.paragraph(&line.text, 13.0 * u, false, width.max(20.0))?;
+                y += p.height + 6.0 * u;
+            }
+            NoteKind::Item { level } => {
+                let indent = (14.0 + f32::from(level) * 14.0) * u;
+                let p = gfx.paragraph(&line.text, 13.0 * u, false, (width - indent).max(20.0))?;
+                y += p.height + 4.0 * u;
+            }
+        }
+    }
+    Ok(y)
+}
+
+/// Paints release notes starting at `(x, y)` in `width` physical pixels; returns final `y`.
+pub fn paint_notes(
+    c: &Canvas<'_>,
+    t: &Theme,
+    u: f32,
+    lines: &[NoteLine],
+    x: f32,
+    mut y: f32,
+    width: f32,
+) -> Result<f32> {
+    for (i, line) in lines.iter().enumerate() {
+        match line.kind {
+            NoteKind::Heading => {
+                if i > 0 {
+                    y += 12.0 * u;
+                }
+                let p = c.gfx.paragraph(&line.text, 14.0 * u, true, width.max(20.0))?;
+                c.text_layout(&p.layout, x, y, t.text)?;
+                y += p.height + 6.0 * u;
+            }
+            NoteKind::Text => {
+                let p = c.gfx.paragraph(&line.text, 13.0 * u, false, width.max(20.0))?;
+                c.text_layout(&p.layout, x, y, t.text_2)?;
+                y += p.height + 6.0 * u;
+            }
+            NoteKind::Item { level } => {
+                let indent = (14.0 + f32::from(level) * 14.0) * u;
+                let bullet_x = x + (4.0 + f32::from(level) * 14.0) * u;
+                let p = c.gfx.paragraph(&line.text, 13.0 * u, false, (width - indent).max(20.0))?;
+                c.fill_circle(bullet_x, y + 8.5 * u, 2.0 * u, t.text_3)?;
+                c.text_layout(&p.layout, x + indent, y, t.text)?;
+                y += p.height + 4.0 * u;
+            }
+        }
+    }
+    Ok(y)
+}
+
+/// Parameters for [`paint_text_box`].
+pub struct TextBoxProps<'a> {
+    pub text: &'a str,
+    pub placeholder: &'a str,
+    pub focused: bool,
+    pub caret: Option<usize>,
+    pub state: ControlState,
+}
+
+/// Paints a single-line text input box with optional caret when focused.
+pub fn paint_text_box(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: TextBoxProps<'_>) -> Result<()> {
+    let TextBoxProps { text, placeholder, focused, caret, state } = p;
+    let radius = (6.0 * u).round();
+    let fill = match state {
+        ControlState::Disabled => t.control,
+        ControlState::Hover if !focused => t.control_hover,
+        _ => t.control,
+    };
+    let border = if focused { t.accent } else { t.control_stroke };
+    c.fill_round(b.d2d(), radius, fill)?;
+    c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, if focused { 1.5 } else { 1.0 }, border)?;
+    let pad = 10.0 * u;
+    let font_size = 13.0 * u;
+    let (shown, color) = if text.is_empty() && !focused {
+        (placeholder, t.text_3)
+    } else if state == ControlState::Disabled {
+        (text, t.text_off)
+    } else {
+        (text, t.text)
+    };
+    let inner = rect(b.x + pad, b.y, (b.w - 2.0 * pad).max(4.0), b.h);
+    let layout = c.gfx.layout(shown, font_size, Font::Ui)?;
+    let (_, th) = c.gfx.measure(if shown.is_empty() { "A" } else { shown }, font_size, Font::Ui)?;
+    let ty = b.y + (b.h - th) * 0.5;
+    c.push_round_clip(inner, 2.0)?;
+    c.text_layout(&layout, inner.left, ty, color)?;
+    if focused && let Some(byte_pos) = caret {
+        let utf16_pos = text[..byte_pos.min(text.len())].encode_utf16().count() as u32;
+        let cx = inner.left + Gfx::caret_x(&layout, utf16_pos);
+        c.fill_rect(rect(cx, b.y + 6.0 * u, 1.5, b.h - 12.0 * u), t.accent)?;
+    }
+    c.pop_layer();
+    Ok(())
+}
+
+/// Paints a dropdown combo box button (closed state) with right chevron.
+pub fn paint_combo_box(
+    c: &Canvas<'_>,
+    t: &Theme,
+    u: f32,
+    b: Box2,
+    selected_label: &str,
+    open: bool,
+    state: ControlState,
+) -> Result<()> {
+    let radius = (6.0 * u).round();
+    let (fill, fg) = match state {
+        ControlState::Disabled => (t.control, t.text_off),
+        ControlState::Pressed => (t.control_pressed, t.text),
+        ControlState::Hover => (t.control_hover, t.text),
+        ControlState::Idle => (t.control, t.text),
+    };
+    let border = if open { t.accent } else { t.control_stroke };
+    c.fill_round(b.d2d(), radius, fill)?;
+    c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, if open { 1.5 } else { 1.0 }, border)?;
+    let pad = 10.0 * u;
+    let chevron = 12.0 * u;
+    let text_w = (b.w - pad * 2.0 - chevron - 6.0 * u).max(4.0);
+    c.push_round_clip(rect(b.x + pad, b.y, text_w, b.h), 2.0)?;
+    c.text(selected_label, rect(b.x + pad, b.y, text_w, b.h), 13.0 * u, fg, Align::Leading)?;
+    c.pop_layer();
+    c.icon(
+        crate::icons::CHEVRON_DOWN,
+        b.x + b.w - pad - chevron,
+        b.y + (b.h - chevron) * 0.5,
+        chevron,
+        if state == ControlState::Disabled { t.text_off } else { t.text_2 },
+    )
+}

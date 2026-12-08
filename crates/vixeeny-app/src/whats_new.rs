@@ -4,7 +4,8 @@
 
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::{Key, tr};
-use vixeeny_ui::ComponentHandle;
+use vixeeny_overlay::controls::{NoteKind as UiNoteKind, NoteLine as UiNoteLine};
+use vixeeny_overlay::whats_new::{WhatsNewPanel, WhatsNewTexts};
 use vixeeny_updater::state::{self, State};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -84,7 +85,23 @@ pub fn give_print_screen() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Markdown release notes as the windows show them.
+/// Markdown release notes as the native windows show them.
+pub fn overlay_notes(notes: &str) -> Vec<UiNoteLine> {
+    use vixeeny_updater::release::{NoteKind, note_lines};
+    note_lines(notes)
+        .into_iter()
+        .map(|line| {
+            let kind = match line.kind {
+                NoteKind::Text => UiNoteKind::Text,
+                NoteKind::Heading => UiNoteKind::Heading,
+                NoteKind::Item { level } => UiNoteKind::Item { level },
+            };
+            UiNoteLine { kind, text: line.text }
+        })
+        .collect()
+}
+
+/// Markdown release notes as the Slint settings window shows them.
 pub fn ui_notes(notes: &str) -> Vec<vixeeny_ui::NoteLine> {
     use vixeeny_updater::release::{NoteKind, note_lines};
     note_lines(notes)
@@ -100,63 +117,62 @@ pub fn ui_notes(notes: &str) -> Vec<vixeeny_ui::NoteLine> {
         .collect()
 }
 
-fn lines_model(lines: Vec<vixeeny_ui::NoteLine>) -> vixeeny_ui::slint::ModelRc<vixeeny_ui::NoteLine> {
-    vixeeny_ui::slint::ModelRc::from(std::rc::Rc::new(vixeeny_ui::slint::VecModel::from(lines)))
-}
-
 pub fn run_child(config: &Config) -> anyhow::Result<()> {
+    vixeeny_platform::ensure_dpi_aware();
     let lang = crate::lang(&config.general.language);
-    let window = vixeeny_ui::WhatsNewWindow::new().map_err(|e| anyhow::anyhow!("window: {e}"))?;
-    vixeeny_ui::theme::apply(&window, vixeeny_ui::theme::default_look());
-    vixeeny_ui::theme::watch(&window);
-    window.set_heading(tr(Key::WhatsNewTitle, lang).replace("{version}", CURRENT).into());
-    window.set_show_label(tr(Key::SetWhatsNew, lang).into());
-    window.set_ok_label(tr(Key::UiOk, lang).into());
-    window.set_show_again(config.general.whats_new);
-    // Built into the program; else kept when it was downloaded; else asked for.
+    let look = crate::settings::look_of(config);
+    let monitors = vixeeny_platform::monitors().unwrap_or_default();
+    let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
+    let scale = primary.map_or(1.0, |m| m.scale_factor() as f32);
+    let (w, h) = ((560.0 * scale).round() as u32, (520.0 * scale).round() as u32);
+    let (x, y) = primary.map_or((120, 120), |m| {
+        (m.rect.x + (m.rect.width as i32 - w as i32) / 2, m.rect.y + (m.rect.height as i32 - h as i32) / 2)
+    });
     let known = vixeeny_updater::changelog::running(lang)
         .map(str::to_owned)
         .or_else(|| state::file().map(|p| State::load(&p)).and_then(|s| s.notes_of(CURRENT, lang).map(str::to_owned)));
-    match known {
-        Some(notes) => window.set_notes(lines_model(ui_notes(&notes))),
-        // Not known yet (the version before this one kept none): asked for while the window shows.
-        None => {
-            window.set_message(tr(Key::WhatsNewLoading, lang).into());
-            let weak = window.as_weak();
-            std::thread::spawn(move || {
-                let (lines, message) = match vixeeny_updater::client::notes(CURRENT, lang) {
-                    Ok(notes) => (ui_notes(&notes), String::new()),
-                    Err(e) => {
-                        tracing::warn!("what's new: {e:#}");
-                        (Vec::new(), tr(Key::WhatsNewFailed, lang).to_owned())
-                    }
-                };
-                let _ = weak.upgrade_in_event_loop(move |w| {
-                    w.set_notes(lines_model(lines));
-                    w.set_message(message.into());
-                });
-            });
-        }
+    let (notes, message) = match &known {
+        Some(n) => (overlay_notes(n), String::new()),
+        None => (Vec::new(), tr(Key::WhatsNewLoading, lang).to_owned()),
+    };
+    let texts = WhatsNewTexts {
+        title: "Vixeeny".into(),
+        heading: tr(Key::WhatsNewTitle, lang).replace("{version}", CURRENT),
+        show_label: tr(Key::SetWhatsNew, lang).into(),
+        ok_label: tr(Key::UiOk, lang).into(),
+        message,
+        notes,
+        show_again: config.general.whats_new,
+    };
+    let panel = WhatsNewPanel::new(texts, vixeeny_platform::PhysicalRect::new(x, y, w, h), scale, look)
+        .map_err(|e| anyhow::anyhow!("window: {e}"))?;
+    if known.is_none() {
+        let handle = panel.handle();
+        std::thread::spawn(move || {
+            let (lines, message) = match vixeeny_updater::client::notes(CURRENT, lang) {
+                Ok(notes) => (overlay_notes(&notes), String::new()),
+                Err(e) => {
+                    tracing::warn!("what's new: {e:#}");
+                    (Vec::new(), tr(Key::WhatsNewFailed, lang).to_owned())
+                }
+            };
+            handle.set_notes(lines, message);
+        });
     }
-    window.on_show_toggled(|on| {
-        let Some(path) = vixeeny_common::paths::config_file() else {
-            return;
-        };
-        match Config::load(&path) {
-            Ok(mut config) => {
-                config.general.whats_new = on;
-                let _ = crate::settings::save(&config);
+    panel
+        .run(|on| {
+            let Some(path) = vixeeny_common::paths::config_file() else {
+                return;
+            };
+            match Config::load(&path) {
+                Ok(mut config) => {
+                    config.general.whats_new = on;
+                    let _ = crate::settings::save(&config);
+                }
+                Err(e) => tracing::warn!("cannot read the settings: {e}"),
             }
-            Err(e) => tracing::warn!("cannot read the settings: {e}"),
-        }
-    });
-    let weak = window.as_weak();
-    window.on_done(move || {
-        if let Some(w) = weak.upgrade() {
-            let _ = w.hide();
-        }
-    });
-    window.run().map_err(|e| anyhow::anyhow!("window: {e}"))?;
+        })
+        .map_err(|e| anyhow::anyhow!("window: {e}"))?;
     crate::settings::finish_saving();
     Ok(())
 }
