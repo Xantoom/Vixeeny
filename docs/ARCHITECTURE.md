@@ -7,7 +7,7 @@ This page is the map of the code. Vixeeny is a Windows program (10 and 11, x64).
 ```
 Vixeeny.exe (always on)                         vixeeny-app.exe (on demand)
   tray icon, global shortcuts, IPC server  ←──→  captures, editor, recording, settings…
-  no Slint, no FFmpeg; freezes the screens        started by Vixeeny.exe for an action,
+  no FFmpeg; freezes the screens                  started by Vixeeny.exe for an action,
   idles at 0 % CPU and about 55 MB                exits after `app_idle_exit_seconds`
 ```
 
@@ -42,7 +42,7 @@ runtime (`runtime.rs`); the platform layer (`platform/`) is a message-only windo
 | `vixeeny-editor` | the annotation model (tools, undo/redo, rendering) | no |
 | `vixeeny-stitch` | scrolling-capture assembly | no |
 | `vixeeny-settings` | the settings model: pages, rows, validation, reset | no |
-| `vixeeny-ui` | Slint files and their Rust bindings | no |
+| `vixeeny-overlay` | every native window (Direct2D and DirectComposition): zone editor, side strip, notifications, recording widget, settings, What's New | yes |
 | `vixeeny-updater` | release check, download with progress, minisign verification, file swap with rollback | no |
 | `vixeeny-app`, `vixeeny-daemon` | the two programs | yes |
 | `xtask` | `build-native`, `dist`, `icons`, `verify-registry`, `bench-idle`, `symbolize` | no |
@@ -50,7 +50,7 @@ runtime (`runtime.rs`); the platform layer (`platform/`) is a message-only windo
 Rule of thumb: logic that can be pure is pure and tested without a display, a GPU or an OS (the
 editor, the stitcher, the settings, the mixer, the replay ring, the codec rules); the OS crates
 are thin and have fakes (`FakeBackend`, `FakeAudioSource`, fake adapters for the probe). The
-Slint windows are rendered in the tests by the software renderer.
+windows are drawn off-screen in the `vixeeny-overlay` tests.
 
 ## Capture and recording
 
