@@ -648,6 +648,16 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         });
     }
     panel.select_section(if open_updates { Section::Updates } else { Section::General });
+    // Live Windows theme and accent colour changes update the window immediately.
+    {
+        let colour_handle = panel.handle();
+        vixeeny_platform::on_colour_change(
+            panel.window_id(),
+            Box::new(move || {
+                colour_handle.set_look(look_of(&Config::current()));
+            }),
+        );
+    }
     // A second launch finds the window by this mark and brings it forward.
     if let Err(e) = vixeeny_platform::tag_window(panel.window_id(), SETTINGS_TAG) {
         tracing::warn!("{e}");

@@ -19,19 +19,21 @@ use vixeeny_settings::machine::Overview;
 use vixeeny_settings::{
     Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, rows, search, video_problems,
 };
-use windows::Win32::Foundation::{LRESULT, POINT};
+use windows::Win32::Foundation::{LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IsZoomed, KillTimer, MINMAXINFO, PostQuitMessage, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetTimer, ShowWindow,
-    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    IsZoomed, KillTimer, MINMAXINFO, PostQuitMessage, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETCURSOR,
+    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::Result;
 
@@ -151,6 +153,7 @@ enum Mail {
     Probe(Option<ProbeResult>),
     Audio(AudioDevices),
     Machine(Machine),
+    Look(Look),
     Changed(Box<Config>),
     SectionSelected(Section),
     Close,
@@ -184,6 +187,10 @@ impl PanelHandle {
 
     pub fn set_mic_level(&self, level: f32) {
         self.tx.send(Mail::MicLevel(level));
+    }
+
+    pub fn set_look(&self, look: Look) {
+        self.tx.send(Mail::Look(look));
     }
 
     pub fn close(&self) {
@@ -230,6 +237,8 @@ struct Inner {
     env: Env,
     section: Section,
     rows_cache: Vec<Row>,
+    seen_row_ids: HashSet<String>,
+    highlight_id: Option<String>,
     overview: Overview,
     notice: String,
     page_changed: bool,
@@ -241,6 +250,7 @@ struct Inner {
     search_caret: usize,
     search_hits: Vec<Found>,
     scroll_y: f32,
+    scroll_target: f32,
     max_scroll: f32,
     hits: Vec<Hit>,
     flyout_hits: Vec<Hit>,
@@ -293,7 +303,7 @@ impl Inner {
         }
     }
 
-    fn rebuild_rows(&mut self) {
+    fn rebuild_rows(&mut self, animate_new: bool) {
         self.env.lang = self.lang();
         self.env.auto_lang = Lang::resolve("auto", self.locale.as_deref());
         if self.section.is_rows() {
@@ -301,7 +311,18 @@ impl Inner {
         } else {
             self.rows_cache.clear();
         }
-        if self.section == Section::General {
+        let now = Instant::now();
+        let mut current_ids = HashSet::with_capacity(self.rows_cache.len());
+        for r in &self.rows_cache {
+            if r.kind != Kind::Header {
+                current_ids.insert(r.id.clone());
+                if animate_new && !self.seen_row_ids.contains(&r.id) {
+                    self.anim.kick(&format!("row:{}", r.id), 0.0, 1.0, 180, Ease::Standard, now);
+                }
+            }
+        }
+        self.seen_row_ids = current_ids;
+        if self.section == Section::About {
             self.overview = vixeeny_settings::machine::overview(&self.env);
         }
         let source = self.env.machine.screens.first().map_or((1920, 1080), |s| (s.width.max(1), s.height.max(1)));
@@ -332,14 +353,13 @@ impl Inner {
             return;
         }
         self.look = look;
+        self.env.accent = look.accent;
         self.anim.enabled = look.animations;
-        let id = vixeeny_platform::WindowId(self.popup.hwnd.0 as usize as u64);
-        let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
-        self.mica_avail = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
+        self.mica_avail = crate::window::apply_frameless_theme(self.popup.hwnd, look.dark);
     }
 
     fn notify_change(&mut self) {
-        self.rebuild_rows();
+        self.rebuild_rows(true);
         if let Some(tx) = &self.mail_tx {
             tx.send(Mail::Changed(Box::new(self.config.clone())));
         }
@@ -426,6 +446,7 @@ impl Inner {
         // SAFETY: plain query on a live window.
         let zoomed = unsafe { IsZoomed(self.popup.hwnd).as_bool() };
         let now = Instant::now();
+        self.scroll_y = self.anim.get("page:scroll", self.scroll_target, now).clamp(0.0, self.max_scroll.max(0.0));
         let inp = PaintInput {
             w,
             h,
@@ -438,6 +459,7 @@ impl Inner {
             section: self.section,
             config: &self.config,
             rows: &self.rows_cache,
+            highlight_id: self.highlight_id.as_deref(),
             overview: &self.overview,
             notice: &self.notice,
             page_changed: self.page_changed,
@@ -472,6 +494,7 @@ impl Inner {
             self.hits = out.hits;
             self.flyout_hits = out.flyout_hits;
             self.max_scroll = (out.content_h - out.view_h).max(0.0);
+            self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         }
         self.sync_anim_timer(now);
@@ -505,7 +528,10 @@ impl Inner {
         }
         self.section = section;
         self.scroll_y = 0.0;
-        self.rebuild_rows();
+        self.scroll_target = 0.0;
+        self.highlight_id = None;
+        self.anim.kick("page:scroll", 0.0, 0.0, 0, Ease::Out, Instant::now());
+        self.rebuild_rows(false);
         if section == Section::Recording && !self.audio_loaded {
             self.audio_loaded = true;
             if let (Some(src), Some(tx)) = (self.audio_source.clone(), self.mail_tx.clone()) {
@@ -707,7 +733,7 @@ impl Inner {
                 if !self.env.open.remove(&id) {
                     self.env.open.insert(id);
                 }
-                self.rebuild_rows();
+                self.rebuild_rows(true);
             }
             Target::RowButton(id) | Target::RowPreview(id) => {
                 if let Some(cb) = self.on_page_action.clone() {
@@ -998,6 +1024,10 @@ impl SettingsPanel {
             (m.rect.x + (m.rect.width as i32 - w as i32) / 2, m.rect.y + (m.rect.height as i32 - h as i32) / 2)
         });
         let (popup, mica_avail) = Popup::new_frameless(&gfx, PhysicalRect::new(x, y, w, h), "Vixeeny", look)?;
+        // Query the actual monitor DPI for this HWND (handles multi-monitor setups with different scaling).
+        // SAFETY: plain query on the live window just created.
+        let win_dpi = unsafe { GetDpiForWindow(popup.hwnd) };
+        let scale = if win_dpi >= 96 { win_dpi as f32 / 96.0 } else { scale };
         let lang = Lang::resolve(&config.general.language, locale.as_deref());
         let auto_lang = Lang::resolve("auto", locale.as_deref());
         let mut env = Env::new(lang, version);
@@ -1019,6 +1049,8 @@ impl SettingsPanel {
             env,
             section: Section::General,
             rows_cache: Vec::new(),
+            seen_row_ids: HashSet::new(),
+            highlight_id: None,
             overview: Overview::default(),
             notice: String::new(),
             page_changed: false,
@@ -1030,6 +1062,7 @@ impl SettingsPanel {
             search_caret: 0,
             search_hits: Vec::new(),
             scroll_y: 0.0,
+            scroll_target: 0.0,
             max_scroll: 0.0,
             hits: Vec::new(),
             flyout_hits: Vec::new(),
@@ -1070,15 +1103,18 @@ impl SettingsPanel {
                 Mail::Probe(probe) => {
                     s.env.probe = probe;
                     s.env.detecting = false;
-                    s.rebuild_rows();
+                    s.rebuild_rows(false);
                 }
                 Mail::Audio(audio) => {
                     s.env.audio = audio;
-                    s.rebuild_rows();
+                    s.rebuild_rows(false);
                 }
                 Mail::Machine(machine) => {
                     s.env.machine = machine;
-                    s.rebuild_rows();
+                    s.rebuild_rows(false);
+                }
+                Mail::Look(look) => {
+                    s.apply_look(look);
                 }
                 Mail::Changed(config) => {
                     let cb = s.on_change.clone();
@@ -1105,7 +1141,7 @@ impl SettingsPanel {
             let _ = s.paint();
         })?;
         inner.borrow_mut().mail_tx = Some(tx.clone());
-        inner.borrow_mut().rebuild_rows();
+        inner.borrow_mut().rebuild_rows(false);
         let handle = PanelHandle { tx, busy: Arc::new(std::sync::atomic::AtomicBool::new(false)) };
         Ok(Self { inner, _mailbox: mailbox, handle })
     }
@@ -1166,7 +1202,7 @@ impl SettingsPanel {
     pub fn set_display(&self, display: Display) {
         let mut s = self.inner.borrow_mut();
         s.env.display = display;
-        s.rebuild_rows();
+        s.rebuild_rows(false);
     }
 
     pub fn set_print_screen_kept(&self, _kept: bool) {}
@@ -1174,7 +1210,7 @@ impl SettingsPanel {
     pub fn set_admin(&self, admin: Admin) {
         let mut s = self.inner.borrow_mut();
         s.env.admin = admin;
-        s.rebuild_rows();
+        s.rebuild_rows(false);
     }
 
     pub fn set_audio_source(&self, source: impl Fn() -> AudioDevices + Send + Sync + 'static) {
@@ -1192,7 +1228,7 @@ impl SettingsPanel {
         let mut s = self.inner.borrow_mut();
         s.env.probe = probe;
         s.env.detecting = detecting;
-        s.rebuild_rows();
+        s.rebuild_rows(false);
     }
 
     pub fn watch_probe(&self, run: impl FnOnce() -> Option<ProbeResult> + Send + 'static) {
@@ -1222,7 +1258,7 @@ impl SettingsPanel {
             let mut s = st.borrow_mut();
             if let Some(fresh) = read(&s.config) {
                 s.config = fresh;
-                s.rebuild_rows();
+                s.rebuild_rows(true);
                 let _ = s.paint();
             }
         }) {
@@ -1304,6 +1340,30 @@ impl SettingsPanel {
                         }
                         Some(LRESULT(HTCLIENT as isize))
                     }
+                    WM_DPICHANGED => {
+                        let dpi = (wparam.0 & 0xffff) as f32;
+                        if dpi >= 96.0 {
+                            s.scale = dpi / 96.0;
+                        }
+                        let suggested = lparam.0 as *const RECT;
+                        if !suggested.is_null() {
+                            // SAFETY: `lparam` points to Windows' suggested DPI-scaled `RECT`.
+                            unsafe {
+                                let r = *suggested;
+                                let _ = SetWindowPos(
+                                    s.popup.hwnd,
+                                    None,
+                                    r.left,
+                                    r.top,
+                                    r.right - r.left,
+                                    r.bottom - r.top,
+                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        let _ = s.paint();
+                        Some(LRESULT(0))
+                    }
                     WM_SIZE => {
                         let _ = s.paint();
                         Some(LRESULT(0))
@@ -1343,10 +1403,11 @@ impl SettingsPanel {
                             let _ = s.paint();
                             return Some(LRESULT(0));
                         }
-                        let step = -delta / 120.0 * 56.0 * s.scale;
-                        let next = (s.scroll_y + step).clamp(0.0, s.max_scroll);
-                        if (next - s.scroll_y).abs() > 0.5 {
-                            s.scroll_y = next;
+                        let step = -delta / 120.0 * 72.0 * s.scale;
+                        let next = (s.scroll_target + step).clamp(0.0, s.max_scroll);
+                        if (next - s.scroll_target).abs() > 0.5 || (next - s.scroll_y).abs() > 0.5 {
+                            s.scroll_target = next;
+                            s.anim.target("page:scroll", next, 160, Ease::Out, Instant::now());
                             let _ = s.paint();
                         }
                         Some(LRESULT(0))
@@ -1482,5 +1543,99 @@ impl SettingsPanel {
         self.inner.borrow().popup.show(&gfx)?;
         popup::pump_while(|| true);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn save_bgra_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) {
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for px in bgra.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        let file = std::fs::File::create(path).expect("create png");
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("png header");
+        writer.write_image_data(&rgba).expect("png data");
+    }
+
+    #[test]
+    fn renders_settings_pages_headless() {
+        let Ok(gfx) = Gfx::new() else {
+            return;
+        };
+        let logo = decode_logo(&gfx);
+        let dir = std::env::var_os("VIXEENY_SCREENSHOTS").map(std::path::PathBuf::from);
+        if let Some(d) = &dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let config = Config::default();
+        let look = Look::new(true, Some([0, 120, 212]), false);
+        let cases = [
+            ("general-100.png", Section::General, Lang::En, 1.0_f32),
+            ("shortcuts-100.png", Section::Shortcuts, Lang::En, 1.0_f32),
+            ("about-100.png", Section::About, Lang::En, 1.0_f32),
+            ("overlay-fr-150.png", Section::Overlay, Lang::Fr, 1.5_f32),
+        ];
+        for (name, section, lang, u) in cases {
+            let w = (1040.0 * u).round() as u32;
+            let h = (700.0 * u).round() as u32;
+            let env = Env::new(lang, "1.2.3");
+            let rows_cache = if section.is_rows() { rows(section, &env, &config) } else { Vec::new() };
+            let about_lines = vec![Line {
+                text: "Licence GPL-3.0-or-later".into(),
+                detail: "https://github.com/Xantoom/Vixeeny".into(),
+            }];
+            let overview = Overview::default();
+            let update = UpdateView::default();
+            let taken = HashSet::new();
+            let mut anim = Animator::new(false);
+            let inp = PaintInput {
+                w,
+                h,
+                u,
+                t: Theme::new(look),
+                lang,
+                version: "1.2.3",
+                zoomed: false,
+                logo: logo.as_ref(),
+                section,
+                config: &config,
+                rows: &rows_cache,
+                highlight_id: None,
+                overview: &overview,
+                notice: "",
+                page_changed: false,
+                confirming: 0,
+                search_query: "",
+                search_focused: false,
+                search_caret: 0,
+                search_hits: &[],
+                scroll_y: 0.0,
+                hover: &None,
+                pressed: &None,
+                pointer: (-1.0, -1.0),
+                focused_text: &None,
+                flyout: &None,
+                recording_shortcut: None,
+                held_chord: "",
+                taken_shortcuts: &taken,
+                mic_level: 0.0,
+                update: &update,
+                notes_open: true,
+                about_lines: &about_lines,
+                extra: "",
+                now: Instant::now(),
+            };
+            let bgra = gfx.render(w, h, |c| paint::paint(c, &inp, &mut anim).map(|_| ())).expect("render page");
+            assert_eq!(bgra.len(), (w * h * 4) as usize);
+            if let Some(d) = &dir {
+                save_bgra_png(&d.join(name), w, h, &bgra);
+            }
+        }
     }
 }

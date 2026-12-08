@@ -75,11 +75,11 @@ pub fn paint_card(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2) -> Result<()> {
     c.stroke_round(b.inset(0.5, 0.5).d2d(), r, 1.0, t.stroke)
 }
 
-/// Measures a standard button (padding 14×8 logical px, optional 14px icon, min height 32px).
+/// Measures a standard button (padding 14×8 logical px, optional 16px icon, min height 32px).
 pub fn measure_button(gfx: &Gfx, u: f32, label: &str, has_icon: bool) -> Result<(f32, f32)> {
-    let (tw, _) = gfx.measure(label, 13.0 * u, Font::Ui)?;
-    let icon = if has_icon { (14.0 + 6.0) * u } else { 0.0 };
-    let w = (tw + icon + 28.0 * u).ceil().max((64.0 * u).ceil());
+    let (tw, _) = gfx.measure(label, 14.0 * u, Font::Ui)?;
+    let icon = if has_icon { (16.0 + 8.0) * u } else { 0.0 };
+    let w = (tw + icon + 28.0 * u).ceil().max((32.0 * u).ceil());
     let h = (32.0 * u).round();
     Ok((w, h))
 }
@@ -141,9 +141,9 @@ pub fn paint_button_danger(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: Button
     if let Some(stroke) = stroke {
         c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, 1.0, stroke)?;
     }
-    let font_size = 13.0 * u;
+    let font_size = 14.0 * u;
     if let Some(svg) = icon {
-        let icon_sz = (14.0 * u).round();
+        let icon_sz = (16.0 * u).round();
         if label.is_empty() {
             c.icon(svg, b.x + (b.w - icon_sz) * 0.5, b.y + (b.h - icon_sz) * 0.5, icon_sz, fg)?;
         } else {
@@ -231,25 +231,22 @@ pub fn paint_progress_bar(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, fraction: 
     Ok(())
 }
 
-/// Paints a horizontal slider with track, filled portion, optional default mark, and thumb.
-pub fn paint_slider(
-    c: &Canvas<'_>,
-    t: &Theme,
-    u: f32,
-    b: Box2,
-    fraction: f32,
-    mark: Option<f32>,
-    state: ControlState,
-) -> Result<()> {
+/// Parameters for [`paint_slider_anim`].
+pub struct SliderProps {
+    pub fraction: f32,
+    pub mark: Option<f32>,
+    pub thumb_k: f32,
+    pub state: ControlState,
+}
+
+/// Paints a horizontal slider with track, filled portion, optional default mark, and smoothly animated thumb.
+pub fn paint_slider_anim(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: SliderProps) -> Result<()> {
+    let SliderProps { fraction, mark, thumb_k, state } = p;
     let frac = fraction.clamp(0.0, 1.0);
-    let thumb_r = match state {
-        ControlState::Hover => 8.0 * u,
-        ControlState::Pressed => 7.0 * u,
-        _ => 7.5 * u,
-    };
+    let thumb_r = (7.5 + 0.8 * thumb_k) * u;
     let track_h = (4.0 * u).round().max(2.0);
-    let track_x = b.x + thumb_r;
-    let track_w = (b.w - 2.0 * thumb_r).max(1.0);
+    let track_x = b.x + 8.5 * u;
+    let track_w = (b.w - 17.0 * u).max(1.0);
     let cy = b.y + b.h * 0.5;
     let ty = cy - track_h * 0.5;
     c.fill_round(rect(track_x, ty, track_w, track_h), track_h * 0.5, t.control_stroke)?;
@@ -264,8 +261,26 @@ pub fn paint_slider(
     let cx = track_x + track_w * frac;
     c.fill_circle(cx, cy, thumb_r, t.flyout)?;
     c.stroke_circle(cx, cy, thumb_r, 1.0, t.stroke_strong)?;
-    let inner = if state == ControlState::Pressed { 3.5 * u } else { 4.5 * u };
+    let inner = (4.5 - 1.0 * if state == ControlState::Pressed { 1.0 } else { 0.0 } + 0.6 * thumb_k) * u;
     c.fill_circle(cx, cy, inner, accent)
+}
+
+/// Paints a horizontal slider with track, filled portion, optional default mark, and thumb.
+pub fn paint_slider(
+    c: &Canvas<'_>,
+    t: &Theme,
+    u: f32,
+    b: Box2,
+    fraction: f32,
+    mark: Option<f32>,
+    state: ControlState,
+) -> Result<()> {
+    let thumb_k = match state {
+        ControlState::Hover => 1.0,
+        ControlState::Pressed => -0.5,
+        _ => 0.0,
+    };
+    paint_slider_anim(c, t, u, b, SliderProps { fraction, mark, thumb_k, state })
 }
 
 /// Scroll state for [`paint_scrollbar`].
@@ -365,8 +380,15 @@ pub struct TextBoxProps<'a> {
     pub state: ControlState,
 }
 
-/// Paints a single-line text input box with optional caret when focused.
-pub fn paint_text_box(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: TextBoxProps<'_>) -> Result<()> {
+/// Paints a single-line text input box with optional caret and animated focus accent underline.
+pub fn paint_text_box_anim(
+    c: &Canvas<'_>,
+    t: &Theme,
+    u: f32,
+    b: Box2,
+    p: TextBoxProps<'_>,
+    focus_k: f32,
+) -> Result<()> {
     let TextBoxProps { text, placeholder, focused, caret, state } = p;
     let radius = (6.0 * u).round();
     let fill = match state {
@@ -374,11 +396,16 @@ pub fn paint_text_box(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: TextBoxProp
         ControlState::Hover if !focused => t.control_hover,
         _ => t.control,
     };
-    let border = if focused { t.accent } else { t.control_stroke };
     c.fill_round(b.d2d(), radius, fill)?;
-    c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, if focused { 1.5 } else { 1.0 }, border)?;
+    c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, 1.0, t.control_stroke)?;
+    if focus_k > 0.01 {
+        let uw = (b.w - 4.0 * u) * focus_k.clamp(0.0, 1.0);
+        let ux = b.x + (b.w - uw) * 0.5;
+        let uh = (2.0 * u).round().max(2.0);
+        c.fill_round(rect(ux, b.y + b.h - uh, uw, uh), uh * 0.5, t.accent)?;
+    }
     let pad = 10.0 * u;
-    let font_size = 13.0 * u;
+    let font_size = 14.0 * u;
     let (shown, color) = if text.is_empty() && !focused {
         (placeholder, t.text_3)
     } else if state == ControlState::Disabled {
@@ -401,6 +428,12 @@ pub fn paint_text_box(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: TextBoxProp
     Ok(())
 }
 
+/// Paints a single-line text input box with optional caret when focused.
+pub fn paint_text_box(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: TextBoxProps<'_>) -> Result<()> {
+    let k = if p.focused { 1.0 } else { 0.0 };
+    paint_text_box_anim(c, t, u, b, p, k)
+}
+
 /// Paints a dropdown combo box button (closed state) with right chevron.
 pub fn paint_combo_box(
     c: &Canvas<'_>,
@@ -421,11 +454,11 @@ pub fn paint_combo_box(
     let border = if open { t.accent } else { t.control_stroke };
     c.fill_round(b.d2d(), radius, fill)?;
     c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, if open { 1.5 } else { 1.0 }, border)?;
-    let pad = 10.0 * u;
+    let pad = 12.0 * u;
     let chevron = 12.0 * u;
-    let text_w = (b.w - pad * 2.0 - chevron - 6.0 * u).max(4.0);
+    let text_w = (b.w - pad * 2.0 - chevron - 8.0 * u).max(4.0);
     c.push_round_clip(rect(b.x + pad, b.y, text_w, b.h), 2.0)?;
-    c.text(selected_label, rect(b.x + pad, b.y, text_w, b.h), 13.0 * u, fg, Align::Leading)?;
+    c.text(selected_label, rect(b.x + pad, b.y, text_w, b.h), 14.0 * u, fg, Align::Leading)?;
     c.pop_layer();
     c.icon(
         crate::icons::CHEVRON_DOWN,

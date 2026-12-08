@@ -230,6 +230,32 @@ pub fn create_titled_window(
     Ok((hwnd, mica))
 }
 
+/// Applies Windows 11 dark/light mode and true Mica backdrop (`DWMSBT_MAINWINDOW` + sheet-of-glass
+/// `DwmExtendFrameIntoClientArea(-1)`) to a frameless DirectComposition window without overwriting its caption colour.
+pub fn apply_frameless_theme(hwnd: HWND, dark: bool) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea};
+    use windows::Win32::UI::Controls::MARGINS;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20, DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_MAINWINDOW = 2, DWMSBT_NONE = 1.
+    let dark_val = u32::from(dark);
+    // SAFETY: valid pointer to `dark_val` on a live window.
+    let _ = unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), (&raw const dark_val).cast(), size_of::<u32>() as u32)
+    };
+    let want_mica = vixeeny_platform::transparency_effects();
+    let backdrop = if want_mica { 2u32 } else { 1u32 };
+    // SAFETY: valid pointer to `backdrop` on a live window.
+    let ok = unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(38), (&raw const backdrop).cast(), size_of::<u32>() as u32)
+    }
+    .is_ok();
+    let mica = want_mica && ok;
+    let m = if mica { -1 } else { 0 };
+    let margins = MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+    // SAFETY: valid margins pointer on a live window.
+    let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+    mica
+}
+
 /// A frameless, resizable Windows 10/11 window backed by DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) with native
 /// Windows 11 rounded corners, Mica backdrop, Snap Assist, and custom-drawn title bar (`WM_NCCALCSIZE` handled by the
 /// caller).
@@ -252,22 +278,13 @@ pub fn create_frameless_window(
         new_window(POPUP_CLASS, WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, style, PCWSTR(title.as_ptr()), rect)?;
     let id = vixeeny_platform::WindowId(hwnd.0 as usize as u64);
     vixeeny_platform::set_exe_icon(id);
-    let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
-    let mica = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
-    if mica {
-        use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
-        use windows::Win32::UI::Controls::MARGINS;
-        // Sheet-of-glass extension lets DWM paint true Windows 11 Mica behind our DirectComposition surface.
-        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        // SAFETY: valid margins pointer on the window just created.
-        let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
-    }
     // DWMWCP_ROUND (2).
     let round = 2_i32;
     // SAFETY: plain attribute on the window just created.
     let _ = unsafe {
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size_of::<i32>() as u32)
     };
+    let mica = apply_frameless_theme(hwnd, look.dark);
     Ok((hwnd, mica))
 }
 
