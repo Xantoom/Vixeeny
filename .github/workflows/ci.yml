@@ -45,25 +45,25 @@ jobs:
     needs: ffmpeg
     runs-on: windows-latest
     env:
-      # No debug information: less to write, link and cache.
+      # No debug information or incremental cache: less to write, link and cache on one-shot CI builds.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           native: true
       - run: cargo fmt --check
-      # The targets of `--all-targets` but the benchmarks (there are none): that option also
-      # checks vixeeny-ui's library as a test, though its `test = false` says it has none.
       - run: cargo clippy --workspace --lib --bins --tests --examples --features vixeeny-app/native-codecs -- -D warnings
   test:
     needs: [ffmpeg, changes]
     runs-on: windows-latest
     env:
-      # No debug information: less to write and link (a failing test still names its line).
+      # No debug information or incremental cache: less to write and link (a failing test still names its line).
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
       # LLVM's linker (shipped with Rust) links the many test programs much faster than Microsoft's.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
@@ -71,10 +71,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           native: true
-      # `--tests`, not `--all-targets`: that one also builds vixeeny-ui's library as a test, though
-      # its `test = false` says it has none, and the code generated from the .slint files is the
-      # bulk of the build. No documentation tests either: the crates have none, and their pass costs
-      # a rustdoc run each. The examples are checked by clippy.
+      # No documentation tests: the crates have none, and their pass costs a rustdoc run each. Examples are checked by clippy.
       - run: cargo test --workspace --tests --features vixeeny-app/native-codecs
       # The same build: nothing is compiled again.
       - name: Exhaustive encoder tests

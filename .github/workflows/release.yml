@@ -57,6 +57,10 @@ jobs:
     needs: [version, ffmpeg]
     if: needs.version.outputs.build == 'true' || needs.version.outputs.warm == 'true'
     runs-on: windows-latest
+    env:
+      # Faster linking for LTO release builds and smaller CI cache without incremental metadata.
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
