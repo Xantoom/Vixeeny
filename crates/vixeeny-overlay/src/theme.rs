@@ -27,24 +27,28 @@ impl Rgba {
         Self([r, g, b, a])
     }
 
-    /// Slint's `brighter` (value × (1 + f)) and `darker` (value ÷ (1 + f)), in HSV.
-    fn scale_value(self, factor: f32) -> Self {
+    /// Adjusts lightness in HSL (matches Windows 11 `AccentLight2` / `AccentDark1` pastel accent shading).
+    fn with_lightness(self, l: f32) -> Self {
         let [r, g, b, a] = self.0;
-        let (h, s, v) = rgb_to_hsv(r, g, b);
-        let (r, g, b) = hsv_to_rgb(h, s, (v * factor).clamp(0.0, 1.0));
+        let (h, s, _) = rgb_to_hsl(r, g, b);
+        let (r, g, b) = hsl_to_rgb(h, s, l.clamp(0.0, 1.0));
         Self([r, g, b, a])
     }
 
     pub fn brighter(self, f: f32) -> Self {
-        self.scale_value(1.0 + f)
+        let [r, g, b, _] = self.0;
+        let (_, _, l) = rgb_to_hsl(r, g, b);
+        self.with_lightness(l + (1.0 - l) * f.clamp(0.0, 1.0))
     }
 
     pub fn darker(self, f: f32) -> Self {
-        self.scale_value(1.0 / (1.0 + f))
+        let [r, g, b, _] = self.0;
+        let (_, _, l) = rgb_to_hsl(r, g, b);
+        self.with_lightness(l * (1.0 - f.clamp(0.0, 1.0)))
     }
 }
 
-/// `h` in degrees (0–360), `s` and `v` 0–1.
+/// `h` in degrees (0–360), `s` and `v` 0–1 (used by the editor colour picker).
 pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
@@ -75,6 +79,42 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
         _ => (c, 0.0, x),
     };
     let m = v - c;
+    (r + m, g + m, b + m)
+}
+
+/// `h` in degrees (0–360), `s` and `l` 0–1.
+pub fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= f32::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(f32::EPSILON);
+    let h = if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, s.clamp(0.0, 1.0), l)
+}
+
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h = h.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c * 0.5;
     (r + m, g + m, b + m)
 }
 
@@ -125,9 +165,11 @@ impl Theme {
     pub fn with_mica(look: Look, mica: bool) -> Self {
         let dark = look.dark;
         let base = Rgba::rgb8(look.accent);
-        let accent = if dark { base.brighter(0.25) } else { base.darker(0.05) };
-        let accent_hover = if dark { base.brighter(0.15) } else { base.darker(0.15) };
-        let accent_pressed = if dark { base.brighter(0.05) } else { base.darker(0.25) };
+        // Match Windows 11 WinUI 3 `SystemAccentColorLight2` in dark mode and `Dark1` in light mode.
+        let (_, _, l) = rgb_to_hsl(base.0[0], base.0[1], base.0[2]);
+        let accent = if dark { base.with_lightness(l.max(0.65)) } else { base.with_lightness(l.min(0.42)) };
+        let accent_hover = if dark { base.with_lightness((l.max(0.65) - 0.05).max(0.0)) } else { base.darker(0.12) };
+        let accent_pressed = if dark { base.with_lightness((l.max(0.65) - 0.10).max(0.0)) } else { base.darker(0.22) };
         let pick = |d: Rgba, l: Rgba| if dark { d } else { l };
         let bg = pick(Rgba::hex(0x141416, 255), Rgba::hex(0xf6f6f7, 255)).with_alpha(if mica { 0.8 } else { 1.0 });
         let card = if mica {
@@ -189,10 +231,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hsv_round_trips() {
+    fn hsl_round_trips() {
         for (r, g, b) in [(1.0, 0.0, 0.0), (0.2, 0.4, 0.6), (0.9, 0.9, 0.1), (0.0, 0.0, 0.0)] {
-            let (h, s, v) = rgb_to_hsv(r, g, b);
-            let (r2, g2, b2) = hsv_to_rgb(h, s, v);
+            let (h, s, l) = rgb_to_hsl(r, g, b);
+            let (r2, g2, b2) = hsl_to_rgb(h, s, l);
             assert!((r - r2).abs() < 1e-5 && (g - g2).abs() < 1e-5 && (b - b2).abs() < 1e-5);
         }
     }

@@ -23,6 +23,7 @@ use windows::Win32::Foundation::{LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
@@ -32,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     IsZoomed, KillTimer, MINMAXINFO, PostQuitMessage, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
     SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETCURSOR,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::Result;
 
@@ -251,6 +252,7 @@ struct Inner {
     search_hits: Vec<Found>,
     scroll_y: f32,
     scroll_target: f32,
+    last_frame: Instant,
     max_scroll: f32,
     hits: Vec<Hit>,
     flyout_hits: Vec<Hit>,
@@ -285,6 +287,18 @@ struct Inner {
     mailboxes: Vec<Mailbox>,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if self.anim_timer_on {
+            self.anim_timer_on = false;
+            // SAFETY: balances `timeBeginPeriod(1)` if the window closes mid-animation.
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 impl Inner {
     fn lang(&self) -> Lang {
         Lang::resolve(&self.config.general.language, self.locale.as_deref())
@@ -295,15 +309,23 @@ impl Inner {
     }
 
     fn sync_anim_timer(&mut self, now: Instant) {
-        let active = self.anim.is_active(now);
+        let scrolling = (self.scroll_target - self.scroll_y).abs() > 0.35;
+        let active = self.anim.is_active(now) || scrolling;
         if active && !self.anim_timer_on {
             self.anim_timer_on = true;
-            // SAFETY: live window of this thread; 8 ms paces up to 120 Hz while animating, stopped when idle.
-            unsafe { SetTimer(Some(self.popup.hwnd), ANIM_TIMER_ID, 8, None) };
+            // SAFETY: live window of this thread; 1 ms timer resolution only while actively animating, released on
+            // idle.
+            unsafe {
+                timeBeginPeriod(1);
+                SetTimer(Some(self.popup.hwnd), ANIM_TIMER_ID, 4, None);
+            }
         } else if !active && self.anim_timer_on {
             self.anim_timer_on = false;
-            // SAFETY: live window of this thread.
-            let _ = unsafe { KillTimer(Some(self.popup.hwnd), ANIM_TIMER_ID) };
+            // SAFETY: matches `timeBeginPeriod(1)` and `SetTimer` above.
+            unsafe {
+                let _ = KillTimer(Some(self.popup.hwnd), ANIM_TIMER_ID);
+                timeEndPeriod(1);
+            }
         }
     }
 
@@ -450,7 +472,19 @@ impl Inner {
         // SAFETY: plain query on a live window.
         let zoomed = unsafe { IsZoomed(self.popup.hwnd).as_bool() };
         let now = Instant::now();
-        self.scroll_y = self.anim.get("page:scroll", self.scroll_target, now).clamp(0.0, self.max_scroll.max(0.0));
+        let dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+        if self.anim.enabled {
+            let diff = self.scroll_target - self.scroll_y;
+            if diff.abs() <= 0.35 {
+                self.scroll_y = self.scroll_target;
+            } else {
+                self.scroll_y += diff * (1.0 - (-dt * 24.0).exp());
+            }
+        } else {
+            self.scroll_y = self.scroll_target;
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll.max(0.0));
         let inp = PaintInput {
             w,
             h,
@@ -543,7 +577,6 @@ impl Inner {
         self.scroll_y = 0.0;
         self.scroll_target = 0.0;
         self.highlight_id = None;
-        self.anim.kick("page:scroll", 0.0, 0.0, 0, Ease::Out, Instant::now());
         self.rebuild_rows(false);
         if section == Section::Recording && !self.audio_loaded {
             self.audio_loaded = true;
@@ -1076,6 +1109,7 @@ impl SettingsPanel {
             search_hits: Vec::new(),
             scroll_y: 0.0,
             scroll_target: 0.0,
+            last_frame: Instant::now(),
             max_scroll: 0.0,
             hits: Vec::new(),
             flyout_hits: Vec::new(),
@@ -1424,7 +1458,6 @@ impl SettingsPanel {
                         let next = (s.scroll_target + step).clamp(0.0, s.max_scroll);
                         if (next - s.scroll_target).abs() > 0.5 || (next - s.scroll_y).abs() > 0.5 {
                             s.scroll_target = next;
-                            s.anim.target("page:scroll", next, 160, Ease::Out, Instant::now());
                             let _ = s.paint();
                         }
                         Some(LRESULT(0))
@@ -1470,7 +1503,7 @@ impl SettingsPanel {
                         popup::set_pointer(p);
                         Some(LRESULT(1))
                     }
-                    WM_LBUTTONDOWN => {
+                    WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                         let (x, y) = popup::point(lparam);
                         if s.confirming != 0 || s.flyout.is_some() {
                             if let Some(h) = s.flyout_hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned() {
