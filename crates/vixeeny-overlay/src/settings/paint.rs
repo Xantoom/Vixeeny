@@ -239,9 +239,10 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
     let view_h = (hf - body_top).max(60.0);
     let view_box = Box2::new(page_x, body_top, page_w, view_h);
 
-    c.push_round_clip(view_box.d2d(), 0.0)?;
+    c.push_clip(view_box.d2d());
     let body_hits_start = hits.len();
     let body_tips_start = tip_zones.len();
+    let view_y = (body_top, hf);
     let mut y = body_top + page_y_off - inp.scroll_y;
 
     if !inp.search_query.trim().is_empty() {
@@ -253,7 +254,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         }
         match inp.section {
             Section::Shortcuts => {
-                y = paint_shortcuts(c, inp, col_x, y, col_w, &mut hits, &mut tip_zones)?;
+                y = paint_shortcuts(c, inp, (col_x, y, col_w), view_y, &mut hits, &mut tip_zones)?;
             }
             Section::About => {
                 y = paint_about(c, inp, col_x, y, col_w, &mut hits)?;
@@ -261,14 +262,14 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
             Section::Updates => {
                 y = paint_update_card(c, inp, anim, col_x, y, col_w, &mut hits)?;
                 y += 20.0 * u;
-                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tip_zones)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), view_y, &mut hits, &mut tip_zones)?;
                 if !inp.update.notes.is_empty() {
                     y += 20.0 * u;
                     y = paint_notes_fold(c, inp, anim, col_x, y, col_w, &mut hits)?;
                 }
             }
             Section::General => {
-                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tip_zones)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), view_y, &mut hits, &mut tip_zones)?;
                 if !inp.extra.is_empty() {
                     y += 12.0 * u;
                     let ep = c.gfx.paragraph(inp.extra, 12.0 * u, false, col_w)?;
@@ -279,13 +280,13 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
                 y = paint_reset_all_card(c, inp, col_x, y, col_w, &mut hits)?;
             }
             _ => {
-                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tip_zones)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), view_y, &mut hits, &mut tip_zones)?;
             }
         }
     }
 
     let content_h = (y - body_top + inp.scroll_y + 32.0 * u).max(view_h);
-    c.pop_layer();
+    c.pop_clip();
 
     // Clip body hit targets and tooltip zones to the visible scroll viewport so scrolled-out rows cannot steal clicks
     // or tooltips from the caption bar or reset button.
@@ -459,15 +460,20 @@ fn paint_sidebar(
         (inp.search_query, t.text)
     };
     let layout = c.gfx.layout(shown, 14.0 * u, Font::Ui)?;
-    let (_, th) = c.gfx.measure(if shown.is_empty() { "A" } else { shown }, 14.0 * u, Font::Ui)?;
-    c.push_round_clip(rect(text_x, search_box.y, text_w, search_box.h), 2.0)?;
-    c.text_layout(&layout, text_x, search_box.y + (search_box.h - th) * 0.5, col)?;
-    if inp.search_focused {
+    let (_, th) = Gfx::layout_metrics(&layout);
+    let caret_rel = if inp.search_focused {
         let utf16 = inp.search_query[..inp.search_caret.min(inp.search_query.len())].encode_utf16().count() as u32;
-        let cx = text_x + crate::gfx::Gfx::caret_x(&layout, utf16);
-        c.fill_rect(rect(cx, search_box.y + 7.0 * u, 1.5, search_box.h - 14.0 * u), t.accent)?;
+        Some(Gfx::caret_x(&layout, utf16))
+    } else {
+        None
+    };
+    let scroll_x = caret_rel.map_or(0.0, |cx| (cx - (text_w - 4.0 * u)).max(0.0));
+    c.push_clip(rect(text_x, search_box.y, text_w, search_box.h));
+    c.text_layout(&layout, text_x - scroll_x, search_box.y + (search_box.h - th.max(14.0 * u)) * 0.5, col)?;
+    if let Some(cx) = caret_rel {
+        c.fill_rect(rect(text_x + cx - scroll_x, search_box.y + 7.0 * u, 1.5, search_box.h - 14.0 * u), t.accent)?;
     }
-    c.pop_layer();
+    c.pop_clip();
     hits.push(Hit { rect: search_box, target: search_target, slider_range: None });
     if !inp.search_query.is_empty() {
         let cb =
@@ -682,13 +688,13 @@ fn paint_pc_tile(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, tile: &Tile) -> Res
     }
     let tx = ix + icon_area + 14.0 * u;
     let tw = (b.x + b.w - pad - tx).max(30.0);
-    c.push_round_clip(rect(tx, b.y + 4.0 * u, tw, b.h - 8.0 * u), 2.0)?;
+    c.push_clip(rect(tx, b.y + 4.0 * u, tw, b.h - 8.0 * u));
     c.text(&tile.title, rect(tx, b.y + 10.0 * u, tw, 18.0 * u), 13.5 * u, t.text, Align::Leading)?;
     c.text(&tile.detail, rect(tx, b.y + 30.0 * u, tw, 16.0 * u), 12.0 * u, t.text_2, Align::Leading)?;
     if let Some(used) = tile.used {
         paint_progress_bar(c, t, u, Box2::new(tx, b.y + b.h - 12.0 * u, tw, 4.0 * u), used)?;
     }
-    c.pop_layer();
+    c.pop_clip();
     Ok(())
 }
 
@@ -697,6 +703,7 @@ fn paint_rows(
     inp: &PaintInput<'_>,
     anim: &mut Animator,
     (x, mut y, w): (f32, f32, f32),
+    (view_top, view_bot): (f32, f32),
     hits: &mut Vec<Hit>,
     tip_zones: &mut Vec<(Box2, String)>,
 ) -> Result<f32> {
@@ -740,10 +747,16 @@ fn paint_rows(
         if card_h < 1.0 {
             continue;
         }
-        paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
+        if y + card_h >= view_top && y <= view_bot {
+            paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
+        }
         let mut ry = y;
         for (ri, (row, rh)) in items.iter().zip(&heights).enumerate() {
             if *rh < 1.0 {
+                continue;
+            }
+            if ry + *rh < view_top || ry > view_bot {
+                ry += *rh;
                 continue;
             }
             if ri > 0 && !row.nested {
@@ -753,11 +766,11 @@ fn paint_rows(
             let natural = row_height(row, u);
             let clipping = *rh < natural - 0.5;
             if clipping {
-                c.push_round_clip(rect(x, ry, w, *rh), 0.0)?;
+                c.push_clip(rect(x, ry, w, *rh));
             }
             paint_row(c, inp, anim, row, (Box2::new(x, ry, w, natural), nested_next), hits, tip_zones)?;
             if clipping {
-                c.pop_layer();
+                c.pop_clip();
             }
             ry += *rh;
         }
@@ -884,12 +897,12 @@ fn paint_row(
     let label_y = if has_sub { b.y + 11.0 * u } else { b.y };
     let label_h = if has_sub { 20.0 * u } else { b.h };
     let label_box = Box2::new(label_x, b.y + 4.0 * u, label_w, b.h - 8.0 * u);
-    c.push_round_clip(label_box.d2d(), 2.0)?;
+    c.push_clip(label_box.d2d());
     c.text(&row.label, rect(label_x, label_y, (label_w - badges_w).max(40.0), label_h), 14.0 * u, fg, Align::Leading)?;
     if has_sub {
         c.text(sub_text, rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
     }
-    c.pop_layer();
+    c.pop_clip();
 
     // `InfoTip` badges right beside the title: circled "i" for `row.info`, warning sign for `row.warning`.
     if !row.info.is_empty() || !row.warning.is_empty() {
@@ -1160,16 +1173,16 @@ fn paint_row(
             if focused && let Some((_, buf, pos)) = inp.focused_text.as_ref() {
                 let font_size = 13.0 * u;
                 let layout = c.gfx.layout(buf, font_size, Font::Ui)?;
-                let (tw, th) = c.gfx.measure(if buf.is_empty() { "0" } else { buf.as_str() }, font_size, Font::Ui)?;
+                let (tw, th) = Gfx::layout_metrics(&layout);
                 let inner = rect(mid.x + 4.0 * u, mid.y, (mid.w - 8.0 * u).max(4.0), mid.h);
                 let tx = inner.left + ((inner.right - inner.left - tw) * 0.5).max(0.0);
-                let ty = mid.y + (mid.h - th) * 0.5;
+                let ty = mid.y + (mid.h - th.max(font_size)) * 0.5;
                 let utf16_pos = buf[..(*pos).min(buf.len())].encode_utf16().count() as u32;
                 let cx = tx + Gfx::caret_x(&layout, utf16_pos);
-                c.push_round_clip(inner, 2.0)?;
+                c.push_clip(inner);
                 c.text_layout(&layout, tx, ty, fg)?;
                 c.fill_rect(rect(cx, mid.y + 6.0 * u, 1.5, mid.h - 12.0 * u), t.accent)?;
-                c.pop_layer();
+                c.pop_clip();
             } else {
                 c.text(&shown, mid.d2d(), 12.5 * u, fg, Align::Centre)?;
             }
@@ -1426,9 +1439,8 @@ fn shortcut_group_title(action: ActionId) -> Key {
 fn paint_shortcuts(
     c: &Canvas<'_>,
     inp: &PaintInput<'_>,
-    x: f32,
-    mut y: f32,
-    w: f32,
+    (x, mut y, w): (f32, f32, f32),
+    (view_top, view_bot): (f32, f32),
     hits: &mut Vec<Hit>,
     tip_zones: &mut Vec<(Box2, String)>,
 ) -> Result<f32> {
@@ -1464,9 +1476,16 @@ fn paint_shortcuts(
         y += hp.height + 8.0 * u;
 
         let card_h = row_h * items.len() as f32;
+        if y + card_h < view_top || y > view_bot {
+            y += card_h;
+            continue;
+        }
         paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
         for (i, (action, slots)) in items.into_iter().enumerate() {
             let rb = Box2::new(x, y + i as f32 * row_h, w, row_h);
+            if rb.y + rb.h < view_top || rb.y > view_bot {
+                continue;
+            }
             if i > 0 {
                 c.fill_rect(rect(x, rb.y, w, 1.0), t.stroke)?;
             }
@@ -1628,10 +1647,11 @@ fn paint_update_card(
     let has_progress = matches!(v.stage, UpdateStage::Downloading | UpdateStage::Restarting);
     let show_btn = !v.action.is_empty()
         && !matches!(v.stage, UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::Restarting);
+    let btn_size = if show_btn { Some(measure_button(c.gfx, u, &v.action, false)?) } else { None };
     let right_w = if has_progress {
         160.0 * u
-    } else if show_btn {
-        measure_button(c.gfx, u, &v.action, false)?.0
+    } else if let Some((bw, _)) = btn_size {
+        bw
     } else {
         0.0
     };
@@ -1650,8 +1670,7 @@ fn paint_update_card(
             Box2::new(x + w - pad - right_w, y + (card_h - 4.0 * u) * 0.5, right_w, 4.0 * u),
             p,
         )?;
-    } else if show_btn {
-        let (_, bh) = measure_button(c.gfx, u, &v.action, false)?;
+    } else if let Some((_, bh)) = btn_size {
         let bb = Box2::new(x + w - pad - right_w, y + (card_h - bh) * 0.5, right_w, bh);
         let style = if matches!(v.stage, UpdateStage::Available | UpdateStage::Ready) {
             ButtonStyle::Accent
@@ -1680,8 +1699,12 @@ fn paint_notes_fold(
     let pad = (20.0 * u).round();
     let hdr_h = (52.0 * u).round();
     let k = anim.target("upd:notes", if inp.notes_open { 1.0 } else { 0.0 }, 180, Ease::Standard, inp.now);
-    let full_body_h = measure_notes(c.gfx, u, &inp.update.notes, (w - 52.0 * u - pad).max(60.0))? + 20.0 * u;
-    let body_h = (full_body_h * k).round();
+    let body_h = if k > 0.01 {
+        let full_body_h = measure_notes(c.gfx, u, &inp.update.notes, (w - 52.0 * u - pad).max(60.0))? + 20.0 * u;
+        (full_body_h * k).round()
+    } else {
+        0.0
+    };
     let card_h = hdr_h + body_h;
     paint_card(c, t, u, Box2::new(x, y, w, card_h))?;
 
@@ -1708,9 +1731,9 @@ fn paint_notes_fold(
     hits.push(Hit { rect: nb, target: nt, slider_range: None });
 
     if body_h > 2.0 {
-        c.push_round_clip(rect(x, y + hdr_h, w, body_h), 0.0)?;
+        c.push_clip(rect(x, y + hdr_h, w, body_h));
         paint_notes(c, t, u, &inp.update.notes, x + 52.0 * u, y + hdr_h + 2.0 * u, (w - 52.0 * u - pad).max(60.0))?;
-        c.pop_layer();
+        c.pop_clip();
     }
     Ok(y + card_h)
 }

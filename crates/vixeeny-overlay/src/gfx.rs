@@ -275,14 +275,15 @@ impl Gfx {
         // called.
         let dc: ID2D1DeviceContext = unsafe { surface.BeginDraw(Some(&update), &mut offset)? };
         // SAFETY: plain state calls on the context DirectComposition gave.
-        unsafe {
+        let solid = unsafe {
             dc.SetDpi(96.0, 96.0);
             dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.Clear(Some(&D2D1_COLOR_F::default()));
-        }
-        let result = f(&Canvas { dc: &dc, gfx: self });
+            dc.CreateSolidColorBrush(&color(Rgba([0.0, 0.0, 0.0, 1.0])), None)?
+        };
+        let result = f(&Canvas { dc: &dc, gfx: self, solid: &solid });
         // SAFETY: matches the successful `BeginDraw` above.
         let ended = unsafe { surface.EndDraw() };
         result.and(ended)
@@ -521,6 +522,31 @@ impl Gfx {
         self.new_bitmap((w, h), w * 4, &premultiplied, DXGI_FORMAT_R8G8B8A8_UNORM, alpha)
     }
 
+    /// An opaque RGBA picture (`w`×`h`, rows packed) as a Direct2D bitmap with zero CPU premultiplication.
+    pub fn opaque_rgba_bitmap(&self, w: u32, h: u32, rgba: &[u8]) -> Result<ID2D1Bitmap1> {
+        self.new_bitmap((w, h), w * 4, rgba, DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)
+    }
+
+    /// Replaces the pixels of a bitmap made by [`Gfx::opaque_rgba_bitmap`] (same size).
+    pub fn update_rgba(bitmap: &ID2D1Bitmap1, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+        if rgba.len() != w as usize * h as usize * 4 {
+            return Err(E_INVALIDARG.into());
+        }
+        // SAFETY: `rgba` holds the whole bitmap, `w * 4` bytes per row.
+        unsafe { bitmap.CopyFromMemory(None, rgba.as_ptr().cast(), w * 4) }
+    }
+
+    /// Returns `(width, height)` of an already-created [`IDWriteTextLayout`].
+    pub fn layout_metrics(layout: &IDWriteTextLayout) -> (f32, f32) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: valid out-pointer on a live layout.
+        if unsafe { layout.GetMetrics(&mut m) }.is_ok() {
+            (m.widthIncludingTrailingWhitespace, m.height)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
     /// A BGRA picture (opaque, `w`×`h`, rows packed) as a Direct2D bitmap.
     pub fn bgra_bitmap(&self, w: u32, h: u32, bgra: &[u8]) -> Result<ID2D1Bitmap1> {
         self.new_bitmap((w, h), w * 4, bgra, DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)
@@ -603,7 +629,8 @@ impl Gfx {
             dc.SetTransform(&Matrix3x2::identity());
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.Clear(Some(&D2D1_COLOR_F::default()));
-            let drawn = f(&Canvas { dc, gfx: self });
+            let solid = dc.CreateSolidColorBrush(&color(Rgba([0.0, 0.0, 0.0, 1.0])), None)?;
+            let drawn = f(&Canvas { dc, gfx: self, solid: &solid });
             dc.EndDraw(None, None)?;
             dc.SetTarget(None::<&ID2D1Image>);
             drawn?;
@@ -647,32 +674,39 @@ pub struct Paragraph {
 pub struct Canvas<'a> {
     pub dc: &'a ID2D1DeviceContext,
     pub gfx: &'a Gfx,
+    solid: &'a ID2D1SolidColorBrush,
 }
 
 impl Canvas<'_> {
+    fn set_brush(&self, c: Rgba) -> &ID2D1SolidColorBrush {
+        // SAFETY: mutating color on a live solid-color brush belonging to `self.dc`.
+        unsafe { self.solid.SetColor(&color(c)) };
+        self.solid
+    }
+
     pub fn brush(&self, c: Rgba) -> Result<ID2D1SolidColorBrush> {
         // SAFETY: plain creation call.
         unsafe { self.dc.CreateSolidColorBrush(&color(c), None) }
     }
 
     pub fn fill_rect(&self, r: D2D_RECT_F, c: Rgba) -> Result<()> {
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         // SAFETY: plain drawing call.
-        unsafe { self.dc.FillRectangle(&r, &brush) };
+        unsafe { self.dc.FillRectangle(&r, brush) };
         Ok(())
     }
 
     pub fn fill_round(&self, r: D2D_RECT_F, radius: f32, c: Rgba) -> Result<()> {
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         let rounded = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
         // SAFETY: plain drawing call.
-        unsafe { self.dc.FillRoundedRectangle(&rounded, &brush) };
+        unsafe { self.dc.FillRoundedRectangle(&rounded, brush) };
         Ok(())
     }
 
     /// A border of `width` inside `r` (as CSS and Slint draw borders).
     pub fn stroke_round(&self, r: D2D_RECT_F, radius: f32, width: f32, c: Rgba) -> Result<()> {
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         let half = width / 2.0;
         let rounded = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F { left: r.left + half, top: r.top + half, right: r.right - half, bottom: r.bottom - half },
@@ -680,25 +714,25 @@ impl Canvas<'_> {
             radiusY: (radius - half).max(0.0),
         };
         // SAFETY: plain drawing call.
-        unsafe { self.dc.DrawRoundedRectangle(&rounded, &brush, width, None) };
+        unsafe { self.dc.DrawRoundedRectangle(&rounded, brush, width, None) };
         Ok(())
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, radius: f32, c: Rgba) -> Result<()> {
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         let e = D2D1_ELLIPSE { point: v2(cx, cy), radiusX: radius, radiusY: radius };
         // SAFETY: plain drawing call.
-        unsafe { self.dc.FillEllipse(&e, &brush) };
+        unsafe { self.dc.FillEllipse(&e, brush) };
         Ok(())
     }
 
     /// A ring of `width` inside the circle of `radius`.
     pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, width: f32, c: Rgba) -> Result<()> {
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         let r = radius - width / 2.0;
         let e = D2D1_ELLIPSE { point: v2(cx, cy), radiusX: r, radiusY: r };
         // SAFETY: plain drawing call.
-        unsafe { self.dc.DrawEllipse(&e, &brush, width, None) };
+        unsafe { self.dc.DrawEllipse(&e, brush, width, None) };
         Ok(())
     }
 
@@ -723,7 +757,7 @@ impl Canvas<'_> {
     ) -> Result<()> {
         let format = self.gfx.format_with(size, Font::Ui, weight, align, true, false)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         // SAFETY: plain calls on live objects.
         unsafe {
             let layout = self.gfx.dwrite.CreateTextLayout(
@@ -732,17 +766,17 @@ impl Canvas<'_> {
                 (r.right - r.left).max(0.0),
                 (r.bottom - r.top).max(0.0),
             )?;
-            self.dc.DrawTextLayout(v2(r.left, r.top), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.dc.DrawTextLayout(v2(r.left, r.top), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
         Ok(())
     }
 
     /// A laid out text with its top-left corner at `(x, y)`.
     pub fn text_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, c: Rgba) -> Result<()> {
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         // SAFETY: plain drawing call.
         unsafe {
-            self.dc.DrawTextLayout(v2(x, y), layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.dc.DrawTextLayout(v2(x, y), layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
         Ok(())
     }
@@ -752,14 +786,14 @@ impl Canvas<'_> {
         let Some(geometry) = self.gfx.icon(data) else {
             return Ok(());
         };
-        let brush = self.brush(c)?;
+        let brush = self.set_brush(c);
         let mut old = Matrix3x2::identity();
         // SAFETY: plain state and drawing calls; the transform is restored.
         unsafe {
             self.dc.GetTransform(&mut old);
             let m = Matrix3x2::scale(size / 20.0, size / 20.0) * Matrix3x2::translation(x, y) * old;
             self.dc.SetTransform(&m);
-            self.dc.FillGeometry(&geometry, &brush, None::<&ID2D1Brush>);
+            self.dc.FillGeometry(&geometry, brush, None::<&ID2D1Brush>);
             self.dc.SetTransform(&old);
         }
         Ok(())
@@ -821,6 +855,18 @@ impl Canvas<'_> {
             self.dc.DrawBitmap(bitmap, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         }
         Ok(())
+    }
+
+    /// Clips what follows to the axis-aligned rectangle `r` using the hardware scissor rect (zero offscreen layer)
+    /// until [`Canvas::pop_clip`].
+    pub fn push_clip(&self, r: D2D_RECT_F) {
+        // SAFETY: paired with `pop_clip`.
+        unsafe { self.dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
+    }
+
+    pub fn pop_clip(&self) {
+        // SAFETY: pairs a `push_clip`.
+        unsafe { self.dc.PopAxisAlignedClip() };
     }
 
     /// Clips what follows to the rounded box `r` until [`Canvas::pop_layer`].

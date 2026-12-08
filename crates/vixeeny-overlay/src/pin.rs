@@ -123,10 +123,10 @@ fn track_nc_leave(hwnd: windows::Win32::Foundation::HWND) {
     let _ = unsafe { TrackMouseEvent(&mut tme) };
 }
 
-/// Draws the floating close button (`outer`×`outer` transparent surface with a centred rounded pill and `×` glyph).
+/// Draws the floating close button into its reusable transparent surface (`outer`×`outer`).
 fn draw_close_button(
     gfx: &Gfx,
-    close_popup: &Popup,
+    surface: &windows::Win32::Graphics::DirectComposition::IDCompositionSurface,
     outer: u32,
     u: f32,
     dark: bool,
@@ -134,7 +134,6 @@ fn draw_close_button(
     pressed: bool,
 ) -> Result<()> {
     let t = Theme::new(Look::new(dark, None, false));
-    let surface = gfx.surface(outer, outer)?;
     let pad = (6.0 * u).round();
     let btn = (outer as f32 - 2.0 * pad).max(12.0);
     let r = rect(pad, pad, btn, btn);
@@ -147,7 +146,7 @@ fn draw_close_button(
         t.flyout.with_alpha(0.92)
     };
     let fg = if hover || pressed { Rgba::hex(0xff_ff_ff, 255) } else { t.text };
-    gfx.draw(&surface, outer, outer, |c| {
+    gfx.draw(surface, outer, outer, |c| {
         c.fill_round(r, radius, bg)?;
         if !hover && !pressed {
             c.stroke_round(r, radius, 1.0, t.stroke_strong)?;
@@ -155,17 +154,14 @@ fn draw_close_button(
         let isz = (12.0 * u).round();
         c.icon(crate::icons::DISMISS, pad + (btn - isz) * 0.5, pad + (btn - isz) * 0.5, isz, fg)
     })?;
-    // SAFETY: plain calls on the popup's own visual and device.
-    unsafe {
-        close_popup.root.SetContent(&surface)?;
-        gfx.dcomp.Commit()
-    }
+    // SAFETY: live DirectComposition device.
+    unsafe { gfx.dcomp.Commit() }
 }
 
 /// Shows `img` pinned with its top left corner at `at` (physical pixels) and runs until it is closed. `copy` puts the
 /// picture on the clipboard. `dark`: the menu's and close button's theme.
 pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl Fn() + 'static) -> Result<()> {
-    let gfx = Rc::new(Gfx::new()?);
+    let gfx = Gfx::shared()?;
     let size = (img.width.max(1), img.height.max(1));
     let geometry = PhysicalRect::new(at.0, at.1, size.0, size.1);
     let popup = Rc::new(Popup::new(&gfx, geometry, Focus::Take, Capture::Own)?);
@@ -197,7 +193,10 @@ pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl 
         vixeeny_platform::monitors().unwrap_or_default().into_iter().map(|m| m.rect).collect();
     let initial_btn = place_close_button(geometry, &monitors, outer);
     let close_btn = Rc::new(Popup::new(&gfx, initial_btn, Focus::Never, Capture::Own)?);
-    let _ = draw_close_button(&gfx, &close_btn, outer, u, dark, false, false);
+    let close_surface = gfx.surface(outer, outer)?;
+    // SAFETY: live visual and surface of this device.
+    unsafe { close_btn.root.SetContent(&close_surface)? };
+    let _ = draw_close_button(&gfx, &close_surface, outer, u, dark, false, false);
 
     let open = Rc::new(Cell::new(true));
     let btn_shown = Rc::new(Cell::new(false));
@@ -221,14 +220,14 @@ pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl 
                 WM_MOUSEMOVE => {
                     btn.track_leave();
                     if !btn_hover.replace(true) {
-                        let _ = draw_close_button(&gfx_ref, &btn, outer, u, dark, true, btn_pressed.get());
+                        let _ = draw_close_button(&gfx_ref, &close_surface, outer, u, dark, true, btn_pressed.get());
                     }
                     Some(LRESULT(0))
                 }
                 WM_MOUSELEAVE => {
                     btn_hover.set(false);
                     btn_pressed.set(false);
-                    let _ = draw_close_button(&gfx_ref, &btn, outer, u, dark, false, false);
+                    let _ = draw_close_button(&gfx_ref, &close_surface, outer, u, dark, false, false);
                     let on_pin = pin_ref.upgrade().is_some_and(|p| cursor_in(p.hwnd));
                     if !on_pin && btn_shown.replace(false) {
                         btn.hide();
@@ -237,7 +236,7 @@ pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl 
                 }
                 WM_LBUTTONDOWN => {
                     btn_pressed.set(true);
-                    let _ = draw_close_button(&gfx_ref, &btn, outer, u, dark, true, true);
+                    let _ = draw_close_button(&gfx_ref, &close_surface, outer, u, dark, true, true);
                     Some(LRESULT(0))
                 }
                 WM_LBUTTONUP => {
@@ -277,14 +276,15 @@ pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl 
                 WM_NCMOUSEMOVE => {
                     let popup = popup_ref.upgrade()?;
                     track_nc_leave(popup.hwnd);
+                    let was_shown = btn_shown.replace(true);
                     if let Some(r) = current_rect(popup.hwnd) {
-                        let (_, z) = place.get();
-                        place.set((r, z));
-                        sync_btn(r);
+                        let (prev_r, z) = place.get();
+                        if r != prev_r || !was_shown {
+                            place.set((r, z));
+                            sync_btn(r);
+                        }
                     }
-                    if !btn_shown.replace(true)
-                        && let Some(btn) = btn_ref.upgrade()
-                    {
+                    if !was_shown && let Some(btn) = btn_ref.upgrade() {
                         let _ = btn.show(&gfx_ref);
                     }
                     Some(LRESULT(0))

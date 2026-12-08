@@ -432,8 +432,8 @@ pub fn paint_text_box_anim(
     let inner_w = (b.w - 2.0 * pad).max(4.0);
     let inner = rect(b.x + pad, b.y, inner_w, b.h);
     let layout = c.gfx.layout(shown, font_size, Font::Ui)?;
-    let (_, th) = c.gfx.measure(if shown.is_empty() { "A" } else { shown }, font_size, Font::Ui)?;
-    let ty = b.y + (b.h - th) * 0.5;
+    let (_, th) = Gfx::layout_metrics(&layout);
+    let ty = b.y + (b.h - th.max(font_size)) * 0.5;
     let caret_rel = if focused && let Some(byte_pos) = caret {
         let utf16_pos = text[..byte_pos.min(text.len())].encode_utf16().count() as u32;
         Some(Gfx::caret_x(&layout, utf16_pos))
@@ -441,12 +441,12 @@ pub fn paint_text_box_anim(
         None
     };
     let scroll_x = caret_rel.map_or(0.0, |cx| (cx - (inner_w - 4.0 * u)).max(0.0));
-    c.push_round_clip(inner, 2.0)?;
+    c.push_clip(inner);
     c.text_layout(&layout, inner.left - scroll_x, ty, color)?;
     if let Some(cx) = caret_rel {
         c.fill_rect(rect(inner.left + cx - scroll_x, b.y + 6.0 * u, 1.5, b.h - 12.0 * u), t.accent)?;
     }
-    c.pop_layer();
+    c.pop_clip();
     Ok(())
 }
 
@@ -479,9 +479,9 @@ pub fn paint_combo_box(
     let pad = 12.0 * u;
     let chevron = 12.0 * u;
     let text_w = (b.w - pad * 2.0 - chevron - 8.0 * u).max(4.0);
-    c.push_round_clip(rect(b.x + pad, b.y, text_w, b.h), 2.0)?;
+    c.push_clip(rect(b.x + pad, b.y, text_w, b.h));
     c.text(selected_label, rect(b.x + pad, b.y, text_w, b.h), 14.0 * u, fg, Align::Leading)?;
-    c.pop_layer();
+    c.pop_clip();
     c.icon(
         crate::icons::CHEVRON_DOWN,
         b.x + b.w - pad - chevron,

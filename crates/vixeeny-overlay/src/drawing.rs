@@ -95,6 +95,8 @@ pub struct Drawing {
     result: ID2D1Bitmap1,
     /// Where something is drawn (live).
     mask: Option<ID2D1Bitmap1>,
+    /// Pointer of the `layers` `Rc` that `mask` was built for, so live screen feeds skip rebuilding it.
+    mask_layers: Option<usize>,
     /// The result copied aside, for the effects, and a bitmap to draw a highlight in.
     spare: Option<ID2D1Bitmap1>,
     scratch: Option<ID2D1Bitmap1>,
@@ -260,6 +262,7 @@ impl Drawing {
             feeds: 0,
             result: target(gfx, w, h)?,
             mask: None,
+            mask_layers: None,
             spare: None,
             scratch: None,
             letters: Vec::new(),
@@ -348,13 +351,13 @@ impl Drawing {
                 local
             }
         };
-        self.compose(gfx, &local, live)?;
+        self.compose(gfx, &local, live, std::rc::Rc::as_ptr(layers) as usize)?;
         self.made = Some(made);
         self.version = next_version();
         Ok(())
     }
 
-    fn compose(&mut self, gfx: &Gfx, layers: &[Annotation], live: bool) -> Result<()> {
+    fn compose(&mut self, gfx: &Gfx, layers: &[Annotation], live: bool, layers_key: usize) -> Result<()> {
         let (_, _, w, h) = self.area;
         let dc = &gfx.dc;
         let uses_below = layers
@@ -417,8 +420,17 @@ impl Drawing {
             let (Some(spare), result) = (&self.spare, &self.result) else {
                 continue;
             };
-            // SAFETY: both bitmaps have the area's size and format; neither is a target now.
-            unsafe { spare.CopyFromBitmap(None, result, None)? };
+            // Copy only the effect's bounding rect instead of the entire 4K bitmap.
+            let src_rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
+                left: (r.left.floor().max(0.0) as u32).min(w),
+                top: (r.top.floor().max(0.0) as u32).min(h),
+                right: (r.right.ceil().max(0.0) as u32).min(w),
+                bottom: (r.bottom.ceil().max(0.0) as u32).min(h),
+            };
+            let dest_pt =
+                windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2U { x: src_rect.left, y: src_rect.top };
+            // SAFETY: both bitmaps have the area's size and format; `src_rect` is clamped inside `(w, h)`.
+            unsafe { spare.CopyFromBitmap(Some(&dest_pt), result, Some(&src_rect))? };
             let copy: ID2D1Image = spare.cast()?;
             if let Annotation::Highlight { .. } = a {
                 let Some(scratch) = &self.scratch else {
@@ -469,8 +481,11 @@ impl Drawing {
             })?;
         }
         self.draw_plain(dc, &mut plain)?;
-        if live {
+        if live && self.mask_layers != Some(layers_key) {
             self.make_mask(gfx, layers, w, h)?;
+            self.mask_layers = Some(layers_key);
+        } else if !live {
+            self.mask_layers = None;
         }
         Ok(())
     }

@@ -99,11 +99,16 @@ pub fn crash_dir() -> Option<PathBuf> {
 /// Expands the `{pictures}` and `{videos}` placeholders of the `[paths]` settings. Unknown placeholders are left alone;
 /// a leading `~` is not special.
 pub fn expand_user_dir(template: &str) -> Option<PathBuf> {
-    let user = UserDirs::new()?;
-    let pictures = user.picture_dir().map_or_else(|| user.home_dir().join("Pictures"), PathBuf::from);
-    let videos = user.video_dir().map_or_else(|| user.home_dir().join("Videos"), PathBuf::from);
-    let expanded =
-        template.replace("{pictures}", &pictures.to_string_lossy()).replace("{videos}", &videos.to_string_lossy());
+    static USER_DIRS: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+    let (pictures, videos) = USER_DIRS
+        .get_or_init(|| {
+            let user = UserDirs::new()?;
+            let pictures = user.picture_dir().map_or_else(|| user.home_dir().join("Pictures"), PathBuf::from);
+            let videos = user.video_dir().map_or_else(|| user.home_dir().join("Videos"), PathBuf::from);
+            Some((pictures.to_string_lossy().into_owned(), videos.to_string_lossy().into_owned()))
+        })
+        .as_ref()?;
+    let expanded = template.replace("{pictures}", pictures).replace("{videos}", videos);
     Some(PathBuf::from(expanded))
 }
 

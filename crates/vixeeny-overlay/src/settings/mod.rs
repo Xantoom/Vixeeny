@@ -26,7 +26,6 @@ use windows::Win32::Foundation::{LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
@@ -305,18 +304,6 @@ struct Inner {
     mailboxes: Vec<Mailbox>,
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if self.anim_timer_on {
-            self.anim_timer_on = false;
-            // SAFETY: balances `timeBeginPeriod(1)` if the window closes mid-animation.
-            unsafe {
-                timeEndPeriod(1);
-            }
-        }
-    }
-}
-
 impl Inner {
     fn lang(&self) -> Lang {
         Lang::resolve(&self.config.general.language, self.locale.as_deref())
@@ -331,18 +318,15 @@ impl Inner {
         let active = self.anim.is_active(now) || scrolling;
         if active && !self.anim_timer_on {
             self.anim_timer_on = true;
-            // SAFETY: live window of this thread; 1 ms timer resolution only while actively animating, released on
-            // idle.
+            // SAFETY: live window of this thread; ~60 Hz timer only while actively animating, stopped on idle.
             unsafe {
-                timeBeginPeriod(1);
-                SetTimer(Some(self.popup.hwnd), ANIM_TIMER_ID, 4, None);
+                SetTimer(Some(self.popup.hwnd), ANIM_TIMER_ID, 16, None);
             }
         } else if !active && self.anim_timer_on {
             self.anim_timer_on = false;
-            // SAFETY: matches `timeBeginPeriod(1)` and `SetTimer` above.
+            // SAFETY: matches `SetTimer` above.
             unsafe {
                 let _ = KillTimer(Some(self.popup.hwnd), ANIM_TIMER_ID);
-                timeEndPeriod(1);
             }
         }
     }

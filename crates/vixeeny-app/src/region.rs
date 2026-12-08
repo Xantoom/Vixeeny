@@ -162,7 +162,7 @@ pub fn output_command(
             let desktop = vixeeny_platform::virtual_bounds(snapshot.monitors.iter().map(|m| &m.rect))?;
             let at = (desktop.x + zone.x.round() as i32, desktop.y + zone.y.round() as i32);
             vixeeny_overlay::step_aside();
-            Some(match pin(&img, at) {
+            Some(match pin(img, at) {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::error!("pin failed: {e:#}");
@@ -177,7 +177,7 @@ pub fn output_command(
 
 /// Shows `img` pinned at `at` in a process of its own (`--pin`), which outlives the editor. The pixels go through its
 /// standard input: nothing is written to the disk.
-fn pin(img: &RgbaImage, at: (i32, i32)) -> anyhow::Result<()> {
+fn pin(img: RgbaImage, at: (i32, i32)) -> anyhow::Result<()> {
     use std::io::Write as _;
     vixeeny_platform::allow_foreground_handoff();
     let mut child = std::process::Command::new(std::env::current_exe()?)
@@ -187,7 +187,7 @@ fn pin(img: &RgbaImage, at: (i32, i32)) -> anyhow::Result<()> {
         .spawn()
         .context("cannot start the pinned picture")?;
     let mut input = child.stdin.take().context("no pipe to the pinned picture")?;
-    let bgra = to_bgra(img.clone());
+    let bgra = to_bgra(img);
     input.write_all(&bgra).context("the pinned picture did not take its pixels")?;
     Ok(())
 }

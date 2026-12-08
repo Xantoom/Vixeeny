@@ -244,7 +244,13 @@ impl ScrollPanel {
             let mut s = st.borrow_mut();
             match mail {
                 Mail::Preview { width, height, rgba, status, caution } => {
-                    if let Ok(bmp) = s.gfx.rgba_bitmap(width, height, &rgba) {
+                    let reused = match &s.preview {
+                        Some((bmp, pw, ph)) if *pw == width && *ph == height => {
+                            Gfx::update_rgba(bmp, width, height, &rgba).is_ok()
+                        }
+                        _ => false,
+                    };
+                    if !reused && let Ok(bmp) = s.gfx.opaque_rgba_bitmap(width, height, &rgba) {
                         s.preview = Some((bmp, width, height));
                     }
                     s.status = status;
