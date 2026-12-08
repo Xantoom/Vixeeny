@@ -131,27 +131,15 @@ fn decode_png_pq(bytes: &[u8]) -> Result<Option<Decoded>, ImageError> {
 }
 
 fn decode_jxl(bytes: &[u8]) -> Result<Decoded, ImageError> {
-    use jxl_oxide::{EnumColourEncoding, JxlImage, Moxcms, RenderingIntent};
-    let mut image = JxlImage::builder().read(Cursor::new(bytes)).map_err(bad)?;
-    check_size(u64::from(image.width()), u64::from(image.height()))?;
-    image.set_cms(Moxcms);
-    image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
-    let render = image.render_frame(0).map_err(bad)?;
-    let fb = render.image_all_channels();
-    let (w, h, channels) = (fb.width(), fb.height(), fb.channels());
-    let quantise = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for px in fb.buf().chunks_exact(channels) {
-        match channels {
-            1 => rgba.extend_from_slice(&[quantise(px[0]), quantise(px[0]), quantise(px[0]), 255]),
-            2 => rgba.extend_from_slice(&[quantise(px[0]), quantise(px[0]), quantise(px[0]), quantise(px[1])]),
-            3 => rgba.extend_from_slice(&[quantise(px[0]), quantise(px[1]), quantise(px[2]), 255]),
-            4 => rgba.extend_from_slice(&[quantise(px[0]), quantise(px[1]), quantise(px[2]), quantise(px[3])]),
-            _ => return Err(bad("unsupported JPEG XL colour model")),
-        }
+    #[cfg(feature = "native-codecs")]
+    {
+        crate::jxl::decode(bytes)
     }
-    // jxl-oxide has converted to sRGB and applied the orientation.
-    Ok(finish(w as u32, h as u32, rgba, None))
+    #[cfg(not(feature = "native-codecs"))]
+    {
+        let _ = bytes;
+        Err(bad("JPEG XL decoding needs native-codecs"))
+    }
 }
 
 fn decode_avif(bytes: &[u8]) -> Result<Decoded, ImageError> {
@@ -160,7 +148,7 @@ fn decode_avif(bytes: &[u8]) -> Result<Decoded, ImageError> {
 }
 
 /// Profile → sRGB, then alpha flattened on white, then BGRA.
-fn finish(width: u32, height: u32, mut rgba: Vec<u8>, profile: Option<&[u8]>) -> Decoded {
+pub(crate) fn finish(width: u32, height: u32, mut rgba: Vec<u8>, profile: Option<&[u8]>) -> Decoded {
     if let Some(profile) = profile {
         convert_to_srgb(&mut rgba, profile);
     }

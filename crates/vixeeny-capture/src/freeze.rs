@@ -85,6 +85,7 @@ impl Gpu {
         };
         let veil = Veil::new(&device)?;
         register_class()?;
+        crate::trim(&device);
         Ok(Self { device, context, winrt, factory, adapter, veil })
     }
 }

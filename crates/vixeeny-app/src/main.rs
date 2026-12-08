@@ -93,6 +93,7 @@ fn perform(action: ActionId, config: &Config, frozen: Option<ipc::Frozen>) {
             }
         }
         ActionId::CaptureScrolling => {
+            init_look(config);
             if let Err(e) = region::run(config, region::Mode::Scroll, frozen) {
                 tracing::error!("scrolling capture failed: {e:#}");
                 let text = toast::failure_text(&e, lang(&config.general.language));
@@ -823,7 +824,6 @@ fn run() -> anyhow::Result<()> {
         tracing::warn!("{e}");
     }
     let mut config = Config::current();
-    init_look(&config);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         // The probe child: prints TOML on stdout (see `vixeeny_encode::probe::run_child`).
@@ -836,7 +836,10 @@ fn run() -> anyhow::Result<()> {
         // The recording widget, a process of its own (see `widget`).
         Some("--widget") => return widget::run_child(&config, &args[1..]),
         // The settings window, a process of its own (see `settings`).
-        Some("--settings") => return settings::run_child(config, &args[1..]),
+        Some("--settings") => {
+            init_look(&config);
+            return settings::run_child(config, &args[1..]);
+        }
         // A notification card (see `toast`).
         Some("--toast") => return toast::run_child(&args[1..]),
         Some("--toast-host") => return toast::run_host(),
@@ -849,7 +852,10 @@ fn run() -> anyhow::Result<()> {
         // The daily update check, and the installation (see `update`).
         Some("--update") => return update::run_child(&args[1..]),
         // What changed, at the first start after an update (see `whats_new`).
-        Some("--whats-new") => return whats_new::run_child(&config),
+        Some("--whats-new") => {
+            init_look(&config);
+            return whats_new::run_child(&config);
+        }
         // The administrator's rights (see `admin`).
         Some("--admin") => return admin::run_child(&args[1..]),
         Some("--system-info") => {

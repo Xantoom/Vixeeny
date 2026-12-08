@@ -167,3 +167,156 @@ fn write(samples: &Samples<'_>, colour: &ffi::JxlColorEncoding, settings: &JxlSe
         Ok(out)
     }
 }
+
+struct Decoder(*mut ffi::JxlDecoder);
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: created by `JxlDecoderCreate`, destroyed once.
+        unsafe { ffi::JxlDecoderDestroy(self.0) };
+    }
+}
+
+fn check_dec(status: ffi::JxlDecoderStatus, what: &str) -> Result<(), ImageError> {
+    if status == ffi::JxlDecoderStatus_JXL_DEC_SUCCESS {
+        Ok(())
+    } else {
+        Err(ImageError::Decode(format!("jxl {what} (status {status})")))
+    }
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
+    // SAFETY: libjxl objects are created and destroyed through RAII wrappers; `bytes` outlives the decoder input, and
+    // output buffers are sized from `JxlDecoderImageOutBufferSize` before being passed to libjxl.
+    unsafe {
+        let runner = Runner(ffi::JxlThreadParallelRunnerCreate(
+            ptr::null(),
+            ffi::JxlThreadParallelRunnerDefaultNumWorkerThreads(),
+        ));
+        let dec = Decoder(ffi::JxlDecoderCreate(ptr::null()));
+        if dec.0.is_null() || runner.0.is_null() {
+            return Err(ImageError::Decode("jxl: out of memory".into()));
+        }
+        check_dec(
+            ffi::JxlDecoderSetParallelRunner(dec.0, Some(ffi::JxlThreadParallelRunner), runner.0),
+            "parallel runner",
+        )?;
+        let events = ffi::JxlDecoderStatus_JXL_DEC_BASIC_INFO
+            | ffi::JxlDecoderStatus_JXL_DEC_COLOR_ENCODING
+            | ffi::JxlDecoderStatus_JXL_DEC_FULL_IMAGE;
+        check_dec(ffi::JxlDecoderSubscribeEvents(dec.0, events), "subscribe")?;
+        check_dec(ffi::JxlDecoderSetInput(dec.0, bytes.as_ptr(), bytes.len()), "set input")?;
+        ffi::JxlDecoderCloseInput(dec.0);
+
+        let mut info = ffi::JxlBasicInfo::default();
+        let mut is_pq = false;
+        let mut icc: Option<Vec<u8>> = None;
+        let mut rgba8: Vec<u8> = Vec::new();
+        let mut rgb_f32: Vec<f32> = Vec::new();
+
+        loop {
+            let status = ffi::JxlDecoderProcessInput(dec.0);
+            if status == ffi::JxlDecoderStatus_JXL_DEC_BASIC_INFO {
+                check_dec(ffi::JxlDecoderGetBasicInfo(dec.0, &raw mut info), "basic info")?;
+                crate::decode::check_size(u64::from(info.xsize), u64::from(info.ysize))?;
+            } else if status == ffi::JxlDecoderStatus_JXL_DEC_COLOR_ENCODING {
+                let mut enc = ffi::JxlColorEncoding::default();
+                let got_enc = ffi::JxlDecoderGetColorAsEncodedProfile(
+                    dec.0,
+                    ffi::JxlColorProfileTarget_JXL_COLOR_PROFILE_TARGET_DATA,
+                    &raw mut enc,
+                );
+                if got_enc == ffi::JxlDecoderStatus_JXL_DEC_SUCCESS
+                    && enc.primaries == ffi::JxlPrimaries_JXL_PRIMARIES_2100
+                    && enc.transfer_function == ffi::JxlTransferFunction_JXL_TRANSFER_FUNCTION_PQ
+                {
+                    is_pq = true;
+                } else {
+                    let mut size = 0usize;
+                    let s = ffi::JxlDecoderGetICCProfileSize(
+                        dec.0,
+                        ffi::JxlColorProfileTarget_JXL_COLOR_PROFILE_TARGET_DATA,
+                        &raw mut size,
+                    );
+                    if s == ffi::JxlDecoderStatus_JXL_DEC_SUCCESS && size > 0 {
+                        let mut profile = vec![0u8; size];
+                        if ffi::JxlDecoderGetColorAsICCProfile(
+                            dec.0,
+                            ffi::JxlColorProfileTarget_JXL_COLOR_PROFILE_TARGET_DATA,
+                            profile.as_mut_ptr(),
+                            size,
+                        ) == ffi::JxlDecoderStatus_JXL_DEC_SUCCESS
+                        {
+                            icc = Some(profile);
+                        }
+                    }
+                }
+            } else if status == ffi::JxlDecoderStatus_JXL_DEC_NEED_IMAGE_OUT_BUFFER {
+                if is_pq {
+                    let format = ffi::JxlPixelFormat {
+                        num_channels: 3,
+                        data_type: ffi::JxlDataType_JXL_TYPE_FLOAT,
+                        endianness: ffi::JxlEndianness_JXL_NATIVE_ENDIAN,
+                        align: 0,
+                    };
+                    let mut size = 0usize;
+                    check_dec(
+                        ffi::JxlDecoderImageOutBufferSize(dec.0, &raw const format, &raw mut size),
+                        "buffer size",
+                    )?;
+                    rgb_f32.resize(size / size_of::<f32>(), 0.0);
+                    check_dec(
+                        ffi::JxlDecoderSetImageOutBuffer(
+                            dec.0,
+                            &raw const format,
+                            rgb_f32.as_mut_ptr().cast::<c_void>(),
+                            rgb_f32.len() * size_of::<f32>(),
+                        ),
+                        "set out buffer",
+                    )?;
+                } else {
+                    let format = ffi::JxlPixelFormat {
+                        num_channels: 4,
+                        data_type: ffi::JxlDataType_JXL_TYPE_UINT8,
+                        endianness: ffi::JxlEndianness_JXL_NATIVE_ENDIAN,
+                        align: 0,
+                    };
+                    let mut size = 0usize;
+                    check_dec(
+                        ffi::JxlDecoderImageOutBufferSize(dec.0, &raw const format, &raw mut size),
+                        "buffer size",
+                    )?;
+                    rgba8.resize(size, 0);
+                    check_dec(
+                        ffi::JxlDecoderSetImageOutBuffer(
+                            dec.0,
+                            &raw const format,
+                            rgba8.as_mut_ptr().cast::<c_void>(),
+                            rgba8.len(),
+                        ),
+                        "set out buffer",
+                    )?;
+                }
+            } else if status == ffi::JxlDecoderStatus_JXL_DEC_FULL_IMAGE
+                || status == ffi::JxlDecoderStatus_JXL_DEC_SUCCESS
+            {
+                break;
+            } else {
+                return Err(ImageError::Decode(format!("jxl decode failed (status {status})")));
+            }
+        }
+
+        if info.xsize == 0 || info.ysize == 0 {
+            return Err(ImageError::Decode("jxl: empty image".into()));
+        }
+        if is_pq {
+            let signal: Vec<[f32; 3]> = rgb_f32.as_chunks::<3>().0.to_vec();
+            Ok(crate::Decoded {
+                width: info.xsize,
+                height: info.ysize,
+                bgra: crate::hdr::pq_to_sdr(info.xsize, info.ysize, &signal),
+            })
+        } else {
+            Ok(crate::decode::finish(info.xsize, info.ysize, rgba8, icc.as_deref()))
+        }
+    }
+}
