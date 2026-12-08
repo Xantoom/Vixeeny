@@ -324,21 +324,26 @@ fn paint_caption_buttons(
         let bx = wf - (3 - i) as f32 * bw;
         let b = Box2::new(bx, 0.0, bw, bh);
         let st = ctrl_state(&target, inp.hover, inp.pressed, true);
-        let h_val =
-            anim.target(&format!("cap:{i}"), if st == ControlState::Idle { 0.0 } else { 1.0 }, 100, Ease::Out, inp.now);
+        let h_val = anim.target(
+            &format!("cap:{i}"),
+            if matches!(st, ControlState::Hover | ControlState::Pressed) { 1.0 } else { 0.0 },
+            100,
+            Ease::Out,
+            inp.now,
+        );
         if h_val > 0.01 {
             let bg = if danger {
                 let base =
-                    if st == ControlState::Pressed { Rgba::hex(0xa82418, 255) } else { Rgba::hex(0xc42b1c, 255) };
-                base.with_alpha(h_val)
+                    if st == ControlState::Pressed { Rgba::hex(0xc42b1c, 0xcc) } else { Rgba::hex(0xc42b1c, 255) };
+                base.with_alpha(base.0[3] * h_val)
             } else {
                 let base = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
                 base.with_alpha(base.0[3] * h_val)
             };
             c.fill_rect(b.d2d(), bg)?;
         }
-        let fg = if danger && h_val > 0.5 { Rgba::hex(0xffffff, 255) } else { lerp_rgba(t.text_2, t.text, h_val) };
-        let isz = (11.0 * u).round();
+        let fg = if danger { lerp_rgba(t.text, Rgba::hex(0xffffff, 255), h_val) } else { t.text };
+        let isz = (14.0 * u).round();
         c.icon(icon, b.x + (b.w - isz) * 0.5, b.y + (b.h - isz) * 0.5, isz, fg)?;
         hits.push(Hit { rect: b, target, slider_range: None });
     }

@@ -24,17 +24,18 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IsZoomed, KillTimer, MINMAXINFO, PostQuitMessage, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    IsZoomed, KillTimer, MINMAXINFO, NCCALCSIZE_PARAMS, PostQuitMessage, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
+    ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::Result;
 
@@ -1345,6 +1346,25 @@ impl SettingsPanel {
             s.popup.on_message(move |msg, wparam, lparam| {
                 if msg == WM_NCCALCSIZE && wparam.0 != 0 {
                     // Remove the default non-client title bar while keeping Windows 11 rounded corners and Snap Assist.
+                    // When maximized, inset by the invisible frame thickness so caption buttons stay fully on screen.
+                    if let Ok(s) = st.try_borrow() {
+                        // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
+                        unsafe {
+                            if IsZoomed(s.popup.hwnd).as_bool() {
+                                let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+                                if !params.is_null() {
+                                    let dpi = GetDpiForWindow(s.popup.hwnd).max(96);
+                                    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                                    let fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad;
+                                    let fy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
+                                    (*params).rgrc[0].left += fx;
+                                    (*params).rgrc[0].top += fy;
+                                    (*params).rgrc[0].right -= fx;
+                                    (*params).rgrc[0].bottom -= fy;
+                                }
+                            }
+                        }
+                    }
                     return Some(LRESULT(0));
                 }
                 let Ok(mut s) = st.try_borrow_mut() else {
@@ -1374,6 +1394,12 @@ impl SettingsPanel {
                         let _ = unsafe { ScreenToClient(s.popup.hwnd, &mut pt) };
                         let (x, y) = (pt.x as f32, pt.y as f32);
                         let (wf, hf) = (w as f32, h as f32);
+                        let cap_w = (3.0 * 46.0 * u).round();
+                        let cap_h = (36.0 * u).round();
+                        // Keep the 3 caption buttons fully clickable all the way to the top/right window edge.
+                        if y >= 0.0 && y < cap_h && x >= wf - cap_w && x <= wf {
+                            return Some(LRESULT(HTCLIENT as isize));
+                        }
                         // SAFETY: plain query.
                         let zoomed = unsafe { IsZoomed(s.popup.hwnd).as_bool() };
                         if !zoomed {
@@ -1398,7 +1424,6 @@ impl SettingsPanel {
                             }
                         }
                         // Top 44px drag strip (excluding the 3×46px caption buttons on the right).
-                        let cap_w = (3.0 * 46.0 * u).round();
                         if y < (44.0 * u).round() && x < wf - cap_w && s.confirming == 0 && s.flyout.is_none() {
                             return Some(LRESULT(HTCAPTION as isize));
                         }
@@ -1512,7 +1537,10 @@ impl SettingsPanel {
                         if hit_code != HTCLIENT {
                             return None;
                         }
-                        let p = if s.hover.is_some() { Pointer::Hand } else { Pointer::Arrow };
+                        let p = match s.hover {
+                            Some(Target::CapMin | Target::CapMax | Target::CapClose) | None => Pointer::Arrow,
+                            Some(_) => Pointer::Hand,
+                        };
                         popup::set_pointer(p);
                         Some(LRESULT(1))
                     }
