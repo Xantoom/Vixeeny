@@ -187,11 +187,12 @@ fn pin(img: &RgbaImage, at: (i32, i32)) -> anyhow::Result<()> {
         .spawn()
         .context("cannot start the pinned picture")?;
     let mut input = child.stdin.take().context("no pipe to the pinned picture")?;
-    input.write_all(&img.data).context("the pinned picture did not take its pixels")?;
+    let bgra = to_bgra(img.clone());
+    input.write_all(&bgra).context("the pinned picture did not take its pixels")?;
     Ok(())
 }
 
-/// `--pin <x> <y> <width> <height>`, the RGBA pixels on the standard input: the picture pinned over the windows until
+/// `--pin <x> <y> <width> <height>`, the BGRA pixels on the standard input: the picture pinned over the windows until
 /// it is closed.
 pub fn run_pin(config: &Config, args: &[String]) -> anyhow::Result<()> {
     use std::io::Read as _;
@@ -202,7 +203,7 @@ pub fn run_pin(config: &Config, args: &[String]) -> anyhow::Result<()> {
     let (width, height) = (u32::try_from(number(2)?)?, u32::try_from(number(3)?)?);
     let mut data = vec![0; width as usize * height as usize * 4];
     std::io::stdin().lock().read_exact(&mut data).context("reading the pixels")?;
-    let img = RgbaImage::new(width, height, data).context("unexpected image size")?;
+    let img = RgbaImage::new_bgra(width, height, data).context("unexpected image size")?;
     vixeeny_platform::ensure_dpi_aware();
     let lang = crate::lang(&config.general.language);
     let menu = vixeeny_overlay::pin::Menu {
@@ -211,7 +212,7 @@ pub fn run_pin(config: &Config, args: &[String]) -> anyhow::Result<()> {
     };
     // Copied as a zone capture is.
     let settings = config.image.for_action(ActionId::CaptureRegion);
-    let bgra: Vec<u8> = img.data.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [b, g, r, a]).collect();
+    let bgra = img.data.clone();
     let (w, h) = (img.width, img.height);
     let copy = move || {
         let image = Bgra::new(w, h, w as usize * 4, &bgra);
