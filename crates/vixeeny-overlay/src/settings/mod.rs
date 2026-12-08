@@ -254,6 +254,10 @@ struct Inner {
     max_scroll: f32,
     hits: Vec<Hit>,
     flyout_hits: Vec<Hit>,
+    tip_zones: Vec<(Box2, String)>,
+    active_tip: Option<String>,
+    sb_track: Box2,
+    sb_hover: bool,
     hover: Option<Target>,
     pressed: Option<Target>,
     pointer: (f32, f32),
@@ -493,6 +497,8 @@ impl Inner {
         if let Some(out) = out {
             self.hits = out.hits;
             self.flyout_hits = out.flyout_hits;
+            self.tip_zones = out.tip_zones;
+            self.sb_track = out.sb_track;
             self.max_scroll = (out.content_h - out.view_h).max(0.0);
             self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
@@ -500,6 +506,13 @@ impl Inner {
         self.sync_anim_timer(now);
         // SAFETY: live DirectComposition device.
         unsafe { self.gfx.dcomp.Commit() }
+    }
+
+    fn tip_at(&self, x: f32, y: f32) -> Option<String> {
+        if self.confirming != 0 || self.flyout.is_some() {
+            return None;
+        }
+        self.tip_zones.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t.clone())
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Target> {
@@ -1066,6 +1079,10 @@ impl SettingsPanel {
             max_scroll: 0.0,
             hits: Vec::new(),
             flyout_hits: Vec::new(),
+            tip_zones: Vec::new(),
+            active_tip: None,
+            sb_track: Box2::default(),
+            sb_hover: false,
             hover: None,
             pressed: None,
             pointer: (-1.0, -1.0),
@@ -1422,16 +1439,23 @@ impl SettingsPanel {
                             return Some(LRESULT(0));
                         }
                         let hit = s.hit_at(x, y);
-                        if s.hover != hit {
+                        let tip = s.tip_at(x, y);
+                        let sb_hov = s.sb_track.contains(x, y);
+                        if s.hover != hit || s.active_tip != tip || s.sb_hover != sb_hov {
                             s.hover = hit;
+                            s.active_tip = tip;
+                            s.sb_hover = sb_hov;
+                            let _ = s.paint();
                         }
-                        let _ = s.paint();
                         Some(LRESULT(0))
                     }
                     WM_MOUSELEAVE => {
                         s.pointer = (-1.0, -1.0);
-                        if s.hover.is_some() && s.dragging_slider.is_none() {
+                        let changed = s.hover.is_some() || s.active_tip.is_some() || s.sb_hover;
+                        if changed && s.dragging_slider.is_none() {
                             s.hover = None;
+                            s.active_tip = None;
+                            s.sb_hover = false;
                             let _ = s.paint();
                         }
                         Some(LRESULT(0))

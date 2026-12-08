@@ -122,10 +122,12 @@ pub(super) struct PaintInput<'a> {
     pub now: Instant,
 }
 
-/// Output of a frame paint: hit targets and content height for scrolling.
+/// Output of a frame paint: hit targets, tooltip zones, scrollbar rect and content height for scrolling.
 pub(super) struct PaintOutput {
     pub hits: Vec<Hit>,
     pub flyout_hits: Vec<Hit>,
+    pub tip_zones: Vec<(Box2, String)>,
+    pub sb_track: Box2,
     pub content_h: f32,
     pub view_h: f32,
 }
@@ -163,6 +165,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
     let hf = inp.h as f32;
     let mut hits = Vec::with_capacity(80);
     let mut flyout_hits = Vec::new();
+    let mut tip_zones: Vec<(Box2, String)> = Vec::new();
     let mut tooltip: Option<(Box2, String)> = None;
 
     // Window background (Mica veil or opaque).
@@ -215,8 +218,10 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         c.icon(crate::icons::ARROW_RESET, rb.x + 8.0 * u, rb.y + 8.0 * u, 16.0 * u, fg)?;
         if inp.page_changed {
             hits.push(Hit { rect: rb, target: rt, slider_range: None });
+            let tip = tr(Key::UiReset, inp.lang).to_owned();
+            tip_zones.push((rb, tip.clone()));
             if rb.contains(inp.pointer.0, inp.pointer.1) {
-                tooltip = Some((rb, tr(Key::UiReset, inp.lang).to_owned()));
+                tooltip = Some((rb, tip));
             }
         }
     }
@@ -246,19 +251,19 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
             Section::Updates => {
                 y = paint_update_card(c, inp, anim, col_x, y, col_w, &mut hits)?;
                 y += 20.0 * u;
-                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tooltip)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tip_zones)?;
                 if !inp.update.notes.is_empty() {
                     y += 20.0 * u;
                     y = paint_notes_fold(c, inp, anim, col_x, y, col_w, &mut hits)?;
                 }
             }
             Section::General => {
-                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tooltip)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tip_zones)?;
                 y += 28.0 * u;
                 y = paint_reset_all_card(c, inp, col_x, y, col_w, &mut hits)?;
             }
             _ => {
-                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tooltip)?;
+                y = paint_rows(c, inp, anim, (col_x, y, col_w), &mut hits, &mut tip_zones)?;
             }
         }
     }
@@ -280,7 +285,15 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         paint_confirm_modal(c, inp, anim, wf, hf, &mut flyout_hits)?;
     }
 
-    // Floating tooltip (`TipLayer`) above everything.
+    // Pick hovered tooltip from recorded zones (`TipLayer`) above everything.
+    if tooltip.is_none() {
+        for (zone, text) in tip_zones.iter().rev() {
+            if zone.contains(inp.pointer.0, inp.pointer.1) {
+                tooltip = Some((*zone, text.clone()));
+                break;
+            }
+        }
+    }
     if inp.flyout.is_none()
         && inp.confirming == 0
         && let Some((anchor, text)) = tooltip
@@ -288,7 +301,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         paint_tooltip(c, t, u, anchor, &text, wf, hf)?;
     }
 
-    Ok(PaintOutput { hits, flyout_hits, content_h, view_h })
+    Ok(PaintOutput { hits, flyout_hits, tip_zones, sb_track, content_h, view_h })
 }
 
 fn paint_caption_buttons(
@@ -639,7 +652,7 @@ fn paint_rows(
     anim: &mut Animator,
     (x, mut y, w): (f32, f32, f32),
     hits: &mut Vec<Hit>,
-    tooltip: &mut Option<(Box2, String)>,
+    tip_zones: &mut Vec<(Box2, String)>,
 ) -> Result<f32> {
     let u = inp.u;
     let t = &inp.t;
@@ -696,7 +709,7 @@ fn paint_rows(
             if clipping {
                 c.push_round_clip(rect(x, ry, w, *rh), 0.0)?;
             }
-            paint_row(c, inp, anim, row, (Box2::new(x, ry, w, natural), nested_next), hits, tooltip)?;
+            paint_row(c, inp, anim, row, (Box2::new(x, ry, w, natural), nested_next), hits, tip_zones)?;
             if clipping {
                 c.pop_layer();
             }
@@ -725,7 +738,7 @@ fn paint_row(
     row: &Row,
     (b, nested_next): (Box2, bool),
     hits: &mut Vec<Hit>,
-    tooltip: &mut Option<(Box2, String)>,
+    tip_zones: &mut Vec<(Box2, String)>,
 ) -> Result<()> {
     let u = inp.u;
     let t = &inp.t;
@@ -754,32 +767,42 @@ fn paint_row(
 
     let label_x = b.x + pad + indent;
     let preview_w = if row.preview.is_empty() { 0.0 } else { 44.0 * u };
-    let warn_w = if row.warning.is_empty() { 0.0 } else { 22.0 * u };
+    let badges_w =
+        (if row.info.is_empty() { 0.0 } else { 22.0 * u }) + (if row.warning.is_empty() { 0.0 } else { 22.0 * u });
     let label_w = (b.w - 2.0 * pad - indent - val_w - preview_w - 16.0 * u).max(80.0);
     let has_sub = !row.detail.is_empty();
     let label_y = if has_sub { b.y + 11.0 * u } else { b.y };
     let label_h = if has_sub { 20.0 * u } else { b.h };
     let label_box = Box2::new(label_x, b.y + 4.0 * u, label_w, b.h - 8.0 * u);
     c.push_round_clip(label_box.d2d(), 2.0)?;
-    c.text(&row.label, rect(label_x, label_y, (label_w - warn_w).max(40.0), label_h), 14.0 * u, fg, Align::Leading)?;
+    c.text(&row.label, rect(label_x, label_y, (label_w - badges_w).max(40.0), label_h), 14.0 * u, fg, Align::Leading)?;
     if has_sub {
         c.text(&row.detail, rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
     }
     c.pop_layer();
 
-    // Warning `InfoTip` icon right beside the title (tooltip on hover).
-    if !row.warning.is_empty() {
+    // `InfoTip` badges right beside the title: circled "i" for `row.info`, warning sign for `row.warning`.
+    if !row.info.is_empty() || !row.warning.is_empty() {
         let (tw, _) = c.gfx.measure(&row.label, 14.0 * u, Font::Ui)?;
-        let wx = label_x + tw.min((label_w - warn_w).max(40.0)) + 6.0 * u;
-        let wsz = (16.0 * u).round();
-        let wy = label_y + (label_h - wsz) * 0.5;
-        let wb = Box2::new(wx, wy, wsz, wsz);
-        c.icon(crate::icons::WARNING, wb.x, wb.y, wsz, t.warning)?;
-        if wb.inset(-3.0 * u, -3.0 * u).contains(inp.pointer.0, inp.pointer.1) {
-            *tooltip = Some((wb, row.warning.clone()));
+        let mut bx = label_x + tw.min((label_w - badges_w).max(40.0)) + 6.0 * u;
+        let sz = (16.0 * u).round();
+        let by = label_y + (label_h - sz) * 0.5;
+        if !row.info.is_empty() {
+            let ib = Box2::new(bx, by, sz, sz);
+            let hover_zone = ib.inset(-4.0 * u, -4.0 * u);
+            let hovered = hover_zone.contains(inp.pointer.0, inp.pointer.1);
+            let ik = anim.target(&format!("info:{}", row.id), if hovered { 1.0 } else { 0.0 }, 100, Ease::Out, inp.now);
+            let col = lerp_rgba(t.text_3, t.accent, ik);
+            c.stroke_circle(ib.x + sz * 0.5, ib.y + sz * 0.5, sz * 0.5 - 0.5, 1.0, col)?;
+            c.text_semi("i", ib.d2d(), 10.5 * u, col, Align::Centre)?;
+            tip_zones.push((hover_zone, row.info.clone()));
+            bx += sz + 6.0 * u;
         }
-    } else if !row.info.is_empty() && label_box.contains(inp.pointer.0, inp.pointer.1) {
-        *tooltip = Some((label_box, row.info.clone()));
+        if !row.warning.is_empty() {
+            let wb = Box2::new(bx, by, sz, sz);
+            c.icon(crate::icons::WARNING, wb.x, wb.y, sz, t.warning)?;
+            tip_zones.push((wb.inset(-4.0 * u, -4.0 * u), row.warning.clone()));
+        }
     }
 
     let val_x = b.x + b.w - pad - val_w;
@@ -1193,9 +1216,7 @@ fn paint_row(
         }
         c.icon(crate::icons::EYE, pb.x + 8.0 * u, pb.y + 8.0 * u, 16.0 * u, t.text_2)?;
         hits.push(Hit { rect: pb, target, slider_range: None });
-        if pb.contains(inp.pointer.0, inp.pointer.1) {
-            *tooltip = Some((pb, tr(Key::SetPreview, inp.lang).to_owned()));
-        }
+        tip_zones.push((pb, tr(Key::SetPreview, inp.lang).to_owned()));
     }
     Ok(())
 }

@@ -499,7 +499,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         &config_changed,
     );
     let writer = Rc::clone(&file);
-    let shown_look = std::cell::Cell::new(look);
+    let shown_theme = RefCell::new(panel.config().general.theme);
     let panel_ref = Rc::clone(&panel);
     panel.on_change(move |config| {
         *pending.borrow_mut() = Some(config.clone());
@@ -509,9 +509,9 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                 writer.borrow_mut().write(&config);
             }
         });
-        let look = look_of(config);
-        if shown_look.replace(look) != look {
-            panel_ref.apply_look(look);
+        if *shown_theme.borrow() != config.general.theme {
+            *shown_theme.borrow_mut() = config.general.theme.clone();
+            panel_ref.apply_look(look_of(config));
         }
     });
     panel.on_browse(|current| {

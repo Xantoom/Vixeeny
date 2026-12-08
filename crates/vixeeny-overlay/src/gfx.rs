@@ -94,6 +94,7 @@ pub struct Gfx {
     dwrite: IDWriteFactory,
     inter: Option<IDWriteFontCollection>,
     icons: RefCell<HashMap<usize, Option<ID2D1PathGeometry>>>,
+    formats: RefCell<HashMap<(u8, u32, u32), windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>>,
 }
 
 pub(crate) fn d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
@@ -241,7 +242,7 @@ impl Gfx {
             (factory, d2d, dc, dcomp, dwrite)
         };
         let inter = inter_collection(&dwrite).map_err(|e| tracing::warn!("the Inter font is not available: {e}")).ok();
-        Ok(Self { d3d, factory, d2d, dc, dcomp, dwrite, inter, icons: RefCell::default() })
+        Ok(Self { d3d, factory, d2d, dc, dcomp, dwrite, inter, icons: RefCell::default(), formats: RefCell::default() })
     }
 
     /// A transparent surface of `w`×`h` pixels for drawn content.
@@ -375,22 +376,29 @@ impl Gfx {
         font: Font,
         weight: DWRITE_FONT_WEIGHT,
     ) -> Result<windows::Win32::Graphics::DirectWrite::IDWriteTextFormat> {
+        let clamped = size.max(1.0);
+        let key = (font as u8, weight.0 as u32, clamped.to_bits());
+        if let Some(cached) = self.formats.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
         let (family, collection) = match (font, &self.inter) {
             (Font::Inter, Some(c)) => (INTER_FAMILY, Some(c)),
             _ => (UI_FONT, None),
         };
         // SAFETY: plain creation call; the strings outlive it.
-        unsafe {
+        let fmt = unsafe {
             self.dwrite.CreateTextFormat(
                 &HSTRING::from(family),
                 collection,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                size.max(1.0),
+                clamped,
                 w!("en-us"),
-            )
-        }
+            )?
+        };
+        self.formats.borrow_mut().insert(key, fmt.clone());
+        Ok(fmt)
     }
 
     /// `text` laid out on one line at `size` pixels.
