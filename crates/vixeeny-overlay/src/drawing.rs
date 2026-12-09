@@ -449,7 +449,7 @@ impl Drawing {
                     unsafe {
                         dc.DrawImage(
                             &out,
-                            None,
+                            Some(&v2(r.left, r.top)),
                             Some(&r),
                             D2D1_INTERPOLATION_MODE_LINEAR,
                             D2D1_COMPOSITE_MODE_SOURCE_OVER,

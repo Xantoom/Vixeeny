@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::ipc::ActionId;
 
 /// Schema version written by this build. Bump it and add a migration to [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// `MIGRATIONS[n]` upgrades a table from schema `n + 1` to `n + 2`.
 pub type Migration = fn(&mut toml::Table);
@@ -26,6 +26,7 @@ pub const MIGRATIONS: &[Migration] = &[
     v10_image_per_capture,
     v11_common_image_encoding,
     v12_more_shortcuts,
+    v13_tuned_defaults,
 ];
 
 /// 0.9 → 1.0: MP4 recordings are fragmented (a recording cut short still plays), and the cursor is left out of videos
@@ -296,6 +297,51 @@ const MORE_SHORTCUTS: [(&str, &str); 6] = [
 /// The actions that started without a shortcut get one, when it is free.
 fn v12_more_shortcuts(table: &mut toml::Table) {
     give_free_shortcuts(table, &MORE_SHORTCUTS);
+}
+
+/// 1.0 RC5: values still on a former default move to the new default; user-chosen values are left untouched.
+fn v13_tuned_defaults(table: &mut toml::Table) {
+    let replace_int = |t: &mut toml::Table, key: &str, old: i64, new: i64| {
+        if t.get(key).and_then(toml::Value::as_integer) == Some(old) {
+            t.insert(key.into(), new.into());
+        }
+    };
+    let migrate_image = |profile: &mut toml::Table| {
+        if let Some(jpeg) = profile.get_mut("jpeg").and_then(toml::Value::as_table_mut) {
+            replace_int(jpeg, "quality", 90, 85);
+        }
+        if let Some(avif) = profile.get_mut("avif").and_then(toml::Value::as_table_mut) {
+            replace_int(avif, "quality", 80, 75);
+        }
+        if let Some(jxl) = profile.get_mut("jxl").and_then(toml::Value::as_table_mut) {
+            replace_int(jxl, "effort", 7, 5);
+        }
+    };
+    if let Some(image) = table.get_mut("image").and_then(toml::Value::as_table_mut) {
+        for key in std::iter::once("defaults").chain(ImageKind::ALL.into_iter().map(ImageKind::name)) {
+            if let Some(profile) = image.get_mut(key).and_then(toml::Value::as_table_mut) {
+                migrate_image(profile);
+            }
+        }
+    }
+    if let Some(audio) = table
+        .get_mut("video")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|v| v.get_mut("audio"))
+        .and_then(toml::Value::as_table_mut)
+    {
+        replace_int(audio, "bitrate_kbps", 160, 192);
+    }
+    if let Some(audio) = table
+        .get_mut("replay")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|r| r.get_mut("video"))
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|v| v.get_mut("audio"))
+        .and_then(toml::Value::as_table_mut)
+    {
+        replace_int(audio, "bitrate_kbps", 160, 192);
+    }
 }
 
 /// Each kind of screenshot keeps the image settings used before the split.
@@ -1656,6 +1702,41 @@ mod tests {
         assert!(!cfg.notifications.enabled && cfg.notifications.image_saved);
         assert!(!cfg.replay.after_enabled && cfg.replay.after_seconds == 5);
         assert_eq!(read("").notifications, Notifications::default());
+    }
+
+    #[test]
+    fn tuned_defaults_replace_only_former_defaults() {
+        // Former defaults migrate to the new ones.
+        let old_defaults = "schema_version = 13\n\
+            [image.defaults.jpeg]\nquality = 90\n\
+            [image.defaults.avif]\nquality = 80\n\
+            [image.defaults.jxl]\neffort = 7\n\
+            [image.region.jpeg]\nquality = 90\n\
+            [video.audio]\nbitrate_kbps = 160\n\
+            [replay.video.audio]\nbitrate_kbps = 160\n";
+        let cfg = Config::from_toml(old_defaults).unwrap();
+        assert_eq!(cfg.image.defaults.jpeg.quality, 85);
+        assert_eq!(cfg.image.defaults.avif.quality, 75);
+        assert_eq!(cfg.image.defaults.jxl.effort, 5);
+        assert_eq!(cfg.image.region.jpeg.quality, 85);
+        assert_eq!(cfg.video.audio.bitrate_kbps, 192);
+        assert_eq!(cfg.replay.video.audio.bitrate_kbps, 192);
+
+        // User-chosen values stay untouched.
+        let custom = "schema_version = 13\n\
+            [image.defaults.jpeg]\nquality = 95\n\
+            [image.defaults.avif]\nquality = 65\n\
+            [image.defaults.jxl]\neffort = 9\n\
+            [image.region.jpeg]\nquality = 80\n\
+            [video.audio]\nbitrate_kbps = 256\n\
+            [replay.video.audio]\nbitrate_kbps = 128\n";
+        let cfg = Config::from_toml(custom).unwrap();
+        assert_eq!(cfg.image.defaults.jpeg.quality, 95);
+        assert_eq!(cfg.image.defaults.avif.quality, 65);
+        assert_eq!(cfg.image.defaults.jxl.effort, 9);
+        assert_eq!(cfg.image.region.jpeg.quality, 80);
+        assert_eq!(cfg.video.audio.bitrate_kbps, 256);
+        assert_eq!(cfg.replay.video.audio.bitrate_kbps, 128);
     }
 
     #[test]

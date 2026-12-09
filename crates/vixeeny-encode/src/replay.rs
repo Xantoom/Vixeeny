@@ -126,7 +126,7 @@ const SEGMENT_BYTES: u64 = 32 << 20;
 const WRITE_BLOCK: usize = 1 << 20;
 
 struct SegInner {
-    file: File,
+    file: Option<File>,
     pending: Vec<u8>,
     flushed: u64,
 }
@@ -136,7 +136,8 @@ impl SegInner {
         if self.pending.is_empty() {
             return Ok(());
         }
-        write_all_at(&self.file, self.flushed, &self.pending)?;
+        let file = self.file.as_ref().ok_or_else(|| io::Error::other("replay segment closed"))?;
+        write_all_at(file, self.flushed, &self.pending)?;
         self.flushed += self.pending.len() as u64;
         self.pending.clear();
         Ok(())
@@ -149,7 +150,7 @@ struct Segment {
     path: PathBuf,
     /// Separate read handle (its own kernel file object) for lock-free positional reads of already-flushed bytes during
     /// replay saves.
-    reader: File,
+    reader: Option<File>,
     flushed: std::sync::atomic::AtomicU64,
     inner: Mutex<SegInner>,
 }
@@ -162,9 +163,9 @@ impl Segment {
         let reader = File::open(&path)?;
         Ok(Arc::new(Self {
             path,
-            reader,
+            reader: Some(reader),
             flushed: std::sync::atomic::AtomicU64::new(0),
-            inner: Mutex::new(SegInner { file, pending: Vec::new(), flushed: 0 }),
+            inner: Mutex::new(SegInner { file: Some(file), pending: Vec::new(), flushed: 0 }),
         }))
     }
 
@@ -192,8 +193,10 @@ impl Segment {
         let end = offset.checked_add(data.len() as u64).ok_or_else(|| io::Error::other("packet offset overflow"))?;
         // Fast path: packet lies completely within already-flushed bytes — read lock-free without stalling the live
         // encoder thread on `self.inner`.
-        if end <= self.flushed.load(std::sync::atomic::Ordering::Acquire) {
-            return read_exact_at(&self.reader, offset, data);
+        if end <= self.flushed.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(reader) = &self.reader
+        {
+            return read_exact_at(reader, offset, data);
         }
         let inner = self.lock()?;
         if end > inner.flushed + inner.pending.len() as u64 {
@@ -201,7 +204,8 @@ impl Segment {
         }
         let disk = inner.flushed.saturating_sub(offset).min(data.len() as u64) as usize;
         if disk > 0 {
-            read_exact_at(&inner.file, offset, &mut data[..disk])?;
+            let file = inner.file.as_ref().ok_or_else(|| io::Error::other("replay segment closed"))?;
+            read_exact_at(file, offset, &mut data[..disk])?;
         }
         let pending = (offset + disk as u64).saturating_sub(inner.flushed) as usize;
         let rest = data.len() - disk;
@@ -248,25 +252,51 @@ fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> 
     Ok(())
 }
 
-fn delete_async(path: PathBuf) {
-    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<PathBuf>> = std::sync::OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+enum DeleteJob {
+    Remove(PathBuf, Option<File>, Option<File>),
+    #[cfg(test)]
+    Drain(std::sync::mpsc::Sender<()>),
+}
+
+fn delete_channel() -> &'static std::sync::mpsc::Sender<DeleteJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<DeleteJob>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DeleteJob>();
         let _ = std::thread::Builder::new().name("replay-rm".into()).stack_size(64 * 1024).spawn(move || {
-            while let Ok(p) = rx.recv() {
-                let _ = std::fs::remove_file(p);
+            while let Ok(job) = rx.recv() {
+                match job {
+                    DeleteJob::Remove(p, reader, writer) => {
+                        // Close both handles before unlinking so Windows removes the directory entry immediately.
+                        drop(reader);
+                        drop(writer);
+                        let _ = std::fs::remove_file(p);
+                    }
+                    #[cfg(test)]
+                    DeleteJob::Drain(done) => {
+                        let _ = done.send(());
+                    }
+                }
             }
         });
         tx
-    });
-    if tx.send(path.clone()).is_err() {
+    })
+}
+
+fn delete_async(path: PathBuf, reader: Option<File>, writer: Option<File>) {
+    if let Err(std::sync::mpsc::SendError(DeleteJob::Remove(path, reader, writer))) =
+        delete_channel().send(DeleteJob::Remove(path, reader, writer))
+    {
+        drop(reader);
+        drop(writer);
         let _ = std::fs::remove_file(path);
     }
 }
 
 impl Drop for Segment {
     fn drop(&mut self) {
-        delete_async(std::mem::take(&mut self.path));
+        let reader = self.reader.take();
+        let writer = self.inner.get_mut().ok().and_then(|inner| inner.file.take());
+        delete_async(std::mem::take(&mut self.path), reader, writer);
     }
 }
 
@@ -760,6 +790,9 @@ mod tests {
         let used = files(&base);
         assert!((1..=5).contains(&used), "{used} segment files");
         drop(ring);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = delete_channel().send(DeleteJob::Drain(tx));
+        let _ = rx.recv();
         assert_eq!(files(&base), 0);
         let _ = std::fs::remove_dir_all(base);
     }
