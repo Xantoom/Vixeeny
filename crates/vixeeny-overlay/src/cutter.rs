@@ -401,9 +401,20 @@ impl Layout {
         let button_y = self.export() + (EXPORT_H - BUTTON_H) / 2.0;
         let mute_x = right - VOLUME_W - 46.0;
         let after = |x: f32, w: f32| x + w + 8.0;
-        let codec_x = after(left, PRESET_W);
-        let height_x = after(codec_x, CODEC_W);
-        let fps_x = after(height_x, HEIGHT_W);
+        let buttons_sum = PRESET_W + CODEC_W + HEIGHT_W + FPS_W + SAVE_AS_W + SAVE_W;
+        let gaps = 5.0 * 8.0 + 16.0;
+        let scale = (((right - left) - gaps) / buttons_sum).clamp(0.55, 1.0);
+        let (preset_w, codec_w, height_w, fps_w, save_as_w, save_w) = (
+            (PRESET_W * scale).floor(),
+            (CODEC_W * scale).floor(),
+            (HEIGHT_W * scale).floor(),
+            (FPS_W * scale).floor(),
+            (SAVE_AS_W * scale).floor(),
+            (SAVE_W * scale).floor(),
+        );
+        let codec_x = after(left, preset_w);
+        let height_x = after(codec_x, codec_w);
+        let fps_x = after(height_x, height_w);
         match target {
             Target::Title => (0.0, 0.0, self.w - 2.0 * CAPTION_W, TITLE_H),
             Target::Minimise => (self.w - 2.0 * CAPTION_W, 0.0, CAPTION_W, TITLE_H),
@@ -418,12 +429,12 @@ impl Layout {
             Target::Strip | Target::From | Target::To => {
                 (left + HANDLE_W, card + STRIP_Y, right - left - 2.0 * HANDLE_W, STRIP_H)
             }
-            Target::Preset => (left, button_y, PRESET_W, BUTTON_H),
-            Target::Codec => (codec_x, button_y, CODEC_W, BUTTON_H),
-            Target::Height => (height_x, button_y, HEIGHT_W, BUTTON_H),
-            Target::Fps => (fps_x, button_y, FPS_W, BUTTON_H),
-            Target::Save => (right - SAVE_W, button_y, SAVE_W, BUTTON_H),
-            Target::SaveAs => (right - SAVE_W - 8.0 - SAVE_AS_W, button_y, SAVE_AS_W, BUTTON_H),
+            Target::Preset => (left, button_y, preset_w, BUTTON_H),
+            Target::Codec => (codec_x, button_y, codec_w, BUTTON_H),
+            Target::Height => (height_x, button_y, height_w, BUTTON_H),
+            Target::Fps => (fps_x, button_y, fps_w, BUTTON_H),
+            Target::Save => (right - save_w, button_y, save_w, BUTTON_H),
+            Target::SaveAs => (right - save_w - 8.0 - save_as_w, button_y, save_as_w, BUTTON_H),
             Target::Search | Target::Item(_) | Target::Menu | Target::None => (0.0, 0.0, 0.0, 0.0),
         }
     }
@@ -691,10 +702,10 @@ const fn lights(target: Target, busy: bool) -> bool {
         | Target::Play
         | Target::Next
         | Target::Mute
-        | Target::From
-        | Target::To
         | Target::SaveAs => true,
-        Target::Preset | Target::Codec | Target::Height | Target::Fps | Target::Save => !busy,
+        Target::From | Target::To | Target::Preset | Target::Codec | Target::Height | Target::Fps | Target::Save => {
+            !busy
+        }
         _ => false,
     }
 }
@@ -1172,8 +1183,20 @@ impl Inner {
                 return Some(LRESULT(0));
             }
             WM_SETCURSOR if (lparam.0 & 0xffff) == 1 => {
+                let busy = self.busy();
                 let pointer = match self.hover.get() {
-                    Target::From | Target::To => Pointer::Zone(vixeeny_editor::CursorHint::ResizeEw),
+                    Target::From | Target::To if !busy => Pointer::Zone(vixeeny_editor::CursorHint::ResizeEw),
+                    Target::From
+                    | Target::To
+                    | Target::Preset
+                    | Target::Codec
+                    | Target::Height
+                    | Target::Fps
+                    | Target::Save
+                        if busy =>
+                    {
+                        Pointer::Arrow
+                    }
                     Target::None | Target::Title | Target::Sign | Target::Search | Target::Menu => Pointer::Arrow,
                     _ => Pointer::Hand,
                 };
@@ -1209,6 +1232,7 @@ impl Inner {
             popup::WM_MOUSELEAVE => {
                 if self.drag.get().is_none() {
                     self.hover.set(Target::None);
+                    self.press.set(None);
                 }
             }
             WM_MOUSEWHEEL => {
@@ -1254,6 +1278,7 @@ impl Inner {
             }
             WM_CAPTURECHANGED => {
                 self.drag.set(None);
+                self.press.set(None);
             }
             WM_LBUTTONUP => {
                 let pressed = self.press.take();
@@ -1837,11 +1862,17 @@ fn paint_bottom(
     for target in [Target::From, Target::To] {
         let (hx, hy, hw, hh) = l.handle(frames, &s, target);
         let r = rect(hx * u, (hy - top) * u, hw * u, hh * u);
-        let colour = if look.hover == target || look.held == Some(target) { t.accent.brighter(0.1) } else { t.accent };
+        let colour = if look.held == Some(target) {
+            t.accent_pressed
+        } else if look.hover == target {
+            t.accent_hover
+        } else {
+            t.accent
+        };
         c.fill_round(r, 4.0 * u, colour)?;
         let gx = f32::midpoint(r.left, r.right);
         let gy = f32::midpoint(r.top, r.bottom);
-        c.fill_rect(rect(gx - 0.75 * u, gy - 7.0 * u, 1.5 * u, 14.0 * u), Rgba::hex(0xffffff, 0xcc))?;
+        c.fill_rect(rect(gx - 0.75 * u, gy - 7.0 * u, 1.5 * u, 14.0 * u), t.on_accent.with_alpha(0.85))?;
     }
     // Key frames under the strip, where they can be told apart.
     let ticks_y = strip.bottom + 6.0 * u;
@@ -1882,13 +1913,10 @@ fn paint_bottom(
                     paint_mark(c, t, mark, x, mid - 9.0 * u, 18.0 * u)?;
                     x += 28.0 * u;
                 }
-                c.text(
-                    label,
-                    rect(x, r.top, r.right - 30.0 * u - x, r.bottom - r.top),
-                    14.0 * u,
-                    t.text,
-                    Align::Leading,
-                )?;
+                let label_r = rect(x, r.top, (r.right - 30.0 * u - x).max(0.0), r.bottom - r.top);
+                c.push_clip(label_r);
+                c.text(label, label_r, 14.0 * u, t.text, Align::Leading)?;
+                c.pop_clip();
                 let chevron = 12.0 * u;
                 c.icon(icons::CHEVRON_DOWN, r.right - 12.0 * u - chevron, mid - chevron / 2.0, chevron, t.text_2)
             };
@@ -1915,14 +1943,14 @@ fn paint_bottom(
     let fill = if busy {
         t.control
     } else if look.held == Some(Target::Save) {
-        t.accent.darker(0.08)
+        t.accent_pressed
     } else if look.hover == Target::Save {
-        t.accent.brighter(0.08)
+        t.accent_hover
     } else {
         t.accent
     };
     c.fill_round(r, 6.0 * u, fill)?;
-    let colour = if busy { t.text_off } else { Rgba::hex(0xffffff, 255) };
+    let colour = if busy { t.text_off } else { t.on_accent };
     c.text(&texts.save, r, 14.0 * u, colour, Align::Centre)
 }
 
@@ -1960,10 +1988,13 @@ fn paint_menu(c: &Canvas<'_>, t: &Theme, u: f32, look: &MenuLook) -> Result<()> 
         let i = 16.0 * u;
         c.icon(icons::SEARCH, field.left + 10.0 * u, mid - i / 2.0, i, t.text_2)?;
         let tx = field.left + 34.0 * u;
+        let inner_w = (field.right - tx - 6.0 * u).max(4.0);
+        let inner = rect(tx, field.top, inner_w, field.bottom - field.top);
+        c.push_clip(inner);
         if look.search.is_empty() {
             c.text(
                 &look.placeholder,
-                rect(tx + 3.0 * u, field.top, field.right - tx - 3.0 * u, field.bottom - field.top),
+                rect(tx + 3.0 * u, field.top, (inner_w - 3.0 * u).max(0.0), field.bottom - field.top),
                 14.0 * u,
                 t.text_3,
                 Align::Leading,
@@ -1971,9 +2002,11 @@ fn paint_menu(c: &Canvas<'_>, t: &Theme, u: f32, look: &MenuLook) -> Result<()> 
             c.fill_rect(rect(tx, mid - 8.0 * u, 1.0 * u, 16.0 * u), t.text)?;
         } else {
             let typed = c.gfx.paragraph(&look.search, 14.0 * u, false, 1.0e5)?;
-            c.text_layout(&typed.layout, tx, mid - typed.height / 2.0, t.text)?;
-            c.fill_rect(rect(tx + typed.width + 2.0 * u, mid - 8.0 * u, 1.0 * u, 16.0 * u), t.text)?;
+            let scroll_x = (typed.width + 4.0 * u - inner_w).max(0.0);
+            c.text_layout(&typed.layout, tx - scroll_x, mid - typed.height / 2.0, t.text)?;
+            c.fill_rect(rect(tx + typed.width - scroll_x + 2.0 * u, mid - 8.0 * u, 1.0 * u, 16.0 * u), t.text)?;
         }
+        c.pop_clip();
         y += look.search_h * u;
         c.fill_rect(rect(r.left, y - 4.0 * u, r.right - r.left, 1.0), t.divider)?;
     }
@@ -2007,13 +2040,10 @@ fn paint_menu(c: &Canvas<'_>, t: &Theme, u: f32, look: &MenuLook) -> Result<()> 
             c.text_layout(&detail.layout, right, mid - detail.height / 2.0, t.text_3)?;
             right -= 12.0 * u;
         }
-        c.text(
-            &item.label,
-            rect(x, row.top, (right - x).max(0.0), row.bottom - row.top),
-            14.0 * u,
-            t.text,
-            Align::Leading,
-        )?;
+        let label_r = rect(x, row.top, (right - x).max(0.0), row.bottom - row.top);
+        c.push_clip(label_r);
+        c.text(&item.label, label_r, 14.0 * u, t.text, Align::Leading)?;
+        c.pop_clip();
         y += ITEM_H * u;
     }
     // More rows than shown: where those shown are.
