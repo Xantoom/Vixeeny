@@ -762,7 +762,7 @@ fn capture_loop(stream: &Stream, kind: &SourceKind, sink: &mut dyn AudioSink, st
     }
 }
 
-fn qpc_ns() -> i64 {
+pub(crate) fn qpc_ns() -> i64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     let (mut now, mut freq) = (0_i64, 0_i64);
     // SAFETY: valid out-pointers; QPC never fails on Windows XP and later.

@@ -30,15 +30,15 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetWindowRect, HTCAPTION, HTCLIENT, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, SW_MINIMIZE, ShowWindow, TranslateMessage, WM_CAPTURECHANGED,
-    WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_QUIT, WM_SETCURSOR, WM_SYSKEYDOWN,
+    DispatchMessageW, GetWindowRect, HTCAPTION, HTCLIENT, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SW_MINIMIZE,
+    ShowWindow, TranslateMessage, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_SETCURSOR, WM_SYSKEYDOWN,
 };
 use windows::core::Result;
 
 use crate::gfx::{Align, Canvas, Gfx, rect};
 use crate::icons;
+use crate::pace::DueTimer;
 use crate::popup::{self, Popup};
 use crate::scene::{self, Glow, Piece};
 use crate::side::Box2;
@@ -2341,6 +2341,7 @@ impl Cutter {
                 gfx.dcomp.Commit()?;
             }
         }
+        let timer = DueTimer::new()?;
         let mut msg = MSG::default();
         while !inner.closed.get() {
             let events: Vec<CutterEvent> = inner.events.borrow_mut().drain(..).collect();
@@ -2354,11 +2355,8 @@ impl Cutter {
             if !inner.events.borrow().is_empty() {
                 continue;
             }
-            let ms = wait.map_or(u32::MAX, |d| d.as_millis().min(u128::from(u32::MAX - 1)) as u32);
-            // SAFETY: no handles; waits for input or the timeout.
-            unsafe {
-                MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            }
+            timer.set(wait)?;
+            timer.wait()?;
             // SAFETY: `msg` is valid for the calls; messages of this thread.
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

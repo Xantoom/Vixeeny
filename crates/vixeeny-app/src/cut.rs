@@ -470,13 +470,38 @@ enum SoundAsk {
     Volume(f32),
 }
 
+/// Seconds of the clip heard, for any thread and any moment: the sound thread only looks at the speakers each time they
+/// take samples, some 10 ms apart, and the time goes on in between.
+struct HeardClock {
+    base: Instant,
+    /// Seconds heard, less those since `base` (`f64` bits).
+    offset: AtomicU64,
+}
+
+impl HeardClock {
+    fn new() -> Self {
+        Self { base: Instant::now(), offset: AtomicU64::new(0) }
+    }
+
+    /// `heard` seconds are heard at `now`.
+    fn set(&self, heard: f64, now: Instant) {
+        let offset = heard - now.duration_since(self.base).as_secs_f64();
+        self.offset.store(offset.to_bits(), Ordering::SeqCst);
+    }
+
+    /// Seconds heard at `now`.
+    fn at(&self, now: Instant) -> f64 {
+        f64::from_bits(self.offset.load(Ordering::SeqCst)) + now.duration_since(self.base).as_secs_f64()
+    }
+}
+
 /// The sound thread: the speakers and the clock of the preview.
 struct Speaker {
     asks: Sender<SoundAsk>,
     /// Wakes the sound thread for a new ask.
     wake: Arc<vixeeny_audio::Wake>,
-    /// Seconds of the clip heard now (`f64` bits), of play `heard_epoch`.
-    clock: Arc<AtomicU64>,
+    /// What is heard of play `heard_epoch`.
+    clock: Arc<HeardClock>,
     heard_epoch: Arc<AtomicU64>,
     /// The play asked for last (0: none).
     epoch: AtomicU64,
@@ -497,7 +522,7 @@ impl Speaker {
                 return None;
             }
         };
-        let clock = Arc::new(AtomicU64::new(0));
+        let clock = Arc::new(HeardClock::new());
         let heard_epoch = Arc::new(AtomicU64::new(0));
         let broken = Arc::new(AtomicBool::new(false));
         let clip = clip.clone();
@@ -536,8 +561,7 @@ impl Speaker {
         // The epoch first: the sound thread writes the clock before it, so a clock read after a current epoch is at
         // least as new.
         let current = self.heard_epoch.load(Ordering::SeqCst) == self.epoch.load(Ordering::SeqCst);
-        let clock = f64::from_bits(self.clock.load(Ordering::SeqCst));
-        current.then_some(clock)
+        current.then(|| self.clock.at(Instant::now()))
     }
 
     fn works(&self) -> bool {
@@ -569,7 +593,7 @@ fn sound_thread(
     clip: &Clip,
     rx: &Receiver<SoundAsk>,
     wake: Arc<vixeeny_audio::Wake>,
-    clock: &AtomicU64,
+    clock: &HeardClock,
     heard_epoch: &AtomicU64,
 ) -> anyhow::Result<()> {
     let mut speakers = vixeeny_audio::Speakers::open(wake.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -638,7 +662,8 @@ fn sound_thread(
         }
         // Playing even with nothing written: the speakers' signal paces this loop.
         speakers.start().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let played = *from + speakers.played();
+        let since_start = speakers.played();
+        let played = *from + since_start;
         // Past the end of the sound, the clock goes on by itself (a shorter sound track).
         let heard = if *left == 0 && room >= speakers.buffer_frames() as usize {
             let (since, at) = *drained.get_or_insert((Instant::now(), played));
@@ -646,7 +671,11 @@ fn sound_thread(
         } else {
             played
         };
-        clock.store(heard.to_bits(), Ordering::SeqCst);
+        // The speakers have not started yet: the clock does not run ahead of them.
+        if since_start == 0.0 && drained.is_none() {
+            continue;
+        }
+        clock.set(heard, Instant::now());
         heard_epoch.store(*epoch, Ordering::SeqCst);
     }
 }
@@ -1124,6 +1153,18 @@ impl CutterHost for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_heard_clock_goes_on_between_two_looks_at_the_speakers() {
+        let clock = HeardClock::new();
+        let look = Instant::now() + Duration::from_millis(40);
+        clock.set(12.5, look);
+        assert!((clock.at(look) - 12.5).abs() < 1e-6);
+        assert!((clock.at(look + Duration::from_millis(7)) - 12.507).abs() < 1e-6);
+        // A seek back.
+        clock.set(3.0, look + Duration::from_millis(10));
+        assert!((clock.at(look + Duration::from_millis(12)) - 3.002).abs() < 1e-6);
+    }
 
     /// Two seconds at 30 fps, 320×180, no sound: each frame a grey as bright as its number.
     fn recording(dir: &Path) -> PathBuf {

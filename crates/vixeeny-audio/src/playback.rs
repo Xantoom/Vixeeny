@@ -16,8 +16,11 @@ use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
 use windows::core::PCWSTR;
 
-use crate::wasapi::{ComGuard, enumerator, os, wave_format};
+use crate::wasapi::{ComGuard, enumerator, os, qpc_ns, wave_format};
 use crate::{AudioError, CHANNELS, SAMPLE_RATE};
+
+/// Windows' position is this old at most while the speakers play; an older one means that they stopped taking samples.
+const OLDEST_POSITION_NS: i64 = 100_000_000;
 
 /// What wakes the thread feeding the [`Speakers`]: Windows when they have room, anyone else with [`Wake::wake`] (a new
 /// order for that thread).
@@ -152,14 +155,19 @@ impl Speakers {
         Ok(())
     }
 
-    /// Seconds played since the last [`Self::clear`] (what is heard now).
+    /// Seconds played since the last [`Self::clear`] (what is heard now); 0 until the sound starts. Windows gives the
+    /// position of some 10 ms ago at most, and when that was: the time since is added.
     pub fn played(&self) -> f64 {
         let (mut position, mut qpc) = (0_u64, 0_u64);
         // SAFETY: valid out-pointers.
         if unsafe { self.clock.GetPosition(&raw mut position, Some(&raw mut qpc)) }.is_ok() {
             let seconds = position as f64 / self.frequency as f64;
             self.last_played.set(seconds);
-            seconds
+            if position == 0 || !self.started {
+                return seconds;
+            }
+            let dated = i64::try_from(qpc).unwrap_or(i64::MAX).saturating_mul(100);
+            seconds + qpc_ns().saturating_sub(dated).clamp(0, OLDEST_POSITION_NS) as f64 / 1e9
         } else {
             self.last_played.get()
         }
