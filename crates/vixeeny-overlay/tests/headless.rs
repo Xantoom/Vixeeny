@@ -4,9 +4,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use vixeeny_editor::{Command, Rect, RgbaImage, Session};
+use vixeeny_editor::{Command, Point, Rect, RgbaImage, Session, Tool};
 use vixeeny_overlay::{Look, Overlay, Screen, layout, post};
+use windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -25,6 +28,18 @@ fn session() -> Session {
     let (w, h) = (1200, 900);
     let data = (0..w * h).flat_map(|i| [(i % 251) as u8, 90, 160, 255]).collect();
     Session::new(RgbaImage::new(w, h, data).expect("image"), Vec::new())
+}
+
+/// A zone with a blur in it: live, the editor follows the screen under it.
+fn blurred() -> Session {
+    let mut s = session();
+    s.pointer_down(Point::new(100.0, 100.0), Default::default());
+    s.pointer_up(Point::new(500.0, 400.0), Default::default());
+    s.choose_tool(Some(Tool::Blur));
+    s.pointer_down(Point::new(200.0, 200.0), Default::default());
+    s.pointer_up(Point::new(250.0, 250.0), Default::default());
+    s.choose_tool(None);
+    s
 }
 
 type Log = Rc<RefCell<Vec<(Command, Option<Rect>)>>>;
@@ -152,14 +167,7 @@ fn a_changed_desktop_size_does_not_restore_the_old_freeze() {
 
 #[test]
 fn moving_a_live_zone_keeps_its_capture_sessions_until_the_new_crop_is_ready() {
-    use vixeeny_editor::{Point, Tool};
-    let mut s = session();
-    s.pointer_down(Point::new(100.0, 100.0), Default::default());
-    s.pointer_up(Point::new(500.0, 400.0), Default::default());
-    s.choose_tool(Some(Tool::Blur));
-    s.pointer_down(Point::new(200.0, 200.0), Default::default());
-    s.pointer_up(Point::new(250.0, 250.0), Default::default());
-    s.choose_tool(None);
+    let s = blurred();
     let screen = Screen { position: (0, 0), size: (1200, 900), area: Rect::new(0.0, 0.0, 1200.0, 900.0) };
     let overlay = Overlay::on_screens(s, 1.0, &[screen], Look::default(), |_, _| true).expect("overlay").headless();
     let watches = Rc::new(RefCell::new(Vec::new()));
@@ -174,13 +182,72 @@ fn moving_a_live_zone_keeps_its_capture_sessions_until_the_new_crop_is_ready() {
     assert_eq!(*watches.borrow(), [Some((100, 100, 400, 300)), Some((120, 120, 400, 300)), None]);
 }
 
+/// A screen that changes 240 times a second, for a second, then closes the editor.
+struct BusyScreen {
+    hwnd: u64,
+    texture: RefCell<Option<vixeeny_overlay::ID3D11Texture2D>>,
+    taken: Rc<RefCell<Vec<Instant>>>,
+}
+
+impl vixeeny_overlay::Screens for BusyScreen {
+    fn grab(&self) -> Option<RgbaImage> {
+        None
+    }
+
+    fn watch(&self, area: WatchedArea, wake: vixeeny_overlay::Wake, device: &vixeeny_overlay::ID3D11Device) {
+        if area.is_none() {
+            return;
+        }
+        let pixels = [10, 200, 30, 255].repeat(64 * 64);
+        let texture = vixeeny_platform::d3d::texture(
+            device,
+            (64, 64),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            0,
+            Some((&pixels, 64 * 4)),
+        );
+        *self.texture.borrow_mut() = Some(texture.expect("texture"));
+        let hwnd = self.hwnd;
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            for n in 1..=240 {
+                std::thread::sleep((Duration::from_secs(1) * n / 240).saturating_sub(start.elapsed()));
+                wake.wake();
+            }
+            post(hwnd, WM_CLOSE, 0, 0);
+        });
+    }
+
+    fn take(&self) -> Vec<vixeeny_overlay::ScreenPart> {
+        self.taken.borrow_mut().push(Instant::now());
+        let texture = self.texture.borrow().clone().expect("watched first");
+        let keep = Box::new(());
+        vec![vixeeny_overlay::ScreenPart { x: 100, y: 100, width: 64, height: 64, texture, from: (0, 0), keep }]
+    }
+}
+
+#[test]
+fn a_live_screen_is_shown_sixty_times_a_second() {
+    let screen = Screen { position: (0, 0), size: (1200, 900), area: Rect::new(0.0, 0.0, 1200.0, 900.0) };
+    let overlay = Overlay::on_screens(blurred(), 1.0, &[screen], Look::default(), |_, _| true).expect("overlay");
+    let overlay = overlay.headless();
+    let hwnd = overlay.handles()[0];
+    let taken: Rc<RefCell<Vec<Instant>>> = Rc::default();
+    overlay.set_screens(BusyScreen { hwnd, texture: RefCell::default(), taken: taken.clone() });
+    post(hwnd, WM_KEYDOWN, 0x20, 0);
+    overlay.run((10, 10)).expect("ran");
+    let shown = taken.borrow().len();
+    assert!((45..=62).contains(&shown), "{shown} pictures shown in a second");
+}
+
 #[test]
 fn the_toolbar_buttons_answer_clicks() {
     // Where the bar goes for that zone (the same session, run without windows).
     let mut probe = session();
-    probe.pointer_down(vixeeny_editor::Point::new(100.0, 100.0), Default::default());
-    probe.pointer_move(vixeeny_editor::Point::new(500.0, 400.0), Default::default());
-    probe.pointer_up(vixeeny_editor::Point::new(500.0, 400.0), Default::default());
+    probe.pointer_down(Point::new(100.0, 100.0), Default::default());
+    probe.pointer_move(Point::new(500.0, 400.0), Default::default());
+    probe.pointer_up(Point::new(500.0, 400.0), Default::default());
     let bar = probe.view().toolbar.expect("a toolbar once the zone is drawn");
 
     let log: Log = Rc::default();
@@ -220,8 +287,8 @@ const COPY: usize = 13;
 /// Where the bar goes for the zone of [`draw_zone`] (the same session, run without windows).
 fn bar_place() -> vixeeny_editor::BarPlace {
     let mut probe = session();
-    probe.pointer_down(vixeeny_editor::Point::new(100.0, 100.0), Default::default());
-    probe.pointer_up(vixeeny_editor::Point::new(500.0, 400.0), Default::default());
+    probe.pointer_down(Point::new(100.0, 100.0), Default::default());
+    probe.pointer_up(Point::new(500.0, 400.0), Default::default());
     probe.view().toolbar.expect("a toolbar")
 }
 

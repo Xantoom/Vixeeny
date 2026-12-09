@@ -15,6 +15,7 @@ pub mod icons {
 }
 pub mod layout;
 mod overlay;
+mod pace;
 pub mod paint;
 pub mod picker;
 pub mod pin;

@@ -51,6 +51,7 @@ cargo build --profile quick
   the ones the user asks for, such as a countdown.
 - Motion runs at the refresh rate of the screen: by DirectComposition, or for what a window draws itself by
   `Popup::frame_clock`. Never by `SetTimer`, which gives some 30 uneven frames a second.
+  Pictures with a time of their own (a clip, the screens live) wait on a `DueTimer`.
 - Encoder settings fit the hardware (GPU generation, driver, probed capabilities) and the other settings, and are
   backed by measured tests. A setting that costs a lot of throughput for a small quality gain is not worth it.
 - An SDK or dependency bump that drops older hardware is only worth it if Vixeeny uses what it adds.

@@ -19,15 +19,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SetCursor,
-    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
+    DestroyWindow, DispatchMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SetCursor, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
 };
 
 use crate::drawing::{Drawing, ScreenPart};
 use crate::gfx::{self, Gfx};
 use crate::layout::{self, BAR_H, BUTTON, Button, PanelForm, PanelHit, Picks, SHADOW, Tip};
+use crate::pace::{DueTimer, Pace, Woken};
 use crate::paint::{self, BarLook, FieldLook, PanelLook};
 use crate::scene::{self, Glow, Pane, Solids, TipLook};
 use crate::theme::{Look, Rgba, Theme, hsv_to_rgb, rgb_to_hsv};
@@ -90,11 +91,10 @@ const CARET_BLINK_MS: u32 = 530;
 /// The size ring stays this long after the wheel last turned.
 const BRUSH_TIMER: usize = 3;
 const BRUSH_MS: u32 = 700;
-/// Live pictures of the screens are shown at most once per this (60 a second): one that comes sooner waits for the rest
-/// of it.
-const LIVE_TIMER: usize = 4;
 /// A tooltip's surface size and its bubble's (see [`paint::tip_size`]).
 type TipSize = ((u32, u32), (f32, f32));
+/// Live pictures of the screens are shown at most once per this (60 a second): one that comes sooner waits for the rest
+/// of it.
 const LIVE_PERIOD: std::time::Duration = std::time::Duration::from_micros(16_667);
 /// The opacity of a toolbar inside the zone while an annotation is drawn under it.
 const FADED: f32 = 0.12;
@@ -174,8 +174,9 @@ struct Shared {
     /// The size label's and the tooltip's last text, with their measured sizes.
     label_size: RefCell<Option<(String, (u32, u32))>>,
     tip_size: RefCell<Option<(String, TipSize)>>,
-    /// When live pictures were last shown, and whether newer ones wait for [`LIVE_TIMER`].
-    live_shown: Cell<Option<std::time::Instant>>,
+    /// When live pictures may be shown, and whether some wait for `live_timer`.
+    live_pace: Pace,
+    live_timer: DueTimer,
     live_deferred: Cell<bool>,
     /// The annotations as the graphics card draws them.
     drawing: RefCell<Option<Drawing>>,
@@ -1291,12 +1292,6 @@ impl Shared {
                 drop(ui);
                 self.refresh();
             }
-            LIVE_TIMER => {
-                // SAFETY: plain call on a window of this thread.
-                let _ = unsafe { KillTimer(Some(self.panes[i].hwnd), LIVE_TIMER) };
-                self.live_deferred.set(false);
-                self.screens_changed();
-            }
             BRUSH_TIMER => {
                 // SAFETY: plain call on a window of this thread.
                 let _ = unsafe { KillTimer(Some(self.panes[i].hwnd), BRUSH_TIMER) };
@@ -1347,17 +1342,12 @@ impl Shared {
         if self.live_deferred.get() {
             return;
         }
-        if let Some(wait) = self
-            .live_shown
-            .get()
-            .and_then(|shown| LIVE_PERIOD.checked_sub(shown.elapsed()))
-            .filter(|wait| !wait.is_zero())
+        // Shown at once if the timer fails.
+        if let Some(wait) = self.live_pace.wait(std::time::Instant::now())
+            && self.live_timer.set(Some(wait)).is_ok()
         {
             // `pending` stays set: the pictures coming meanwhile wait for the timer too.
             self.live_deferred.set(true);
-            let ms = u32::try_from(wait.as_millis() + 1).unwrap_or(u32::MAX);
-            // SAFETY: plain timer call on a window of this thread.
-            unsafe { SetTimer(Some(HWND(self.wake.hwnd as *mut _)), LIVE_TIMER, ms, None) };
             return;
         }
         self.wake.pending.store(false, Ordering::Release);
@@ -1368,7 +1358,7 @@ impl Shared {
         if parts.is_empty() || self.closing.get() {
             return;
         }
-        self.live_shown.set(Some(std::time::Instant::now()));
+        self.live_pace.shown(std::time::Instant::now());
         let mut kept = self.live_parts.borrow_mut();
         let mut drawing = self.drawing.borrow_mut();
         for part in parts {
@@ -1395,7 +1385,7 @@ impl Shared {
             return;
         }
         self.session.borrow_mut().set_live(live);
-        self.live_shown.set(None);
+        self.live_pace.reset();
         tracing::debug!(live, elapsed = ?started.elapsed(), "editor live mode changed");
     }
 
@@ -1590,7 +1580,8 @@ impl Overlay {
             live_parts: RefCell::default(),
             label_size: RefCell::default(),
             tip_size: RefCell::default(),
-            live_shown: Cell::new(None),
+            live_pace: Pace::new(LIVE_PERIOD),
+            live_timer: DueTimer::new()?,
             live_deferred: Cell::new(false),
             drawing: RefCell::default(),
             wake: Wake { hwnd: first_hwnd, pending: Arc::default() },
@@ -1699,13 +1690,20 @@ impl Overlay {
 
         let mut msg = MSG::default();
         while !shared.closing.get() {
+            if shared.live_timer.wait()? == Woken::Due {
+                shared.live_deferred.set(false);
+                shared.screens_changed();
+            }
             // SAFETY: `msg` is valid for the calls; messages of this thread.
-            unsafe {
-                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                    break;
+            while !shared.closing.get() && unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return Ok(());
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                // SAFETY: as above.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
         Ok(())
