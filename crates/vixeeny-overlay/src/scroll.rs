@@ -10,8 +10,9 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HTCLIENT, PostQuitMessage, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE, WM_CLOSE,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR, WM_SIZE,
+    HTCLIENT, MINMAXINFO, PostQuitMessage, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
+    WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
+    WM_SIZE,
 };
 use windows::core::Result;
 
@@ -286,6 +287,18 @@ impl ScrollPanel {
                     return None;
                 };
                 match msg {
+                    WM_GETMINMAXINFO => {
+                        let mmi = lparam.0 as *mut MINMAXINFO;
+                        if !mmi.is_null() {
+                            let u = s.scale;
+                            // SAFETY: `lparam` is a valid `MINMAXINFO` pointer from Windows.
+                            unsafe {
+                                (*mmi).ptMinTrackSize.x = (360.0 * u).round() as i32;
+                                (*mmi).ptMinTrackSize.y = (300.0 * u).round() as i32;
+                            }
+                        }
+                        Some(LRESULT(0))
+                    }
                     WM_DPICHANGED => {
                         let dpi = (wparam.0 & 0xffff) as f32;
                         if dpi >= 96.0 {

@@ -11,9 +11,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HTCLIENT, PostQuitMessage, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_SETCURSOR, WM_SIZE,
+    HTCLIENT, MINMAXINFO, PostQuitMessage, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SIZE,
 };
 use windows::core::Result;
 
@@ -296,6 +296,18 @@ impl WhatsNewPanel {
                     return None;
                 };
                 match msg {
+                    WM_GETMINMAXINFO => {
+                        let mmi = lparam.0 as *mut MINMAXINFO;
+                        if !mmi.is_null() {
+                            let u = s.scale;
+                            // SAFETY: `lparam` is a valid `MINMAXINFO` pointer from Windows.
+                            unsafe {
+                                (*mmi).ptMinTrackSize.x = (440.0 * u).round() as i32;
+                                (*mmi).ptMinTrackSize.y = (360.0 * u).round() as i32;
+                            }
+                        }
+                        Some(LRESULT(0))
+                    }
                     WM_DPICHANGED => {
                         let dpi = (wparam.0 & 0xffff) as f32;
                         if dpi >= 96.0 {

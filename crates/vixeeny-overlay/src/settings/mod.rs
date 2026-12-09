@@ -103,6 +103,13 @@ pub fn shortcut_label(raw: &str, _lang: Lang) -> String {
             "Alt" => "ALT".to_owned(),
             "Super" | "Meta" | "Win" => "WIN".to_owned(),
             "PrintScreen" => "PRINT SCREEN".to_owned(),
+            "ScrollLock" => "SCROLL LOCK".to_owned(),
+            "PageUp" => "PAGE UP".to_owned(),
+            "PageDown" => "PAGE DOWN".to_owned(),
+            "ArrowUp" => "UP".to_owned(),
+            "ArrowDown" => "DOWN".to_owned(),
+            "ArrowLeft" => "LEFT".to_owned(),
+            "ArrowRight" => "RIGHT".to_owned(),
             "Space" => "SPACE".to_owned(),
             s if s.starts_with("Key") && s.len() == 4 => s[3..].to_ascii_uppercase(),
             s if s.starts_with("Digit") && s.len() == 6 => s[5..].to_owned(),
@@ -264,6 +271,7 @@ struct Inner {
     search_hits: Vec<Found>,
     scroll_y: f32,
     scroll_target: f32,
+    scroll_pending: Option<f32>,
     last_frame: Instant,
     max_scroll: f32,
     hits: Vec<Hit>,
@@ -585,6 +593,13 @@ impl Inner {
             self.sb_view_h = out.view_h;
             self.sb_content_h = out.content_h;
             self.max_scroll = (out.content_h - out.view_h).max(0.0);
+            if let Some(off) = self.scroll_pending.take() {
+                let clamped = off.clamp(0.0, self.max_scroll);
+                self.scroll_y = clamped;
+                self.scroll_target = clamped;
+                // Repaint immediately at the target scroll offset so frame 1 lands on the highlighted row.
+                return self.paint();
+            }
             self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         }
@@ -749,8 +764,9 @@ impl Inner {
                     self.rebuild_rows(false);
                 }
                 if let Some(off) = row_scroll_offset(&self.rows_cache, &id, self.scale) {
-                    self.scroll_y = off;
-                    self.scroll_target = off;
+                    let extra_top = (if !self.notice.is_empty() { 60.0 * self.scale } else { 0.0 })
+                        + (if sec == Section::Updates { 92.0 * self.scale } else { 0.0 });
+                    self.scroll_pending = Some(off + extra_top);
                 }
                 self.highlight_id = Some(id);
                 self.anim.kick("row:flash", 1.0, 0.0, 600, Ease::Out, Instant::now());
@@ -929,7 +945,7 @@ impl Inner {
             Target::AboutAction(act) => {
                 return Some(Deferred::PageAction(Section::About, act.to_owned(), String::new()));
             }
-            Target::RowSlider(_) => {}
+            Target::RowSlider(_) | Target::ModalCard | Target::FlyoutBg => {}
         }
         None
     }
@@ -1443,6 +1459,7 @@ impl SettingsPanel {
             search_hits: Vec::new(),
             scroll_y: 0.0,
             scroll_target: 0.0,
+            scroll_pending: None,
             last_frame: Instant::now(),
             max_scroll: 0.0,
             hits: Vec::new(),
@@ -1905,7 +1922,15 @@ impl SettingsPanel {
                             return None;
                         }
                         let p = match s.hover {
-                            Some(Target::CapMin | Target::CapMax | Target::CapClose) | None => Pointer::Arrow,
+                            Some(
+                                Target::CapMin
+                                | Target::CapMax
+                                | Target::CapClose
+                                | Target::ModalBackdrop
+                                | Target::ModalCard
+                                | Target::FlyoutBg,
+                            )
+                            | None => Pointer::Arrow,
                             Some(_) => Pointer::Hand,
                         };
                         popup::set_pointer(p);
@@ -2102,6 +2127,9 @@ mod tests {
         assert_eq!(vk_to_key_name(VK_PRIOR.0), Some("PageUp"));
         assert_eq!(vk_to_key_name(VK_NEXT.0), Some("PageDown"));
         assert_eq!(vk_to_key_name(VK_UP.0), Some("ArrowUp"));
+        assert_eq!(shortcut_label("Ctrl+Shift+PageUp", Lang::Fr), "CTRL + SHIFT + PAGE UP");
+        assert_eq!(shortcut_label("Alt+ArrowUp", Lang::En), "ALT + UP");
+        assert_eq!(shortcut_label("ScrollLock", Lang::En), "SCROLL LOCK");
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub(super) enum Target {
     ModalCancel,
     ModalConfirm,
     ModalBackdrop,
+    ModalCard,
+    FlyoutBg,
     RowToggle(String),
     RowCombo(String),
     RowUnitCombo(String),
@@ -613,23 +615,27 @@ fn paint_search_results(
         }
         let target = Target::SearchHit(hit.section, hit.id.clone());
         let st = ctrl_state(&target, inp.hover, inp.pressed, true);
-        if st == ControlState::Hover {
-            c.fill_round(rb.inset(2.0, 2.0).d2d(), (6.0 * u).round(), t.subtle_hover)?;
+        if matches!(st, ControlState::Hover | ControlState::Pressed) {
+            let bg = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+            c.fill_round(rb.inset(2.0, 2.0).d2d(), (6.0 * u).round(), bg)?;
         }
+        let text_r = rect(rb.x + 20.0 * u, rb.y + 8.0 * u, (rb.w - 40.0 * u).max(20.0), rb.h - 16.0 * u);
+        c.push_clip(text_r);
         c.text(
             &hit.label,
-            rect(rb.x + 20.0 * u, rb.y + 10.0 * u, rb.w - 48.0 * u, 20.0 * u),
+            rect(rb.x + 20.0 * u, rb.y + 10.0 * u, (rb.w - 40.0 * u).max(20.0), 20.0 * u),
             13.5 * u,
             t.text,
             Align::Leading,
         )?;
         c.text(
             tr(hit.section.title(), inp.lang),
-            rect(rb.x + 20.0 * u, rb.y + 30.0 * u, rb.w - 48.0 * u, 16.0 * u),
+            rect(rb.x + 20.0 * u, rb.y + 30.0 * u, (rb.w - 40.0 * u).max(20.0), 16.0 * u),
             12.0 * u,
             t.text_3,
             Align::Leading,
         )?;
+        c.pop_clip();
         hits.push(Hit { rect: rb, target, slider_range: None });
     }
     Ok(y + card_h)
@@ -844,6 +850,23 @@ fn paint_row(
     let enabled = row.enabled();
     let fg = if enabled || row.kind == Kind::Info { t.text } else { t.text_off };
 
+    // Draw toggle / expander row background before text so it never tints labels or pokes past rounded card corners.
+    if matches!(row.kind, Kind::Toggle) {
+        let target = Target::RowToggle(row.id.clone());
+        let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
+        if matches!(st, ControlState::Hover | ControlState::Pressed) {
+            let bg = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+            c.fill_round(b.inset(2.0, 2.0).d2d(), (6.0 * u).round(), bg)?;
+        }
+    } else if matches!(row.kind, Kind::Expander) {
+        let target = Target::RowExpander(row.id.clone());
+        let st = ctrl_state(&target, inp.hover, inp.pressed, true);
+        if matches!(st, ControlState::Hover | ControlState::Pressed) {
+            let bg = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+            c.fill_round(b.inset(2.0, 2.0).d2d(), (6.0 * u).round(), bg)?;
+        }
+    }
+
     // Nested right-angle tree connector (`controls.slint:1203-1219`).
     if row.nested {
         let vx = b.x + pad + (6.0 * u).round();
@@ -892,17 +915,21 @@ fn paint_row(
     let preview_w = if row.preview.is_empty() { 0.0 } else { 44.0 * u };
     let badges_w =
         (if row.info.is_empty() { 0.0 } else { 22.0 * u }) + (if row.warning.is_empty() { 0.0 } else { 22.0 * u });
-    let label_w = (b.w - 2.0 * pad - indent - lead - val_w - preview_w - 16.0 * u).max(80.0);
+    let ctl_reserve = if matches!(row.kind, Kind::Toggle) { (56.0 * u).round() } else { val_w };
+    let label_w = (b.w - 2.0 * pad - indent - lead - ctl_reserve - preview_w - 16.0 * u).max(80.0);
+    let title_w = (label_w - badges_w).max(40.0);
     let has_sub = !sub_text.is_empty();
-    let label_y = if has_sub { b.y + 11.0 * u } else { b.y };
+    let label_y = if has_sub { b.y + (b.h - 38.0 * u) * 0.5 } else { b.y };
     let label_h = if has_sub { 20.0 * u } else { b.h };
-    let label_box = Box2::new(label_x, b.y + 4.0 * u, label_w, b.h - 8.0 * u);
-    c.push_clip(label_box.d2d());
-    c.text(&row.label, rect(label_x, label_y, (label_w - badges_w).max(40.0), label_h), 14.0 * u, fg, Align::Leading)?;
-    if has_sub {
-        c.text(sub_text, rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
-    }
+    c.push_clip(rect(label_x, label_y, title_w, label_h));
+    c.text(&row.label, rect(label_x, label_y, title_w, label_h), 14.0 * u, fg, Align::Leading)?;
     c.pop_clip();
+    if has_sub {
+        let sub_r = rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u);
+        c.push_clip(sub_r);
+        c.text(sub_text, sub_r, 12.0 * u, t.text_3, Align::Leading)?;
+        c.pop_clip();
+    }
 
     // `InfoTip` badges right beside the title: circled "i" for `row.info`, warning sign for `row.warning`.
     if !row.info.is_empty() || !row.warning.is_empty() {
@@ -944,10 +971,6 @@ fn paint_row(
             ctl_left = tb.x;
             let target = Target::RowToggle(row.id.clone());
             let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
-            if matches!(st, ControlState::Hover | ControlState::Pressed) {
-                let bg = if st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
-                c.fill_rect(b.d2d(), bg)?;
-            }
             paint_toggle_anim(c, t, u, tb, progress, st)?;
             if enabled {
                 hits.push(Hit { rect: b, target, slider_range: None });
@@ -1007,6 +1030,8 @@ fn paint_row(
                         let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
                         let col = if chosen {
                             t.accent
+                        } else if st == ControlState::Pressed {
+                            t.text
                         } else if st == ControlState::Hover {
                             t.text_2
                         } else {
@@ -1066,6 +1091,8 @@ fn paint_row(
                         let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
                         let col = if chosen {
                             t.accent
+                        } else if st == ControlState::Pressed {
+                            t.text
                         } else if st == ControlState::Hover {
                             t.text_2
                         } else {
@@ -1145,7 +1172,7 @@ fn paint_row(
             };
             let shown = row.number_text(n, inp.lang);
             let focused = inp.focused_text.as_ref().is_some_and(|(id, _, _)| id == &row.id);
-            let unit_w = if row.unit_choice.is_some() { (96.0 * u).round() } else { 0.0 };
+            let unit_w = if row.unit_choice.is_some() { (116.0 * u).round() } else { 0.0 };
             let gap_u = if row.unit_choice.is_some() { 6.0 * u } else { 0.0 };
             let box_w = (val_w - unit_w - gap_u).max(90.0 * u);
             let step_w = (28.0 * u).round();
@@ -1162,11 +1189,15 @@ fn paint_row(
             let dec_t = Target::RowNumDec(row.id.clone());
             let inc_t = Target::RowNumInc(row.id.clone());
             let edit_t = Target::RowNumEdit(row.id.clone());
-            if ctrl_state(&dec_t, inp.hover, inp.pressed, enabled) == ControlState::Hover {
-                c.fill_round(dec.inset(2.0, 2.0).d2d(), 4.0 * u, t.subtle_hover)?;
+            let dec_st = ctrl_state(&dec_t, inp.hover, inp.pressed, enabled);
+            if matches!(dec_st, ControlState::Hover | ControlState::Pressed) {
+                let bg = if dec_st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+                c.fill_round(dec.inset(2.0, 2.0).d2d(), 4.0 * u, bg)?;
             }
-            if ctrl_state(&inc_t, inp.hover, inp.pressed, enabled) == ControlState::Hover {
-                c.fill_round(inc.inset(2.0, 2.0).d2d(), 4.0 * u, t.subtle_hover)?;
+            let inc_st = ctrl_state(&inc_t, inp.hover, inp.pressed, enabled);
+            if matches!(inc_st, ControlState::Hover | ControlState::Pressed) {
+                let bg = if inc_st == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+                c.fill_round(inc.inset(2.0, 2.0).d2d(), 4.0 * u, bg)?;
             }
             c.text("−", dec.d2d(), 14.0 * u, fg, Align::Centre)?;
             c.text("+", inc.d2d(), 14.0 * u, fg, Align::Centre)?;
@@ -1292,7 +1323,10 @@ fn paint_row(
                 Value::Text(s) => s.as_str(),
                 _ => "",
             };
-            c.text(text, rect(val_x, b.y, val_w, b.h), 13.0 * u, t.text_2, Align::Trailing)?;
+            let info_r = rect(val_x, b.y, val_w, b.h);
+            c.push_clip(info_r);
+            c.text(text, info_r, 13.0 * u, t.text_2, Align::Trailing)?;
+            c.pop_clip();
         }
         Kind::Button => {
             let label = match &val {
@@ -1304,7 +1338,9 @@ fn paint_row(
             let bb = Box2::new(b.x + b.w - pad - bw, b.y + (b.h - bh) * 0.5, bw, bh);
             let target = Target::RowButton(row.id.clone());
             let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
+            c.push_clip(bb.d2d());
             paint_button(c, t, u, bb, ButtonProps { label, icon: None, style: ButtonStyle::Normal, state: st })?;
+            c.pop_clip();
             if enabled {
                 hits.push(Hit { rect: bb, target, slider_range: None });
             }
@@ -1312,10 +1348,6 @@ fn paint_row(
         Kind::Expander => {
             let open = matches!(val, Value::Bool(true));
             let target = Target::RowExpander(row.id.clone());
-            let st = ctrl_state(&target, inp.hover, inp.pressed, true);
-            if st == ControlState::Hover {
-                c.fill_round(b.inset(2.0, 2.0).d2d(), 6.0 * u, t.subtle_hover)?;
-            }
             let sz = (14.0 * u).round();
             let icon = if open { crate::icons::CHEVRON_DOWN } else { crate::icons::ADD };
             c.icon(icon, b.x + b.w - pad - sz, b.y + (b.h - sz) * 0.5, sz, t.text_2)?;
@@ -1496,13 +1528,10 @@ fn paint_shortcuts(
             let add_sz = (32.0 * u).round();
             let right_w = if has_second { field_w * 2.0 + 8.0 * u } else { field_w + 8.0 * u + add_sz };
 
-            c.text(
-                label,
-                rect(rb.x + pad, rb.y, (rb.w - 2.0 * pad - right_w - 12.0 * u).max(80.0), rb.h),
-                14.0 * u,
-                t.text,
-                Align::Leading,
-            )?;
+            let lbl_r = rect(rb.x + pad, rb.y, (rb.w - 2.0 * pad - right_w - 12.0 * u).max(80.0), rb.h);
+            c.push_clip(lbl_r);
+            c.text(label, lbl_r, 14.0 * u, t.text, Align::Leading)?;
+            c.pop_clip();
 
             let mut fx = rb.x + rb.w - pad;
             if !has_second {
@@ -1548,6 +1577,8 @@ fn paint_shortcuts(
 
                 let fill = if is_rec {
                     t.accent_soft
+                } else if kst == ControlState::Pressed {
+                    t.control_pressed
                 } else if kst == ControlState::Hover {
                     t.control_hover
                 } else {
@@ -1588,13 +1619,10 @@ fn paint_shortcuts(
                     t.text
                 };
                 let clear_space = if !raw.is_empty() && !is_rec { 28.0 * u } else { 10.0 * u };
-                c.text(
-                    &shown,
-                    rect(fb.x + 12.0 * u, fb.y, (fb.w - 12.0 * u - clear_space).max(20.0), fb.h),
-                    12.5 * u,
-                    text_col,
-                    Align::Leading,
-                )?;
+                let chord_r = rect(fb.x + 12.0 * u, fb.y, (fb.w - 12.0 * u - clear_space).max(20.0), fb.h);
+                c.push_clip(chord_r);
+                c.text(&shown, chord_r, 12.5 * u, text_col, Align::Leading)?;
+                c.pop_clip();
                 hits.push(Hit { rect: fb, target: rec_t, slider_range: None });
                 if let Some(tip) = warn_tip {
                     tip_zones.push((fb, tip.to_owned()));
@@ -1604,7 +1632,8 @@ fn paint_shortcuts(
                     let cb = Box2::new(fb.x + fb.w - 26.0 * u, fb.y + 4.0 * u, 22.0 * u, fb.h - 8.0 * u);
                     let ct = Target::ShortcutClear(action, slot);
                     let cst = ctrl_state(&ct, inp.hover, inp.pressed, true);
-                    let ccol = if cst == ControlState::Hover { t.text } else { t.text_3 };
+                    let ccol =
+                        if matches!(cst, ControlState::Hover | ControlState::Pressed) { t.text } else { t.text_3 };
                     c.icon(crate::icons::DISMISS, cb.x + 5.0 * u, cb.y + (cb.h - 11.0 * u) * 0.5, 11.0 * u, ccol)?;
                     hits.push(Hit { rect: cb, target: ct, slider_range: None });
                 }
@@ -1657,8 +1686,10 @@ fn paint_update_card(
     };
     let text_x = x + pad + 32.0 * u;
     let text_w = (w - 2.0 * pad - 32.0 * u - right_w - 14.0 * u).max(80.0);
+    c.push_clip(rect(text_x, y + 8.0 * u, text_w, card_h - 16.0 * u));
     c.text(&v.title, rect(text_x, y + 14.0 * u, text_w, 20.0 * u), 14.0 * u, t.text, Align::Leading)?;
     c.text(&v.detail, rect(text_x, y + 36.0 * u, text_w, 18.0 * u), 12.5 * u, t.text_2, Align::Leading)?;
+    c.pop_clip();
 
     if has_progress {
         let target_p = if v.stage == UpdateStage::Restarting { 1.0 } else { v.progress };
@@ -1710,8 +1741,10 @@ fn paint_notes_fold(
 
     let nb = Box2::new(x, y, w, hdr_h);
     let nt = Target::UpdateNotesToggle;
-    if ctrl_state(&nt, inp.hover, inp.pressed, true) == ControlState::Hover {
-        c.fill_round(nb.inset(2.0, 2.0).d2d(), 6.0 * u, t.subtle_hover)?;
+    let nst = ctrl_state(&nt, inp.hover, inp.pressed, true);
+    if matches!(nst, ControlState::Hover | ControlState::Pressed) {
+        let bg = if nst == ControlState::Pressed { t.subtle_pressed } else { t.subtle_hover };
+        c.fill_round(nb.inset(2.0, 2.0).d2d(), 6.0 * u, bg)?;
     }
     c.icon(crate::icons::SPARKLE, x + pad, y + (hdr_h - 16.0 * u) * 0.5, 16.0 * u, t.text_2)?;
     c.text(
@@ -1761,8 +1794,11 @@ fn paint_about(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32,
     for line in inp.about_lines {
         let ch = (64.0 * u).round();
         paint_card(c, t, u, Box2::new(x, y, w, ch))?;
-        c.text(&line.text, rect(x + pad, y + 12.0 * u, w - 2.0 * pad, 20.0 * u), 14.0 * u, t.text, Align::Leading)?;
-        c.text(&line.detail, rect(x + pad, y + 34.0 * u, w - 2.0 * pad, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
+        let cw = (w - 2.0 * pad).max(40.0);
+        c.push_clip(rect(x + pad, y + 8.0 * u, cw, ch - 16.0 * u));
+        c.text(&line.text, rect(x + pad, y + 12.0 * u, cw, 20.0 * u), 14.0 * u, t.text, Align::Leading)?;
+        c.text(&line.detail, rect(x + pad, y + 34.0 * u, cw, 16.0 * u), 12.0 * u, t.text_3, Align::Leading)?;
+        c.pop_clip();
         y += ch + 8.0 * u;
     }
 
@@ -1770,20 +1806,17 @@ fn paint_about(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32,
     if let Some(log_dir) = vixeeny_common::paths::log_dir() {
         let ch = (64.0 * u).round();
         paint_card(c, t, u, Box2::new(x, y, w, ch))?;
-        c.text(
-            tr(Key::UiLogs, inp.lang),
-            rect(x + pad, y + 12.0 * u, w - 2.0 * pad, 20.0 * u),
-            14.0 * u,
-            t.text,
-            Align::Leading,
-        )?;
+        let cw = (w - 2.0 * pad).max(40.0);
+        c.push_clip(rect(x + pad, y + 8.0 * u, cw, ch - 16.0 * u));
+        c.text(tr(Key::UiLogs, inp.lang), rect(x + pad, y + 12.0 * u, cw, 20.0 * u), 14.0 * u, t.text, Align::Leading)?;
         c.text(
             &log_dir.display().to_string(),
-            rect(x + pad, y + 34.0 * u, w - 2.0 * pad, 16.0 * u),
+            rect(x + pad, y + 34.0 * u, cw, 16.0 * u),
             12.0 * u,
             t.text_3,
             Align::Leading,
         )?;
+        c.pop_clip();
         y += ch + 24.0 * u;
     }
 
@@ -1862,13 +1895,13 @@ fn paint_flyout(
     }
     let menu_w = max_opt_w.min(inp.w as f32 - 24.0 * u);
     let below_y = fly.anchor.y + fly.anchor.h + 4.0 * u;
-    let my = if below_y + full_h <= inp.h as f32 - 8.0 * u {
-        below_y
-    } else {
-        (fly.anchor.y - full_h - 4.0 * u).max(8.0 * u)
-    };
+    let opens_below = below_y + full_h <= inp.h as f32 - 8.0 * u;
+    let my = if opens_below { below_y } else { (fly.anchor.y - 4.0 * u - menu_h).max(8.0 * u) };
     let mx = fly.anchor.x.min((inp.w as f32 - menu_w - 8.0 * u).max(8.0 * u));
     let mb = Box2::new(mx, my, menu_w, menu_h);
+
+    // Absorb clicks on headings, padding, and the scrollbar area so they do not dismiss the flyout.
+    hits.push(Hit { rect: mb, target: Target::FlyoutBg, slider_range: None });
 
     c.shadow(mb.d2d(), 10.0 * u, 20.0 * u, 6.0 * u, Rgba([0.0, 0.0, 0.0, 0.35 * k]))?;
     c.fill_round(mb.d2d(), 10.0 * u, t.flyout)?;
@@ -1898,18 +1931,17 @@ fn paint_flyout(
         let st = ctrl_state(&target, inp.hover, inp.pressed, true);
         if chosen {
             c.fill_round(ib.d2d(), 6.0 * u, t.selected)?;
+        } else if st == ControlState::Pressed {
+            c.fill_round(ib.d2d(), 6.0 * u, t.subtle_pressed)?;
         } else if st == ControlState::Hover {
             c.fill_round(ib.d2d(), 6.0 * u, t.subtle_hover)?;
         }
         let fg = if opt.caution { t.warning } else { t.text };
         let right_reserve = 28.0 * u + if opt.recommended { rec_badge_w + 8.0 * u } else { 0.0 };
-        c.text(
-            &opt.label,
-            rect(ib.x + 10.0 * u, ib.y, (ib.w - 10.0 * u - right_reserve).max(20.0), ib.h),
-            13.0 * u,
-            fg,
-            Align::Leading,
-        )?;
+        let opt_r = rect(ib.x + 10.0 * u, ib.y, (ib.w - 10.0 * u - right_reserve).max(20.0), ib.h);
+        c.push_clip(opt_r);
+        c.text(&opt.label, opt_r, 13.0 * u, fg, Align::Leading)?;
+        c.pop_clip();
         if opt.recommended {
             let bh = (18.0 * u).round();
             let bx = ib.x + ib.w - 26.0 * u - rec_badge_w;
@@ -1976,6 +2008,7 @@ fn paint_confirm_modal(
     let mx = ((wf - mw) * 0.5).round();
     let my = ((hf - mh) * 0.5 + (1.0 - k) * 10.0 * u).round();
     let mb = Box2::new(mx, my, mw, mh);
+    hits.push(Hit { rect: mb, target: Target::ModalCard, slider_range: None });
 
     c.shadow(mb.d2d(), 10.0 * u, 24.0 * u, 8.0 * u, Rgba([0.0, 0.0, 0.0, 0.35 * k]))?;
     c.fill_round(mb.d2d(), 10.0 * u, t.flyout)?;

@@ -168,8 +168,9 @@ impl Theme {
         // Match Windows 11 WinUI 3 `SystemAccentColorLight2` in dark mode and `Dark1` in light mode.
         let (_, _, l) = rgb_to_hsl(base.0[0], base.0[1], base.0[2]);
         let accent = if dark { base.with_lightness(l.max(0.65)) } else { base.with_lightness(l.min(0.42)) };
-        let accent_hover = if dark { base.with_lightness((l.max(0.65) - 0.05).max(0.0)) } else { base.darker(0.12) };
-        let accent_pressed = if dark { base.with_lightness((l.max(0.65) - 0.10).max(0.0)) } else { base.darker(0.22) };
+        let accent_hover = if dark { base.with_lightness((l.max(0.65) - 0.05).max(0.0)) } else { accent.darker(0.10) };
+        let accent_pressed =
+            if dark { base.with_lightness((l.max(0.65) - 0.10).max(0.0)) } else { accent.darker(0.18) };
         let pick = |d: Rgba, l: Rgba| if dark { d } else { l };
         let bg = pick(Rgba::hex(0x141416, 255), Rgba::hex(0xf6f6f7, 255)).with_alpha(if mica { 0.8 } else { 1.0 });
         let card = if mica {
