@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What a setting does and what to choose, shown on hover over its label. Only where there is something useful
-//! to say: obvious settings have none.
+//! What a setting does and what to choose, shown on hover over its label. Only where there is something useful to say:
+//! obvious settings have none.
 
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::Lang;
@@ -27,7 +27,7 @@ pub fn info(id: &str, env: &Env, config: &Config) -> Option<String> {
     }
     // The encoder's own options are `p:<key>`.
     let key = id;
-    if id.starts_with("template:") {
+    if id == "template" || id.starts_with("template:") {
         return pick(
             "The name given to each file.\n{app}: the app's name.\n{date}: the day of the capture.\n{time}: the time of the capture.",
             "Le nom donné à chaque fichier.\n{app} : nom de l'app.\n{date} : le jour de la capture.\n{time} : l'heure de la capture.",

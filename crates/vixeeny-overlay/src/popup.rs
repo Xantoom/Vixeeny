@@ -303,16 +303,20 @@ fn menu_theme(dark: bool) {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     type SetMode = unsafe extern "system" fn(i32) -> i32;
     type Flush = unsafe extern "system" fn();
-    // SAFETY: uxtheme stays loaded; the ordinals have had these signatures since 1903.
-    unsafe {
-        let Ok(lib) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else {
-            return;
-        };
-        let set = GetProcAddress(lib, windows::core::PCSTR(135 as *const u8));
-        let flush = GetProcAddress(lib, windows::core::PCSTR(136 as *const u8));
-        if let (Some(set), Some(flush)) = (set, flush) {
-            let set: SetMode = std::mem::transmute(set);
-            let flush: Flush = std::mem::transmute(flush);
+    static FUNCS: std::sync::OnceLock<Option<(SetMode, Flush)>> = std::sync::OnceLock::new();
+    let funcs = *FUNCS.get_or_init(|| {
+        // SAFETY: uxtheme stays loaded for the process; the ordinals have had these signatures since Windows 10 1903.
+        unsafe {
+            let lib = LoadLibraryW(windows::core::w!("uxtheme.dll")).ok()?;
+            let set = GetProcAddress(lib, windows::core::PCSTR(135 as *const u8))?;
+            let flush = GetProcAddress(lib, windows::core::PCSTR(136 as *const u8))?;
+            type FarProc = unsafe extern "system" fn() -> isize;
+            Some((std::mem::transmute::<FarProc, SetMode>(set), std::mem::transmute::<FarProc, Flush>(flush)))
+        }
+    });
+    if let Some((set, flush)) = funcs {
+        // SAFETY: valid uxtheme function pointers resolved above.
+        unsafe {
             // 2: force dark, 3: force light.
             set(if dark { 2 } else { 3 });
             flush();

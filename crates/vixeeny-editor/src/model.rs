@@ -143,9 +143,10 @@ impl Annotation {
                 Rect::from_corners(*from, *to).inflate(style.width / 2.0 + arrow_head(style.width))
             }
             Self::Rect { rect, style, .. } | Self::Ellipse { rect, style, .. } => rect.inflate(style.width / 2.0),
-            Self::Text { pos, text, size, .. } => {
-                let (_, w, h) = text::layout(text, *size);
-                Rect::new(pos.x, pos.y, w, h)
+            Self::Text { pos, text, size, background, .. } => {
+                let (w, h) = text::measure(text, *size);
+                let rect = Rect::new(pos.x, pos.y, w, h);
+                if background.is_some() { rect.inflate(size * 0.2) } else { rect }
             }
             Self::Blur { rect, .. } | Self::Pixelate { rect, .. } => *rect,
             Self::Marker { center, radius, .. } => {

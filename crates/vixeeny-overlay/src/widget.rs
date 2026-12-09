@@ -543,7 +543,7 @@ impl Inner {
             self.scale.SetScaleX2(size)?;
             self.scale.SetScaleY2(size)?;
         }
-        self.refresh();
+        self.tick();
         self.popup.show(gfx)?;
         if motion {
             // SAFETY: plain property calls with animations of the same device.
@@ -597,6 +597,7 @@ impl Inner {
             Then::Close => self.closed.set(true),
             Then::Withdraw => {
                 if self.shown.replace(false) {
+                    self.timer(TICK_TIMER, None);
                     self.hide_tip();
                     self.popup.withdraw();
                 }
@@ -833,6 +834,8 @@ impl Inner {
                     } else {
                         self.hide_tip();
                     }
+                } else {
+                    return Some(LRESULT(0));
                 }
             }
             popup::WM_MOUSELEAVE => {
@@ -1003,11 +1006,11 @@ impl Widget {
     /// [`Widget::close`].
     pub fn run(&self) -> Result<()> {
         let inner = &self.inner;
-        inner.tick();
         if !inner.alerts_only || inner.look.borrow().alert != Alert::None {
             inner.appear()?;
         }
         popup::pump_while(|| !inner.closed.get());
+        inner.timer(TICK_TIMER, None);
         inner.hide_tip();
         inner.popup.hide();
         Ok(())

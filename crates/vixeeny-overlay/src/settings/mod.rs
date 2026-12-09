@@ -295,6 +295,7 @@ struct Inner {
     print_screen_kept: bool,
     shortcut_error: Option<(ActionId, usize, String)>,
     mic_level: f32,
+    last_meter_spec: Option<Option<String>>,
     update: UpdateView,
     notes_open: bool,
     about_lines: Vec<Line>,
@@ -367,25 +368,20 @@ impl Inner {
         if self.section == Section::About {
             self.overview = vixeeny_settings::machine::overview(&self.env);
         }
-        let source = self.env.machine.screens.first().map_or((1920, 1080), |s| (s.width.max(1), s.height.max(1)));
+        let source = self
+            .env
+            .machine
+            .screens
+            .iter()
+            .find(|s| s.primary)
+            .or_else(|| self.env.machine.screens.first())
+            .map_or((1920, 1080), |s| (s.width.max(1), s.height.max(1)));
         self.notice = match self.section {
             Section::Recording => video_problems(&self.config, source, self.env.lang).join(" · "),
             Section::Replay => replay_problems(&self.config, source, self.env.lang).join(" · "),
             _ => String::new(),
         };
-        let defaults = Config::default();
-        self.page_changed = match self.section {
-            Section::About => false,
-            Section::Shortcuts => self.config.hotkeys != defaults.hotkeys,
-            _ => self.rows_cache.iter().any(|r| {
-                let row_diff = |row: &Row| {
-                    row.enabled()
-                        && !matches!(row.kind, Kind::Button | Kind::Expander | Kind::Header | Kind::Info)
-                        && row.value(&self.config) != row.value(&defaults)
-                };
-                row_diff(r) || r.unit_choice.as_deref().is_some_and(row_diff)
-            }),
-        };
+        self.page_changed = vixeeny_settings::differs(self.section, &self.config);
         if !self.search_query.trim().is_empty() {
             self.search_hits = search(&self.search_query, &self.env, &self.config);
         } else {
@@ -415,20 +411,28 @@ impl Inner {
         self.update_meter();
     }
 
-    fn update_meter(&self) {
-        if let Some(cb) = &self.on_meter {
-            let spec = if self.section == Section::Recording {
-                self.config
-                    .video
-                    .audio
-                    .tracks
-                    .iter()
-                    .flat_map(|tr| tr.sources.iter())
-                    .find(|s| s.starts_with("mic:"))
-                    .cloned()
-            } else {
-                None
-            };
+    fn update_meter(&mut self) {
+        let Some(cb) = self.on_meter.clone() else {
+            return;
+        };
+        let find_mic = |audio: &vixeeny_common::config::Audio| {
+            let is_mic = |s: &&String| s.as_str() == "mic" || s.starts_with("mic:");
+            audio
+                .sources
+                .iter()
+                .find(is_mic)
+                .or_else(|| audio.tracks.iter().flat_map(|tr| tr.sources.iter()).find(is_mic))
+                .cloned()
+        };
+        let spec = match self.section {
+            Section::Recording => find_mic(&self.config.video.audio),
+            Section::Replay if self.config.replay.enabled && !self.config.replay.same_as_video => {
+                find_mic(&self.config.replay.video.audio)
+            }
+            _ => None,
+        };
+        if self.last_meter_spec.as_ref() != Some(&spec) {
+            self.last_meter_spec = Some(spec.clone());
             cb(spec);
         }
     }
@@ -481,28 +485,8 @@ impl Inner {
     }
 
     fn reset_current_page(&mut self) {
-        let defaults = Config::default();
-        if self.section == Section::Shortcuts {
-            self.config.hotkeys = defaults.hotkeys;
-            self.notify_change();
-            return;
-        }
-        let mut changed = false;
-        let mut reset_one = |row: &Row| {
-            if row.enabled() && !matches!(row.kind, Kind::Button | Kind::Expander | Kind::Header | Kind::Info) {
-                let def = row.value(&defaults);
-                if row.value(&self.config) != def && row.apply(&mut self.config, def).is_ok() {
-                    changed = true;
-                }
-            }
-        };
-        for row in &self.rows_cache {
-            reset_one(row);
-            if let Some(unit) = row.unit_choice.as_deref() {
-                reset_one(unit);
-            }
-        }
-        if changed {
+        if vixeeny_settings::differs(self.section, &self.config) {
+            vixeeny_settings::reset(self.section, &mut self.config);
             self.notify_change();
         }
     }
@@ -1483,6 +1467,7 @@ impl SettingsPanel {
             print_screen_kept: false,
             shortcut_error: None,
             mic_level: 0.0,
+            last_meter_spec: None,
             update: UpdateView::default(),
             notes_open: true,
             about_lines: Vec::new(),

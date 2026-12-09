@@ -417,7 +417,12 @@ pub(crate) fn image_extension(format: &str) -> &'static str {
 }
 
 fn video_extension(container: &str) -> String {
-    if container == "mkv" { ".mkv" } else { ".mp4" }.into()
+    match container {
+        "mkv" => ".mkv",
+        "webm" => ".webm",
+        _ => ".mp4",
+    }
+    .into()
 }
 
 /// Encoding options for one capture kind, using its profile in the region slot.

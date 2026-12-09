@@ -510,7 +510,8 @@ fn slider(
     set: impl Fn(&mut Config, i64) + 'static,
 ) -> Row {
     // The value it comes with is the one advised, marked on the track.
-    let advised = get(&Config::default());
+    static DEFAULT: std::sync::LazyLock<Config> = std::sync::LazyLock::new(Config::default);
+    let advised = get(&DEFAULT);
     let mut r = number(id, label, (min, max, step), get, set);
     r.kind = Kind::Slider { min, max, step };
     r.mark = Some(advised);
@@ -730,10 +731,12 @@ pub fn matches(query: &str, text: &str) -> bool {
 
 /// The settings whose name answers `query`, page by page, the folded ones included.
 pub fn search(query: &str, env: &Env, config: &Config) -> Vec<Found> {
-    let mut env = env.clone();
-    for kind in vixeeny_common::config::ImageKind::ALL {
-        env.open.insert(format!("image:{}:encoding", kind.name()));
+    let query = folded(query);
+    let wanted: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if wanted.is_empty() {
+        return Vec::new();
     }
+    let mut env = env.clone();
     env.open.insert("expert_video".into());
     env.open.insert(format!("{}expert_video", pages::REPLAY_PREFIX));
     Section::ALL
@@ -742,7 +745,12 @@ pub fn search(query: &str, env: &Env, config: &Config) -> Vec<Found> {
             rows(section, &env, config)
                 .into_iter()
                 .filter(|r| !matches!(r.kind, Kind::Header | Kind::Expander))
-                .filter(|r| matches(query, &r.label))
+                .filter(|r| {
+                    let text = folded(&r.label);
+                    let words: Vec<&str> =
+                        text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+                    wanted.iter().all(|q| words.iter().any(|w| w.starts_with(q)))
+                })
                 .map(move |r| Found { section, id: r.id, label: r.label })
         })
         .collect()
@@ -759,10 +767,8 @@ pub fn replay_problems(config: &Config, source: (u32, u32), lang: Lang) -> Vec<S
 
 /// Things wrong with the current video settings, for the user to read (empty when fine).
 pub fn video_problems(config: &Config, source: (u32, u32), lang: Lang) -> Vec<String> {
-    use vixeeny_encode::registry::Registry;
     use vixeeny_encode::validate::{Context, Severity, validate};
-    static REGISTRY: std::sync::LazyLock<Option<Registry>> = std::sync::LazyLock::new(|| Registry::builtin().ok());
-    let Some(registry) = REGISTRY.as_ref() else {
+    let Some(registry) = encoders::registry() else {
         return Vec::new();
     };
     let ctx = Context { registry, source, probe: None };

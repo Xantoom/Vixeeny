@@ -164,8 +164,12 @@ pub fn set_on_card(d3d: Option<&ID3D11Device>, window: &Window<'_>, setting: &Se
     // The window in linear light.
     let linear = match window {
         Window::Sdr { stride, bgra, .. } => {
+            let min_bytes = (wh as usize - 1).saturating_mul(*stride).saturating_add(ww as usize * 4);
+            if *stride < ww as usize * 4 || bgra.len() < min_bytes {
+                return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+            }
             let props = props(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE);
-            // SAFETY: `bgra` holds `wh` rows `stride` bytes apart.
+            // SAFETY: `bgra` was verified to hold `wh` rows `stride` bytes apart.
             let srgb = unsafe { dc.CreateBitmap(window_size, Some(bgra.as_ptr().cast()), *stride as u32, &props)? };
             let linear = target(&dc, (ww, wh), float)?;
             let image = convert(&dc, &srgb.cast()?, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SCRGB)?;
@@ -185,8 +189,11 @@ pub fn set_on_card(d3d: Option<&ID3D11Device>, window: &Window<'_>, setting: &Se
             linear
         }
         Window::Hdr { rgba, .. } => {
+            if rgba.len() < (ww as usize).saturating_mul(wh as usize).saturating_mul(4) {
+                return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+            }
             let props = props(float, D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE);
-            // SAFETY: `rgba` holds `wh` rows of `ww` pixels of 4 floats.
+            // SAFETY: `rgba` was verified to hold `wh` rows of `ww` pixels of 4 floats.
             unsafe { dc.CreateBitmap(window_size, Some(rgba.as_ptr().cast()), ww * 16, &props)? }
         }
     };

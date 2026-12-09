@@ -1204,7 +1204,12 @@ impl Inner {
                 return Some(LRESULT(1));
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                if !self.key(wparam.0 as u16) {
+                let vk = wparam.0 as u16;
+                // Never swallow Alt+F4 even when a dropdown menu is open.
+                if msg == WM_SYSKEYDOWN && vk == 0x73 {
+                    return None;
+                }
+                if !self.key(vk) {
                     return None;
                 }
             }
@@ -1222,9 +1227,16 @@ impl Inner {
                     Some(drag) => self.drag_to(drag, x),
                     None => {
                         let at = self.target_at(x, y);
-                        self.hover.set(at);
-                        if let (Target::Item(i), Some(menu)) = (at, self.menu.borrow_mut().as_mut()) {
+                        let hover_changed = self.hover.replace(at) != at;
+                        let mut menu_changed = false;
+                        if let (Target::Item(i), Some(menu)) = (at, self.menu.borrow_mut().as_mut())
+                            && menu.hover != Some(i)
+                        {
                             menu.hover = Some(i);
+                            menu_changed = true;
+                        }
+                        if !hover_changed && !menu_changed {
+                            return Some(LRESULT(0));
                         }
                     }
                 }

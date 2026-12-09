@@ -405,9 +405,7 @@ impl Drawing {
                 Annotation::Blur { rect, .. } | Annotation::Pixelate { rect, .. } => {
                     effect_rect(rect, w, h).map(|r| (r, a))
                 }
-                Annotation::Highlight { .. } => {
-                    Some((D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 }, a))
-                }
+                Annotation::Highlight { .. } => effect_rect(&a.bounds().inflate(2.0), w, h).map(|r| (r, a)),
                 _ => None,
             };
             let Some((r, a)) = below else {

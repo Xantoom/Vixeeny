@@ -95,6 +95,7 @@ pub struct Gfx {
     pub dcomp: IDCompositionDesktopDevice,
     dwrite: IDWriteFactory,
     inter: Option<IDWriteFontCollection>,
+    inter_loader: Option<windows::Win32::Graphics::DirectWrite::IDWriteInMemoryFontFileLoader>,
     icons: RefCell<HashMap<usize, Option<ID2D1PathGeometry>>>,
     formats: RefCell<HashMap<FormatKey, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>>,
 }
@@ -103,25 +104,45 @@ pub(crate) fn d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     Ok(vixeeny_platform::d3d::device(None, driver, D3D11_CREATE_DEVICE_BGRA_SUPPORT)?.0)
 }
 
-/// The Inter font as a DirectWrite collection (from the bytes in the binary).
-fn inter_collection(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
+/// The Inter font as a DirectWrite collection (from the bytes in the binary), with its registered loader.
+fn inter_collection(
+    dwrite: &IDWriteFactory,
+) -> Result<(IDWriteFontCollection, windows::Win32::Graphics::DirectWrite::IDWriteInMemoryFontFileLoader)> {
     let factory: IDWriteFactory5 = dwrite.cast()?;
     // SAFETY: `INTER` is a static, so the memory the font file refers to lives as long as the process; the loader is
-    // registered before it is used.
+    // registered before it is used and unregistered on `Drop for Gfx`.
     unsafe {
         let loader = factory.CreateInMemoryFontFileLoader()?;
         factory.RegisterFontFileLoader(&loader)?;
-        let file = loader.CreateInMemoryFontFileReference(
-            &factory,
-            INTER.as_ptr().cast(),
-            u32::try_from(INTER.len()).unwrap_or(u32::MAX),
-            None,
-        )?;
-        let builder = factory.CreateFontSetBuilder()?;
-        builder.AddFontFile(&file)?;
-        let set = builder.CreateFontSet()?;
-        let collection = factory.CreateFontCollectionFromFontSet(&set)?;
-        collection.cast()
+        let res = (|| -> Result<IDWriteFontCollection> {
+            let file = loader.CreateInMemoryFontFileReference(
+                &factory,
+                INTER.as_ptr().cast(),
+                u32::try_from(INTER.len()).unwrap_or(u32::MAX),
+                None,
+            )?;
+            let builder = factory.CreateFontSetBuilder()?;
+            builder.AddFontFile(&file)?;
+            let set = builder.CreateFontSet()?;
+            let collection = factory.CreateFontCollectionFromFontSet(&set)?;
+            collection.cast()
+        })();
+        match res {
+            Ok(collection) => Ok((collection, loader)),
+            Err(e) => {
+                let _ = factory.UnregisterFontFileLoader(&loader);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        if let Some(loader) = self.inter_loader.take() {
+            // SAFETY: registered on this factory in `inter_collection`.
+            let _ = unsafe { self.dwrite.UnregisterFontFileLoader(&loader) };
+        }
     }
 }
 
@@ -243,8 +264,25 @@ impl Gfx {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             (factory, d2d, dc, dcomp, dwrite)
         };
-        let inter = inter_collection(&dwrite).map_err(|e| tracing::warn!("the Inter font is not available: {e}")).ok();
-        Ok(Self { d3d, factory, d2d, dc, dcomp, dwrite, inter, icons: RefCell::default(), formats: RefCell::default() })
+        let (inter, inter_loader) = match inter_collection(&dwrite) {
+            Ok((c, l)) => (Some(c), Some(l)),
+            Err(e) => {
+                tracing::warn!("the Inter font is not available: {e}");
+                (None, None)
+            }
+        };
+        Ok(Self {
+            d3d,
+            factory,
+            d2d,
+            dc,
+            dcomp,
+            dwrite,
+            inter,
+            inter_loader,
+            icons: RefCell::default(),
+            formats: RefCell::default(),
+        })
     }
 
     /// A transparent surface of `w`×`h` pixels for drawn content.

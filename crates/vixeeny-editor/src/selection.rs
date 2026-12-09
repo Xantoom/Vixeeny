@@ -233,7 +233,11 @@ impl Selection {
     }
 
     fn keep_min(&self, r: Rect) -> Rect {
-        Rect::new(r.x, r.y, r.w.max(MIN_SIDE), r.h.max(MIN_SIDE))
+        let w = r.w.max(MIN_SIDE).min(self.bounds.w);
+        let h = r.h.max(MIN_SIDE).min(self.bounds.h);
+        let x = r.x.clamp(self.bounds.x, (self.bounds.right() - w).max(self.bounds.x));
+        let y = r.y.clamp(self.bounds.y, (self.bounds.bottom() - h).max(self.bounds.y));
+        Rect::new(x, y, w, h)
     }
 
     /// Forgets the zone (to start over).

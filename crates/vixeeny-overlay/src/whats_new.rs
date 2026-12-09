@@ -128,11 +128,12 @@ impl State {
 
         let inner_pad = (20.0 * u).round();
         let text_w = (card_box.w - 2.0 * inner_pad - 8.0 * u).max(60.0);
-        let msg_h = if self.texts.message.is_empty() {
-            0.0
+        let msg_p = if self.texts.message.is_empty() {
+            None
         } else {
-            self.gfx.paragraph(&self.texts.message, 13.0 * u, false, text_w)?.height + 8.0 * u
+            Some(self.gfx.paragraph(&self.texts.message, 13.0 * u, false, text_w)?)
         };
+        let msg_h = msg_p.as_ref().map_or(0.0, |p| p.height + 8.0 * u);
         let notes_h = measure_notes(&self.gfx, u, &self.texts.notes, text_w)?;
         let total_h = inner_pad * 2.0 + msg_h + notes_h;
         self.max_scroll = (total_h - card_box.h).max(0.0);
@@ -153,11 +154,6 @@ impl State {
             false,
             (ok_box.x - (toggle_box.x + toggle_box.w + 12.0 * u) - 12.0 * u).max(40.0),
         )?;
-        let msg_p = if self.texts.message.is_empty() {
-            None
-        } else {
-            Some(self.gfx.paragraph(&self.texts.message, 13.0 * u, false, text_w)?)
-        };
 
         let Some(surface) = self.surface.as_ref() else {
             return Ok(());

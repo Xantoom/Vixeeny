@@ -49,6 +49,23 @@ pub fn layout(text: &str, size: f32) -> (Vec<Glyph>, f32, f32) {
     (glyphs, width, lines.max(1) as f32 * line_height)
 }
 
+/// Width and height of `text` at `size` without allocating glyph positions.
+pub fn measure(text: &str, size: f32) -> (f32, f32) {
+    let font = font();
+    let line_height = size * 1.25;
+    let mut width = 0.0_f32;
+    let mut lines = 0usize;
+    for line in text.split('\n') {
+        lines += 1;
+        let mut x = 0.0_f32;
+        for ch in line.chars() {
+            x += font.metrics(ch, size).advance_width;
+        }
+        width = width.max(x);
+    }
+    (width, lines.max(1) as f32 * line_height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

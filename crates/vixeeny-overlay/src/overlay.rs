@@ -1544,13 +1544,34 @@ impl Overlay {
             handle_side,
         };
         let base = session.base();
-        let mut panes = Vec::with_capacity(screens.len());
-        for s in screens {
-            let hwnd = window::create(wndproc, s.position.0, s.position.1, s.size.0, s.size.1)?;
-            let pane = Pane::new(&gfx, &solids, hwnd, s.position, s.size, s.area)?;
-            // This window's part of the frozen image, uploaded once.
-            upload_frozen(&gfx, &pane, base)?;
-            panes.push(pane);
+        let mut panes: Vec<Pane> = Vec::with_capacity(screens.len());
+        let build = (|| -> Result<(), OverlayError> {
+            for s in screens {
+                let hwnd = window::create(wndproc, s.position.0, s.position.1, s.size.0, s.size.1)?;
+                let pane = match Pane::new(&gfx, &solids, hwnd, s.position, s.size, s.area) {
+                    Ok(pane) => pane,
+                    Err(e) => {
+                        // SAFETY: window just created on this thread.
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                        return Err(e.into());
+                    }
+                };
+                // This window's part of the frozen image, uploaded once.
+                if let Err(e) = upload_frozen(&gfx, &pane, base) {
+                    // SAFETY: window just created on this thread.
+                    let _ = unsafe { DestroyWindow(pane.hwnd) };
+                    return Err(e.into());
+                }
+                panes.push(pane);
+            }
+            Ok(())
+        })();
+        if let Err(e) = build {
+            for pane in &panes {
+                // SAFETY: windows just created on this thread.
+                let _ = unsafe { DestroyWindow(pane.hwnd) };
+            }
+            return Err(e);
         }
         let first_hwnd = panes.first().map_or(0, |p| p.hwnd.0 as usize);
         let shared = Rc::new(Shared {
@@ -1687,12 +1708,21 @@ impl Overlay {
                 DispatchMessageW(&msg);
             }
         }
-        for p in &shared.panes {
-            // SAFETY: the windows were created by this thread.
+        Ok(())
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        for p in &self.shared.panes {
+            // SAFETY: the windows were created by this thread; `DestroyWindow` is a no-op if already destroyed.
             let _ = unsafe { DestroyWindow(p.hwnd) };
         }
-        CURRENT.with(|c| *c.borrow_mut() = None);
-        Ok(())
+        CURRENT.with(|c| {
+            if c.borrow().as_ref().and_then(Weak::upgrade).is_some_and(|s| Rc::ptr_eq(&s, &self.shared)) {
+                *c.borrow_mut() = None;
+            }
+        });
     }
 }
 
