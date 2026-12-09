@@ -139,6 +139,13 @@ impl CardToneMap {
     }
 }
 
+/// Drops the cached shader and its strong reference to the last `ID3D11Device` on this thread.
+pub(crate) fn clear() {
+    CARD.with(|card| {
+        *card.borrow_mut() = None;
+    });
+}
+
 /// `area` of `source` (scRGB half floats) tone-mapped to SDR in a staging texture of BGRA pixels, queued on the GPU:
 /// mapping it waits for the work.
 pub(crate) fn stage(

@@ -283,9 +283,12 @@ impl Stitcher {
                 // Coarse-to-fine scan for very wide searches (e.g. `Lost` on tall canvases): step by 4 first, then
                 // evaluate exact positions around the best coarse candidates.
                 const STEP: usize = 4;
-                let mut coarse: Vec<(isize, Score)> =
-                    (from..=to).step_by(STEP).filter_map(|p| self.score(seen, p).map(|s| (p, s))).collect();
-                coarse.sort_by_key(|(_, s)| s.cost);
+                let enough = self.enough(seen);
+                let mut coarse: Vec<(isize, Score)> = (from..=to)
+                    .step_by(STEP)
+                    .filter_map(|p| self.score(seen, p).filter(|s| s.rows >= enough).map(|s| (p, s)))
+                    .collect();
+                coarse.sort_by(|a, b| a.1.mean().total_cmp(&b.1.mean()));
                 let mut seen_pos = std::collections::HashSet::new();
                 let mut refined = Vec::new();
                 for (center, _) in coarse.into_iter().take(8) {
@@ -431,7 +434,14 @@ impl Stitcher {
         let (width, _) = self.size?;
         let height = self.canvas.len();
         let mut data = Vec::with_capacity(height * width as usize * 4);
-        let mut layer = self.layered.then(Vec::new);
+        let row_layer_len = self
+            .canvas
+            .above
+            .first()
+            .or_else(|| self.canvas.below.first())
+            .and_then(|r| r.layer.as_ref())
+            .map_or(0, |b| b.len());
+        let mut layer = self.layered.then(|| Vec::with_capacity(height * row_layer_len));
         let Canvas { above, below } = self.canvas;
         // Each row goes once copied: the rows and the image are never both whole in memory.
         for row in above.into_iter().rev().chain(below) {

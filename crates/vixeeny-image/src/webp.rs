@@ -6,7 +6,7 @@ use std::ffi::c_void;
 
 use libwebp_sys::{
     WebPConfig, WebPEncode, WebPMemoryWrite, WebPMemoryWriter, WebPMemoryWriterClear, WebPMemoryWriterInit,
-    WebPPicture, WebPPictureFree, WebPPictureImportRGB,
+    WebPPicture, WebPPictureFree, WebPPictureImportBGRX,
 };
 
 use crate::{Bgra, ImageError, WebpSettings, icc};
@@ -17,7 +17,6 @@ pub(crate) fn encode(image: &Bgra<'_>, settings: &WebpSettings) -> Result<Vec<u8
     if image.width > 16383 || image.height > 16383 {
         return Err(err("WebP is limited to 16383 pixels per side"));
     }
-    let rgb = image.to_rgb();
     let mut config = WebPConfig::new().map_err(|()| err("config init"))?;
     if settings.lossless {
         // Lossless, the quality is the effort too: libwebp's presets (`cwebp -z`) set both. Up to level 8: level 9
@@ -40,8 +39,9 @@ pub(crate) fn encode(image: &Bgra<'_>, settings: &WebpSettings) -> Result<Vec<u8
     picture.use_argb = i32::from(settings.lossless);
     picture.width = image.width as i32;
     picture.height = image.height as i32;
-    // SAFETY: `rgb` holds width × height tightly packed RGB pixels; libwebp copies them.
-    let imported = unsafe { WebPPictureImportRGB(&raw mut picture, rgb.as_ptr(), image.width as i32 * 3) };
+    // SAFETY: `image.data` holds `image.height` rows of `image.width` BGRA pixels with row stride `image.stride`;
+    // libwebp copies them and ignores the alpha byte.
+    let imported = unsafe { WebPPictureImportBGRX(&raw mut picture, image.data.as_ptr(), image.stride as i32) };
     if imported == 0 {
         // SAFETY: frees what the failed import may have allocated.
         unsafe { WebPPictureFree(&raw mut picture) };
@@ -91,14 +91,12 @@ pub(crate) fn with_icc(webp: &[u8], width: u32, height: u32, profile: &[u8]) -> 
     vp8x[0] = 0x20; // ICC profile present
     vp8x[4..7].copy_from_slice(&le24(width - 1));
     vp8x[7..10].copy_from_slice(&le24(height - 1));
-    let mut body = Vec::with_capacity(webp.len() + profile.len() + 32);
-    body.extend_from_slice(b"WEBP");
-    chunk(&mut body, b"VP8X", &vp8x);
-    chunk(&mut body, b"ICCP", profile);
-    body.extend_from_slice(&webp[12..]);
-    let mut out = Vec::with_capacity(body.len() + 8);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
+    let mut out = Vec::with_capacity(webp.len() + profile.len() + 40);
+    out.extend_from_slice(b"RIFF\0\0\0\0WEBP");
+    chunk(&mut out, b"VP8X", &vp8x);
+    chunk(&mut out, b"ICCP", profile);
+    out.extend_from_slice(&webp[12..]);
+    let body_len = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&body_len.to_le_bytes());
     Ok(out)
 }

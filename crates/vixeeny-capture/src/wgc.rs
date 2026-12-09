@@ -72,9 +72,15 @@ impl WgcBackend {
             return Err(CaptureError::Unsupported);
         }
         let started = self.start_monitors(monitors, false, |_| false)?;
-        // What no monitor covers is black, as on an assembled frame.
+        // What no monitor covers is opaque black, as on an assembled frame.
         let covered: u64 = monitors.iter().map(|m| m.rect.area()).sum();
-        let black = (covered < bounds.area()).then(|| vec![0u8; bounds.width as usize * bounds.height as usize * 4]);
+        let black = (covered < bounds.area()).then(|| {
+            let mut buf = vec![0u8; bounds.width as usize * bounds.height as usize * 4];
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            buf
+        });
         let staging = vixeeny_platform::d3d::texture(
             &self.device,
             (bounds.width, bounds.height),
@@ -157,8 +163,21 @@ impl WgcBackend {
             .map_err(os("CreateFreeThreaded"))?;
         let (tx, rx) = channel::<()>();
         let handler = frame_handler(tx);
-        let token = pool.FrameArrived(&handler).map_err(os("FrameArrived"))?;
-        let session = pool.CreateCaptureSession(item).map_err(os("CreateCaptureSession"))?;
+        let token = match pool.FrameArrived(&handler) {
+            Ok(token) => token,
+            Err(e) => {
+                let _ = pool.Close();
+                return Err(os("FrameArrived")(e));
+            }
+        };
+        let session = match pool.CreateCaptureSession(item) {
+            Ok(session) => session,
+            Err(e) => {
+                let _ = pool.RemoveFrameArrived(token);
+                let _ = pool.Close();
+                return Err(os("CreateCaptureSession")(e));
+            }
+        };
         let started =
             Started { pool, session, token, arrived: rx, device: self.device.clone(), context: self.context.clone() };
         // The cursor and border switches need recent Windows builds; ignore their absence.
@@ -178,8 +197,7 @@ impl WgcBackend {
         cursor: bool,
     ) -> Result<HdrFrame, CaptureError> {
         self.grab_item(item, cursor, DirectXPixelFormat::R16G16B16A16Float, |texture| {
-            let raw = read_back(&self.device, &self.context, texture)?;
-            raw_hdr(&raw, area)
+            read_back_hdr_area(&self.device, &self.context, texture, area)
         })
     }
 
@@ -215,8 +233,8 @@ impl WgcBackend {
         match card {
             Ok(raw) => CpuFrame::from_raw(raw.width, raw.height, raw.stride, raw.data),
             Err(_) => {
-                let raw = read_back_area(&self.device, &self.context, texture, area)?;
-                tonemapped(&raw_hdr(&raw, None)?, info, tonemap)
+                let hdr = read_back_hdr_area(&self.device, &self.context, texture, area)?;
+                tonemapped(&hdr, info, tonemap)
             }
         }
     }
@@ -235,13 +253,11 @@ impl WgcBackend {
             // SAFETY: both textures belong to this device with matching dimensions and format.
             unsafe { self.context.CopyResource(&hdr_staging, texture) };
             let toned_raw = map(&self.context, &toned_staging, whole.width, whole.height)?;
-            let hdr_raw = map(&self.context, &hdr_staging, whole.width, whole.height)?;
             let toned = CpuFrame::from_raw(toned_raw.width, toned_raw.height, toned_raw.stride, toned_raw.data)?;
-            let hdr = raw_hdr(&hdr_raw, None)?;
+            let hdr = map_hdr(&self.context, &hdr_staging, whole.width, whole.height)?;
             Ok((toned, hdr))
         } else {
-            let raw = read_back(&self.device, &self.context, texture)?;
-            let hdr = raw_hdr(&raw, None)?;
+            let hdr = read_back_hdr_area(&self.device, &self.context, texture, None)?;
             let toned = tonemapped(&hdr, info, tonemap)?;
             Ok((toned, hdr))
         }
@@ -305,14 +321,6 @@ fn inside(area: Option<&PhysicalRect>, whole: PhysicalRect) -> Result<PhysicalRe
     Ok(area)
 }
 
-/// `area` of RGBA half floats as scRGB.
-fn raw_hdr(raw: &RawFrame, area: Option<&PhysicalRect>) -> Result<HdrFrame, CaptureError> {
-    let area = inside(area, PhysicalRect::new(0, 0, raw.width, raw.height))?;
-    let start = area.y as usize * raw.stride + area.x as usize * 8;
-    let rgba = halves_to_f32(&raw.data[start..], raw.stride, area.width as usize, area.height as usize);
-    Ok(HdrFrame { width: area.width, height: area.height, rgba })
-}
-
 /// GPU → CPU through a staging texture.
 pub(crate) fn read_back(
     device: &ID3D11Device,
@@ -322,13 +330,13 @@ pub(crate) fn read_back(
     read_back_area(device, context, texture, None)
 }
 
-/// Copy the requested pixels on the GPU before allocating or mapping CPU-visible storage.
-fn read_back_area(
+/// Copy `area` of `texture` into a CPU-visible staging texture.
+fn stage_area(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
     area: Option<&PhysicalRect>,
-) -> Result<RawFrame, CaptureError> {
+) -> Result<(ID3D11Texture2D, PhysicalRect), CaptureError> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc` is a valid out-pointer.
     unsafe { texture.GetDesc(&mut desc) };
@@ -351,7 +359,42 @@ fn read_back_area(
             context.CopySubresourceRegion(&staging, 0, 0, 0, 0, texture, 0, Some(&source));
         }
     }
+    Ok((staging, rect))
+}
+
+/// Copy the requested pixels on the GPU before allocating or mapping CPU-visible storage.
+fn read_back_area(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    area: Option<&PhysicalRect>,
+) -> Result<RawFrame, CaptureError> {
+    let (staging, rect) = stage_area(device, context, texture, area)?;
     map(context, &staging, rect.width, rect.height)
+}
+
+/// Copy the requested HDR half-float pixels and convert directly to f32 without an intermediate byte copy.
+fn read_back_hdr_area(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    area: Option<&PhysicalRect>,
+) -> Result<HdrFrame, CaptureError> {
+    let (staging, rect) = stage_area(device, context, texture, area)?;
+    map_hdr(context, &staging, rect.width, rect.height)
+}
+
+/// The half-float rows of a staging texture converted directly to f32 without an intermediate copy.
+fn map_hdr(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> Result<HdrFrame, CaptureError> {
+    let rgba = vixeeny_platform::d3d::read_staging(context, staging, height, |rows, stride| {
+        halves_to_f32(rows, stride, width as usize, height as usize)
+    })?;
+    Ok(HdrFrame { width, height, rgba })
 }
 
 /// The bytes of a staging texture of `width` × `height`, once the GPU has written them.
@@ -445,10 +488,7 @@ impl StillBackend for WgcBackend {
         area: Option<&PhysicalRect>,
         cursor: bool,
     ) -> Result<HdrFrame, CaptureError> {
-        self.start_monitor(monitor, cursor, true)?.finish(|t| {
-            let raw = read_back_area(&self.device, &self.context, t, area)?;
-            raw_hdr(&raw, None)
-        })
+        self.start_monitor(monitor, cursor, true)?.finish(|t| read_back_hdr_area(&self.device, &self.context, t, area))
     }
 
     fn grab_monitor_sdr(
@@ -503,10 +543,7 @@ impl StillBackend for WgcBackend {
             .iter()
             .zip(started)
             .map(|(m, started)| match m.hdr {
-                Some(_) => started.finish(|t| {
-                    let raw = read_back(&self.device, &self.context, t)?;
-                    raw_hdr(&raw, None).map(Shown::Hdr)
-                }),
+                Some(_) => started.finish(|t| read_back_hdr_area(&self.device, &self.context, t, None).map(Shown::Hdr)),
                 None => started.finish(|t| self.read_sdr(t).map(Shown::Sdr)),
             })
             .collect()

@@ -214,8 +214,21 @@ fn start(gpu: &Gpu, monitor: &MonitorInfo, cursor: bool) -> Result<Pending, Capt
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.winrt, format, 1, size)
         .map_err(os("CreateFreeThreaded"))?;
     let (tx, arrived) = channel();
-    let token = pool.FrameArrived(&frame_handler(tx)).map_err(os("FrameArrived"))?;
-    let session = pool.CreateCaptureSession(&item).map_err(os("CreateCaptureSession"))?;
+    let token = match pool.FrameArrived(&frame_handler(tx)) {
+        Ok(token) => token,
+        Err(e) => {
+            let _ = pool.Close();
+            return Err(os("FrameArrived")(e));
+        }
+    };
+    let session = match pool.CreateCaptureSession(&item) {
+        Ok(session) => session,
+        Err(e) => {
+            let _ = pool.RemoveFrameArrived(token);
+            let _ = pool.Close();
+            return Err(os("CreateCaptureSession")(e));
+        }
+    };
     let pending = Pending { pool, session, token, arrived };
     // The cursor and border switches need recent Windows builds; ignore their absence.
     let _ = pending.session.SetIsCursorCaptureEnabled(cursor);
@@ -695,6 +708,7 @@ pub fn read_with(
         if let Ok(mut kept) = READER.lock() {
             *kept = None;
         }
+        crate::card_tonemap::clear();
     }
     result
 }
@@ -807,6 +821,150 @@ impl crate::StillBackend for Held<'_> {
 
     fn grab_window(&mut self, _window: vixeeny_platform::WindowId, _cursor: bool) -> Result<CpuFrame, CaptureError> {
         Err(CaptureError::Unsupported)
+    }
+
+    fn grab_monitors(
+        &mut self,
+        monitors: &[MonitorInfo],
+        _cursor: bool,
+        tonemap: Option<crate::ToneMapFn>,
+    ) -> Result<Vec<CpuFrame>, CaptureError> {
+        let screens: Vec<_> = monitors
+            .iter()
+            .map(|m| {
+                let r = m.rect;
+                self.frozen
+                    .screens
+                    .iter()
+                    .find(|s| (s.x, s.y, s.width, s.height) == (r.x, r.y, r.width, r.height))
+                    .copied()
+                    .ok_or(CaptureError::UnknownMonitor)
+            })
+            .collect::<Result<_, _>>()?;
+        let batch = Frozen { adapter: self.frozen.adapter, screens };
+        let mut results: Vec<Option<Result<CpuFrame, CaptureError>>> = (0..monitors.len()).map(|_| None).collect();
+        read_with(
+            &batch,
+            |s| {
+                let idx = monitors
+                    .iter()
+                    .position(|m| (m.rect.x, m.rect.y, m.rect.width, m.rect.height) == (s.x, s.y, s.width, s.height))?;
+                tonemap.and(monitors[idx].hdr)
+            },
+            false,
+            |screen, rows, data, stride| {
+                if let Some(idx) = monitors.iter().position(|m| {
+                    (m.rect.x, m.rect.y, m.rect.width, m.rect.height)
+                        == (screen.x, screen.y, screen.width, screen.height)
+                }) {
+                    results[idx] = Some(match rows {
+                        Rows::Bgra => CpuFrame::from_raw(screen.width, screen.height, stride, data.to_vec()),
+                        Rows::Halves => match (monitors[idx].hdr, tonemap) {
+                            (Some(info), Some(tm)) => crate::tonemapped(&scrgb(screen, data, stride), &info, tm),
+                            _ => Err(CaptureError::Unsupported),
+                        },
+                    });
+                }
+            },
+        )?;
+        results.into_iter().map(|r| r.ok_or(CaptureError::Unsupported)?).collect()
+    }
+
+    fn grab_monitors_shown(
+        &mut self,
+        monitors: &[MonitorInfo],
+        _cursor: bool,
+    ) -> Result<Vec<crate::Shown>, CaptureError> {
+        let screens: Vec<_> = monitors
+            .iter()
+            .map(|m| {
+                let r = m.rect;
+                self.frozen
+                    .screens
+                    .iter()
+                    .find(|s| (s.x, s.y, s.width, s.height) == (r.x, r.y, r.width, r.height))
+                    .copied()
+                    .ok_or(CaptureError::UnknownMonitor)
+            })
+            .collect::<Result<_, _>>()?;
+        let batch = Frozen { adapter: self.frozen.adapter, screens };
+        let mut results: Vec<Option<Result<crate::Shown, CaptureError>>> = (0..monitors.len()).map(|_| None).collect();
+        read_with(
+            &batch,
+            |_| None,
+            false,
+            |screen, rows, data, stride| {
+                if let Some(idx) = monitors.iter().position(|m| {
+                    (m.rect.x, m.rect.y, m.rect.width, m.rect.height)
+                        == (screen.x, screen.y, screen.width, screen.height)
+                }) {
+                    results[idx] = Some(match rows {
+                        Rows::Bgra => CpuFrame::from_raw(screen.width, screen.height, stride, data.to_vec())
+                            .map(crate::Shown::Sdr),
+                        Rows::Halves => Ok(crate::Shown::Hdr(scrgb(screen, data, stride))),
+                    });
+                }
+            },
+        )?;
+        results.into_iter().map(|r| r.ok_or(CaptureError::Unsupported)?).collect()
+    }
+
+    fn grab_monitors_both(
+        &mut self,
+        monitors: &[MonitorInfo],
+        _cursor: bool,
+        tonemap: crate::ToneMapFn,
+    ) -> Result<Vec<(CpuFrame, Option<HdrFrame>)>, CaptureError> {
+        let screens: Vec<_> = monitors
+            .iter()
+            .map(|m| {
+                let r = m.rect;
+                self.frozen
+                    .screens
+                    .iter()
+                    .find(|s| (s.x, s.y, s.width, s.height) == (r.x, r.y, r.width, r.height))
+                    .copied()
+                    .ok_or(CaptureError::UnknownMonitor)
+            })
+            .collect::<Result<_, _>>()?;
+        let batch = Frozen { adapter: self.frozen.adapter, screens };
+        let mut sdr: Vec<Option<Result<CpuFrame, CaptureError>>> = (0..monitors.len()).map(|_| None).collect();
+        let mut hdr: Vec<Option<HdrFrame>> = (0..monitors.len()).map(|_| None).collect();
+        read_with(
+            &batch,
+            |s| {
+                let idx = monitors
+                    .iter()
+                    .position(|m| (m.rect.x, m.rect.y, m.rect.width, m.rect.height) == (s.x, s.y, s.width, s.height))?;
+                monitors[idx].hdr
+            },
+            true,
+            |screen, rows, data, stride| {
+                if let Some(idx) = monitors.iter().position(|m| {
+                    (m.rect.x, m.rect.y, m.rect.width, m.rect.height)
+                        == (screen.x, screen.y, screen.width, screen.height)
+                }) {
+                    match rows {
+                        Rows::Bgra => {
+                            sdr[idx] = Some(CpuFrame::from_raw(screen.width, screen.height, stride, data.to_vec()));
+                        }
+                        Rows::Halves => {
+                            hdr[idx] = Some(scrgb(screen, data, stride));
+                        }
+                    }
+                }
+            },
+        )?;
+        let mut out = Vec::with_capacity(monitors.len());
+        for ((s, h), m) in sdr.into_iter().zip(hdr).zip(monitors) {
+            let frame = match (s, &h, m.hdr) {
+                (Some(res), _, _) => res?,
+                (None, Some(hdr_frame), Some(info)) => crate::tonemapped(hdr_frame, &info, tonemap)?,
+                _ => return Err(CaptureError::Unsupported),
+            };
+            out.push((frame, h));
+        }
+        Ok(out)
     }
 }
 

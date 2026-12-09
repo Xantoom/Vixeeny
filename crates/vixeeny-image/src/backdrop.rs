@@ -208,7 +208,7 @@ fn blurred(window: &Linear, layout: &Layout) -> Linear {
     let (sw, sh) = (layout.small.0 as usize, layout.small.1 as usize);
     let (ww, wh) = (window.width as usize, window.height as usize);
     let mut small = vec![[0.0_f32; 3]; sw * sh];
-    for (i, px) in small.iter_mut().enumerate() {
+    small.par_iter_mut().enumerate().for_each(|(i, px)| {
         let (x, y) = (i % sw, i / sw);
         // The mean of the window pixels this small pixel covers.
         let (x0, x1) = (x * ww / sw, ((x + 1) * ww / sw).max(x * ww / sw + 1));
@@ -224,7 +224,7 @@ fn blurred(window: &Linear, layout: &Layout) -> Linear {
         }
         let n = ((y1.min(wh) - y0) * (x1.min(ww) - x0)).max(1) as f32;
         *px = sum.map(|s| s / n * DARKEN);
-    }
+    });
     enlarged(small, layout)
 }
 
@@ -299,42 +299,50 @@ fn blur_plane(plane: &mut [f32], w: usize, h: usize, radius: usize) {
     if w == 0 || h == 0 || radius == 0 {
         return;
     }
-    let (mut source, mut sums) = (Vec::new(), Vec::new());
+    let mut source = vec![0.0_f32; w * h];
     for _ in 0..3 {
         plane.par_chunks_mut(w).for_each_init(Vec::new, |line, row| {
             box_line(row, radius, line);
         });
-        box_columns(plane, w, h, radius, &mut source, &mut sums);
+        box_columns(plane, w, h, radius, &mut source);
     }
 }
 
-/// One box blur down every column at once: a running sum per column, kept row by row (the rows are read in order, not a
-/// column at a time across the whole plane).
-fn box_columns(plane: &mut [f32], w: usize, h: usize, radius: usize, source: &mut Vec<f32>, sums: &mut Vec<f32>) {
-    source.clear();
-    source.extend_from_slice(plane);
-    let row = |y: isize| {
-        let y = y.clamp(0, h as isize - 1) as usize;
-        &source[y * w..(y + 1) * w]
-    };
+/// One box blur down every column in parallel, in disjoint column bands so each core walks contiguous row slices.
+fn box_columns(plane: &mut [f32], w: usize, h: usize, radius: usize, source: &mut [f32]) {
+    source.copy_from_slice(plane);
     let r = radius as isize;
-    sums.clear();
-    sums.resize(w, 0.0);
-    for k in -r..=r {
-        for (s, v) in sums.iter_mut().zip(row(k)) {
-            *s += v;
-        }
-    }
     let inverse = 1.0 / (2 * radius + 1) as f32;
-    for y in 0..h {
-        for (out, s) in plane[y * w..(y + 1) * w].iter_mut().zip(sums.iter()) {
-            *out = s * inverse;
+    let band = (w / rayon::current_num_threads().max(1)).clamp(64, 512);
+    let bands = w.div_ceil(band);
+    let out_addr = plane.as_mut_ptr() as usize;
+    (0..bands).into_par_iter().for_each(|b| {
+        let x0 = b * band;
+        let x1 = (x0 + band).min(w);
+        let bw = x1 - x0;
+        let mut sums = vec![0.0_f32; bw];
+        let row = |y: isize| {
+            let y = y.clamp(0, h as isize - 1) as usize;
+            &source[y * w + x0..y * w + x1]
+        };
+        for k in -r..=r {
+            for (s, v) in sums.iter_mut().zip(row(k)) {
+                *s += v;
+            }
         }
-        let y = y as isize;
-        for ((s, add), sub) in sums.iter_mut().zip(row(y + r + 1)).zip(row(y - r)) {
-            *s += add - sub;
+        let out_ptr = out_addr as *mut f32;
+        for y in 0..h {
+            // SAFETY: each band writes only to disjoint column range `x0..x1` of row `y` within `plane` (`w * h`).
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(y * w + x0), bw) };
+            for (out, s) in dst.iter_mut().zip(sums.iter()) {
+                *out = s * inverse;
+            }
+            let y = y as isize;
+            for ((s, add), sub) in sums.iter_mut().zip(row(y + r + 1)).zip(row(y - r)) {
+                *s += add - sub;
+            }
         }
-    }
+    });
 }
 
 /// One box blur along `values`, by a running sum.

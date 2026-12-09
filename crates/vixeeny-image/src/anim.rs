@@ -182,10 +182,10 @@ impl Animation {
                 picture.use_argb = 1;
                 picture.width = w as i32;
                 picture.height = h as i32;
-                // SAFETY: `bgra` holds w × h tightly packed pixels; libwebp copies them. The picture is freed on every
-                // path, after the encoder took what it needs.
+                // SAFETY: `bgra` holds w × h tightly packed pixels; libwebp copies them and ignores alpha (BGRX). The
+                // picture is freed on every path, after the encoder took what it needs.
                 unsafe {
-                    let imported = libwebp_sys::WebPPictureImportBGRA(&raw mut picture, bgra.as_ptr(), w as i32 * 4);
+                    let imported = libwebp_sys::WebPPictureImportBGRX(&raw mut picture, bgra.as_ptr(), w as i32 * 4);
                     let added = imported != 0
                         && libwebp_sys::WebPAnimEncoderAdd(*encoder, &raw mut picture, ms as i32, &raw const *config)
                             != 0;
@@ -238,9 +238,10 @@ impl Animation {
                     if !ended || libwebp_sys::WebPAnimEncoderAssemble(*encoder, &raw mut data) == 0 {
                         return Err(webp_error(*encoder));
                     }
-                    let bytes = std::slice::from_raw_parts(data.bytes, data.size).to_vec();
+                    let slice = std::slice::from_raw_parts(data.bytes, data.size);
+                    let written = std::fs::write(&self.dest, slice).map_err(|e| ImageError::WebP(e.to_string()));
                     libwebp_sys::WebPDataClear(&mut data);
-                    std::fs::write(&self.dest, bytes).map_err(|e| ImageError::WebP(e.to_string()))
+                    written
                 }
             }
             Inner::Avif { octx, encoder, time_base, .. } => {

@@ -270,32 +270,51 @@ fn open_session(
     let size = item.Size().map_err(os("item size"))?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&shared.winrt_device, pixel_format(shared.hdr), 2, size)
         .map_err(os("CreateFreeThreaded"))?;
-    let arrived =
-        pool.FrameArrived(&frame_handler(Arc::clone(shared), tx.clone(), size)).map_err(os("FrameArrived"))?;
+    let arrived = match pool.FrameArrived(&frame_handler(Arc::clone(shared), tx.clone(), size)) {
+        Ok(token) => token,
+        Err(e) => {
+            let _ = pool.Close();
+            return Err(os("FrameArrived")(e));
+        }
+    };
     let waking = tx.clone();
     let closed_item = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&closed_item);
-    let closed = item
-        .Closed(&TypedEventHandler::new(move |_, _| {
-            flag.store(true, Ordering::Release);
-            // A full queue wakes the receiver anyway.
-            let _ = waking.try_send(Ok(None));
-            Ok(())
-        }))
-        .map_err(os("Closed"))?;
-    let session = pool.CreateCaptureSession(&item).map_err(os("CreateCaptureSession"))?;
-    let _ = session.SetIsCursorCaptureEnabled(settings.cursor);
-    let _ = session.SetIsBorderRequired(false);
+    let closed = match item.Closed(&TypedEventHandler::new(move |_, _| {
+        flag.store(true, Ordering::Release);
+        // A full queue wakes the receiver anyway.
+        let _ = waking.try_send(Ok(None));
+        Ok(())
+    })) {
+        Ok(token) => token,
+        Err(e) => {
+            let _ = pool.RemoveFrameArrived(arrived);
+            let _ = pool.Close();
+            return Err(os("Closed")(e));
+        }
+    };
+    let session = match pool.CreateCaptureSession(&item) {
+        Ok(session) => session,
+        Err(e) => {
+            let _ = item.RemoveClosed(closed);
+            let _ = pool.RemoveFrameArrived(arrived);
+            let _ = pool.Close();
+            return Err(os("CreateCaptureSession")(e));
+        }
+    };
+    let out = Session { pool, session, item, arrived, closed, closed_item };
+    let _ = out.session.SetIsCursorCaptureEnabled(settings.cursor);
+    let _ = out.session.SetIsBorderRequired(false);
     // A desktop window's menus, tooltips and dialogs with it (Windows 11 24H2 and later). Left off for monitors (which
     // show them anyway) and full-screen games (which spawn transient popups during launch and follow pages explicitly).
     if is_window && settings.secondary_windows {
-        let _ = session.SetIncludeSecondaryWindows(true);
+        let _ = out.session.SetIncludeSecondaryWindows(true);
     }
     if let Some(ticks) = settings.min_interval {
-        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ticks });
+        let _ = out.session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ticks });
     }
-    session.StartCapture().map_err(os("StartCapture"))?;
-    Ok(Session { pool, session, item, arrived, closed, closed_item })
+    out.session.StartCapture().map_err(os("StartCapture"))?;
+    Ok(out)
 }
 
 impl VideoStream {
@@ -527,8 +546,8 @@ fn frame_handler(
         }
         let Some(frame) = newest else { return Ok(()) };
         let content = frame.get().map(Direct3D11CaptureFrame::ContentSize).transpose()?.unwrap_or_default();
-        // A window that was resized needs a pool of the new size, made once this frame (of the old size) is handed
-        // over and closed.
+        // A window that was resized needs a pool of the new size, made once this frame (of the old size) is handed over
+        // and closed.
         let resized = last_size.lock().is_ok_and(|last| needs_recreate(*last, content));
         let delivered = deliver(&shared, &tx, frame, content);
         if resized

@@ -115,47 +115,48 @@ pub(crate) fn encode_hdr(image: &Hdr<'_>, settings: &AvifSettings) -> Result<Vec
     let y_stride = yuv.stride(0);
     let u_stride = yuv.stride(1);
     let v_stride = yuv.stride(2);
-    // Process pairs of rows in parallel directly from linear scRGB into Y, Cb, Cr without intermediate PQ or chroma
-    // buffers.
-    let mut y_rows = vec![0u8; y_stride * h];
-    let mut u_rows = vec![0u8; u_stride * ch];
-    let mut v_rows = vec![0u8; v_stride * ch];
+    // Process pairs of rows in parallel directly from linear scRGB into the three disjoint AVFrame planes.
     let src_row = w * 4;
-    y_rows
-        .par_chunks_mut(y_stride * 2)
-        .zip(u_rows.par_chunks_mut(u_stride))
-        .zip(v_rows.par_chunks_mut(v_stride))
-        .enumerate()
-        .for_each(|(cy, ((y_pair, u_row), v_row))| {
-            let y0 = cy * 2;
-            let rows = (h - y0).min(2);
-            for cx in 0..cw {
-                let x0 = cx * 2;
-                let cols = (w - x0).min(2);
-                let mut cb_sum = 0.0_f32;
-                let mut cr_sum = 0.0_f32;
-                for dy in 0..rows {
-                    let srow = &image.rgba[(y0 + dy) * src_row..][..src_row];
-                    let ydst = &mut y_pair[dy * y_stride..dy * y_stride + w * 2];
-                    for dx in 0..cols {
-                        let x = x0 + dx;
-                        let px = &srow[x * 4..x * 4 + 3];
-                        let [r, g, b] =
-                            vixeeny_common::colour::scrgb_to_pq([px[0], px[1], px[2]]).map(|c| f32::from(c) / 65535.0);
-                        let l = 0.2627 * r + 0.6780 * g + 0.0593 * b;
-                        ydst[x * 2..x * 2 + 2].copy_from_slice(&code(l).to_le_bytes());
-                        cb_sum += (b - l) / 1.8814;
-                        cr_sum += (r - l) / 1.4746;
+    // SAFETY: `yuv` is an owned, newly allocated YUV420P10LE AVFrame with three disjoint plane buffers of sizes
+    // `y_stride * h`, `u_stride * ch`, and `v_stride * ch`; the slices do not outlive this block.
+    unsafe {
+        let raw = yuv.as_mut_ptr();
+        let y_rows = std::slice::from_raw_parts_mut((*raw).data[0], y_stride * h);
+        let u_rows = std::slice::from_raw_parts_mut((*raw).data[1], u_stride * ch);
+        let v_rows = std::slice::from_raw_parts_mut((*raw).data[2], v_stride * ch);
+        y_rows
+            .par_chunks_mut(y_stride * 2)
+            .zip(u_rows.par_chunks_mut(u_stride))
+            .zip(v_rows.par_chunks_mut(v_stride))
+            .enumerate()
+            .for_each(|(cy, ((y_pair, u_row), v_row))| {
+                let y0 = cy * 2;
+                let rows = (h - y0).min(2);
+                for cx in 0..cw {
+                    let x0 = cx * 2;
+                    let cols = (w - x0).min(2);
+                    let mut cb_sum = 0.0_f32;
+                    let mut cr_sum = 0.0_f32;
+                    for dy in 0..rows {
+                        let srow = &image.rgba[(y0 + dy) * src_row..][..src_row];
+                        let ydst = &mut y_pair[dy * y_stride..dy * y_stride + w * 2];
+                        for dx in 0..cols {
+                            let x = x0 + dx;
+                            let px = &srow[x * 4..x * 4 + 3];
+                            let [r, g, b] = vixeeny_common::colour::scrgb_to_pq([px[0], px[1], px[2]])
+                                .map(|c| f32::from(c) / 65535.0);
+                            let l = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+                            ydst[x * 2..x * 2 + 2].copy_from_slice(&code(l).to_le_bytes());
+                            cb_sum += (b - l) / 1.8814;
+                            cr_sum += (r - l) / 1.4746;
+                        }
                     }
+                    let n = (rows * cols) as f32;
+                    u_row[cx * 2..cx * 2 + 2].copy_from_slice(&code(cb_sum / n + 0.5).to_le_bytes());
+                    v_row[cx * 2..cx * 2 + 2].copy_from_slice(&code(cr_sum / n + 0.5).to_le_bytes());
                 }
-                let n = (rows * cols) as f32;
-                u_row[cx * 2..cx * 2 + 2].copy_from_slice(&code(cb_sum / n + 0.5).to_le_bytes());
-                v_row[cx * 2..cx * 2 + 2].copy_from_slice(&code(cr_sum / n + 0.5).to_le_bytes());
-            }
-        });
-    yuv.data_mut(0)[..y_stride * h].copy_from_slice(&y_rows);
-    yuv.data_mut(1)[..u_stride * ch].copy_from_slice(&u_rows);
-    yuv.data_mut(2)[..v_stride * ch].copy_from_slice(&v_rows);
+            });
+    }
     yuv.set_color_space(Space::BT2020NCL);
     yuv.set_color_range(Range::JPEG);
     let colours = (Space::BT2020NCL, Primaries::BT2020, TransferCharacteristic::SMPTE2084);
@@ -369,14 +370,7 @@ fn with_light(avif: &[u8], light: &Light) -> Option<Vec<u8>> {
     (at == iloc.end).then_some(out)
 }
 
-/// What dav1d decoded: tightly packed RGBA8.
-pub(crate) struct Decoded {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
     ffmpeg_next::init().map_err(err("init"))?;
     let io = format::context::StreamIo::from_read_seek(Cursor::new(bytes.to_vec())).map_err(err("open"))?;
     let mut input = format::input_from_stream(io, None, None).map_err(err("open"))?;
@@ -424,11 +418,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     for line in rgba.data(0).chunks(stride).take(height as usize) {
         out.extend_from_slice(&line[..row]);
     }
-    Ok(Decoded { width, height, rgba: out })
+    Ok(crate::decode::finish(width, height, out, None))
 }
 
-/// An HDR (PQ) picture, tone-mapped to SDR.
-fn decode_hdr(picture: &frame::Video) -> Result<Decoded, ImageError> {
+/// An HDR (PQ) picture, tone-mapped directly to SDR BGRA.
+fn decode_hdr(picture: &frame::Video) -> Result<crate::Decoded, ImageError> {
     let (width, height) = (picture.width(), picture.height());
     let mut rgb = frame::Video::new(Pixel::RGB48LE, width, height);
     rgb.set_color_space(Space::RGB);
@@ -446,11 +440,7 @@ fn decode_hdr(picture: &frame::Video) -> Result<Decoded, ImageError> {
             [c(0), c(2), c(4)]
         })
         .collect();
-    let mut rgba = crate::hdr::pq_to_sdr(width, height, &signal);
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    Ok(Decoded { width, height, rgba })
+    Ok(crate::Decoded { width, height, bgra: crate::hdr::pq_to_sdr(width, height, &signal) })
 }
 
 /// `src` into `dst` (allocated), with the matrix and range each frame declares. Only those change: `dst` takes the
@@ -510,6 +500,6 @@ unsafe impl Send for Scaler {}
 #[cfg(test)]
 pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let d = decode(bytes)?;
-    let rgb = d.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb = d.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
     Ok((d.width, d.height, rgb))
 }

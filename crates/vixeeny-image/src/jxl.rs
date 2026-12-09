@@ -315,11 +315,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
             if rgb_f32.len() != pixels * 3 {
                 return Err(ImageError::Decode("jxl: truncated HDR frame".into()));
             }
-            let signal: Vec<[f32; 3]> = rgb_f32.as_chunks::<3>().0.to_vec();
             Ok(crate::Decoded {
                 width: info.xsize,
                 height: info.ysize,
-                bgra: crate::hdr::pq_to_sdr(info.xsize, info.ysize, &signal),
+                bgra: crate::hdr::pq_to_sdr(info.xsize, info.ysize, rgb_f32.as_chunks::<3>().0),
             })
         } else {
             if rgba8.len() != pixels * 4 {

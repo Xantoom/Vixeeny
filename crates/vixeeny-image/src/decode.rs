@@ -143,8 +143,7 @@ fn decode_jxl(bytes: &[u8]) -> Result<Decoded, ImageError> {
 }
 
 fn decode_avif(bytes: &[u8]) -> Result<Decoded, ImageError> {
-    let d = crate::avif::decode(bytes)?;
-    Ok(finish(d.width, d.height, d.rgba, None))
+    crate::avif::decode(bytes)
 }
 
 /// Profile → sRGB, then alpha flattened on white, then BGRA.
