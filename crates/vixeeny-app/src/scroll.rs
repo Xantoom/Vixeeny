@@ -393,6 +393,7 @@ fn annotate(
         area: vixeeny_editor::Rect::new(0.0, 0.0, frame.width as f32, frame.height as f32),
     };
     let screens = [screen];
+    let origin = (monitor.rect.x, monitor.rect.y);
     let overlay = vixeeny_overlay::Overlay::on_screens(
         session,
         scale,
@@ -406,6 +407,7 @@ fn annotate(
                 command,
                 session,
                 hdr.as_ref(),
+                Some(origin),
             )
             .unwrap_or(false)
         },

@@ -471,25 +471,19 @@ fn lock(dir: &Path) -> Option<std::fs::File> {
 pub fn install(reopen: Option<ControlRequest>) -> anyhow::Result<()> {
     let path = state_path()?;
     log(&format!("-- install (from {CURRENT})"));
-    let result = install_inner(reopen);
-    let mut state = State::load(&path);
-    match &result {
-        Ok(()) => {
-            log("update done");
-            // Read after the new version started: what it may have written already (the version that ran last, the
-            // release of what changed) stays; only the update's own traces go.
-            state = State { ready: None, error: None, error_version: None, failed: None, ..state };
+    let result = install_inner(reopen, &path);
+    if let Err(e) = &result {
+        log(&format!("update failed: {e:#}"));
+        let mut state = State::load(&path);
+        state.fail(format!("{e:#}"));
+        // Not installed again by itself: only by hand.
+        if let Some(version) = state.ready.take() {
+            state.failed = Some(version);
         }
-        Err(e) => {
-            log(&format!("update failed: {e:#}"));
-            state.fail(format!("{e:#}"));
-            // Not installed again by itself: only by hand.
-            if let Some(version) = state.ready.take() {
-                state.failed = Some(version);
-            }
-        }
+        let _ = state.save(&path);
+    } else {
+        log("update done");
     }
-    let _ = state.save(&path);
     result
 }
 
@@ -499,12 +493,15 @@ fn already_installed(state: &State) -> bool {
     state.ready.as_deref().is_some_and(|v| !is_newer(CURRENT, v))
 }
 
-fn install_inner(reopen: Option<ControlRequest>) -> anyhow::Result<()> {
+fn install_inner(reopen: Option<ControlRequest>, state_file: &Path) -> anyhow::Result<()> {
     let dir = install_dir()?;
     let Some(version) = ready() else {
-        if already_installed(&State::load(&state_path()?)) {
+        if already_installed(&State::load(state_file)) {
             log(&format!("{CURRENT} is already installed"));
             let _ = std::fs::remove_dir_all(dir.join(STAGED));
+            let mut state = State::load(state_file);
+            state = State { ready: None, error: None, error_version: None, failed: None, ..state };
+            let _ = state.save(state_file);
             if let Some(request) = reopen {
                 let _ = control(request);
             }
@@ -532,6 +529,9 @@ fn install_inner(reopen: Option<ControlRequest>) -> anyhow::Result<()> {
         return Err(e).context("cannot replace the files");
     }
     let _ = std::fs::remove_dir_all(&staged);
+    // Clear `ready` before starting the new daemon so it does not see a stale pending update and race on `update.json`.
+    let cleared = State { ready: None, error: None, error_version: None, failed: None, ..State::load(state_file) };
+    let _ = cleared.save(state_file);
     log(&format!("starting {version}"));
     if start_daemon(&dir, true).unwrap_or(false) {
         // The old programs that still run (this one included) keep the backup busy: what cannot go now goes at the next
@@ -542,6 +542,10 @@ fn install_inner(reopen: Option<ControlRequest>) -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // Restore `ready` so `install` records `version` as `failed` on rollback.
+    let mut restored = State::load(state_file);
+    restored.ready = Some(version);
+    let _ = restored.save(state_file);
     let back = swap::rollback(&dir, &backup);
     restart(&dir, reopen);
     back.context("the new version did not start, and the previous one could not be restored")?;

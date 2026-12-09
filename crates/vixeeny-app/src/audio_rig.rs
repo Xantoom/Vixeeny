@@ -80,7 +80,9 @@ impl Denoise {
             return Some(chunk);
         }
         let expected = self.base_ns + frames_ns(self.in_frames);
-        if self.in_frames == 0 || (chunk.time_ns - expected).abs() > DENOISE_GAP_NS {
+        if self.in_frames == 0 {
+            self.base_ns = chunk.time_ns;
+        } else if (chunk.time_ns - expected).abs() > DENOISE_GAP_NS {
             if let Some(fresh) = Self::new() {
                 *self = fresh;
             }

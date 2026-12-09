@@ -313,29 +313,40 @@ fn encode(toast: &Toast, thumb: Option<&Thumb>) -> Vec<u8> {
     out
 }
 
-/// The card process of this process, if started.
-static HOST: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+/// Background writer for `--toast-host` so the main action loop never blocks on the 4 KB Windows pipe buffer.
+static HOST_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> = std::sync::OnceLock::new();
 
 fn send_to_host(message: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut host = HOST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(child) = host.as_mut()
-        && matches!(child.try_wait(), Ok(None))
-        && let Some(stdin) = child.stdin.as_mut()
-        && stdin.write_all(message).and_then(|()| stdin.flush()).is_ok()
-    {
-        return Ok(());
-    }
-    let mut child = std::process::Command::new(std::env::current_exe()?)
-        .arg("--toast-host")
-        .stdin(std::process::Stdio::piped())
-        .spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin.write_all(message)?;
-        stdin.flush()?;
-    }
-    *host = Some(child);
-    Ok(())
+    let tx = HOST_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let _ = std::thread::Builder::new().name("toast-writer".into()).spawn(move || {
+            use std::io::Write;
+            let mut host: Option<std::process::Child> = None;
+            while let Ok(msg) = rx.recv() {
+                if let Some(child) = host.as_mut()
+                    && matches!(child.try_wait(), Ok(None))
+                    && let Some(stdin) = child.stdin.as_mut()
+                    && stdin.write_all(&msg).and_then(|()| stdin.flush()).is_ok()
+                {
+                    continue;
+                }
+                let Ok(exe) = std::env::current_exe() else {
+                    continue;
+                };
+                let Ok(mut child) =
+                    std::process::Command::new(exe).arg("--toast-host").stdin(std::process::Stdio::piped()).spawn()
+                else {
+                    continue;
+                };
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let _ = stdin.write_all(&msg).and_then(|()| stdin.flush());
+                }
+                host = Some(child);
+            }
+        });
+        tx
+    });
+    tx.send(message.to_vec()).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "toast writer gone"))
 }
 
 /// `kind<TAB>text<LF>`, the text with `\`, tabs and line breaks escaped.
@@ -497,10 +508,15 @@ fn content_of(toast: &Toast, thumb: Option<Thumb>) -> ToastContent {
     };
     content.clickable = clickable(toast);
     content.place = vixeeny_overlay::toast::Place::from_name(&config.notifications.place);
-    content.app_icon = std::env::current_exe().ok().and_then(|exe| {
-        let (width, height, data) = vixeeny_platform::exe_icon(&exe.display().to_string(), 32)?;
-        Some(Thumb { width, height, data, bgra: false })
-    });
+    static APP_ICON: std::sync::OnceLock<Option<Thumb>> = std::sync::OnceLock::new();
+    content.app_icon = APP_ICON
+        .get_or_init(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                let (width, height, data) = vixeeny_platform::exe_icon(&exe.display().to_string(), 32)?;
+                Some(Thumb { width, height, data, bgra: false })
+            })
+        })
+        .clone();
     content
 }
 

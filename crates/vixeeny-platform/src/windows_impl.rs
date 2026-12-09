@@ -536,7 +536,7 @@ pub fn wait_for_composition() {
 }
 
 /// The window and the callback of [`on_click_outside`].
-type Outside = Option<(HWND, Box<dyn Fn()>)>;
+type Outside = Option<(HWND, std::rc::Rc<dyn Fn()>)>;
 
 thread_local! {
     static OUTSIDE: std::cell::RefCell<Outside> = const { std::cell::RefCell::new(None) };
@@ -565,23 +565,22 @@ pub fn on_click_outside(id: WindowId, clicked: Box<dyn Fn()>) -> Option<OutsideC
         if code >= 0 && down {
             // SAFETY: for `WH_MOUSE_LL`, `lparam` points at the event.
             let point = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) }.pt;
-            OUTSIDE.with(|o| {
-                if let Some((hwnd, clicked)) = &*o.borrow() {
-                    let mut r = RECT::default();
-                    // SAFETY: `r` is a valid out-pointer; a window gone reads as "outside".
-                    let known = unsafe { GetWindowRect(*hwnd, &mut r) }.is_ok();
-                    let inside =
-                        known && point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom;
-                    if !inside {
-                        clicked();
-                    }
-                }
+            let callback = OUTSIDE.with(|o| {
+                let (hwnd, clicked) = o.borrow().as_ref().map(|(h, c)| (*h, std::rc::Rc::clone(c)))?;
+                let mut r = RECT::default();
+                // SAFETY: `r` is a valid out-pointer; a window gone reads as "outside".
+                let known = unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
+                let inside = known && point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom;
+                (!inside).then_some(clicked)
             });
+            if let Some(clicked) = callback {
+                clicked();
+            }
         }
         // SAFETY: passes the event on, as every hook must.
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
-    OUTSIDE.with(|o| *o.borrow_mut() = Some((hwnd_of(id), clicked)));
+    OUTSIDE.with(|o| *o.borrow_mut() = Some((hwnd_of(id), std::rc::Rc::from(clicked))));
     // SAFETY: a low-level hook runs on this thread's message loop; its procedure lives as long as the program.
     match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook), None, 0) } {
         Ok(h) => Some(OutsideClicks(h)),
@@ -829,6 +828,10 @@ pub fn game_page_in_front(game: WindowId, pid: u32) -> bool {
     }
     let own_pid = std::process::id();
     let mut non_game_pids = Vec::new();
+    if !process_alive(pid) {
+        return false;
+    }
+    let game_exe = process_path(pid);
     for h in handles.into_iter().take_while(|h| *h != game_hwnd) {
         if !a_page(h) {
             continue;
@@ -837,7 +840,9 @@ pub fn game_page_in_front(game: WindowId, pid: u32) -> bool {
         if h_pid == 0 || h_pid == own_pid || non_game_pids.contains(&h_pid) {
             continue;
         }
-        if crate::games::part_of_game(h_pid, pid) {
+        let same_folder =
+            game_exe.as_deref().zip(process_path(h_pid)).is_some_and(|(g, exe)| crate::games::installed_with(&exe, g));
+        if h_pid == pid || same_folder || process_ancestors(h_pid).contains(&pid) {
             return true;
         }
         non_game_pids.push(h_pid);
@@ -866,7 +871,7 @@ pub fn on_game_windows(pid: u32, changed: impl Fn() + Send + 'static) -> Option<
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND, GetMessageW,
-        MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     };
     thread_local! {
         static CHANGED: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
@@ -914,9 +919,13 @@ pub fn on_game_windows(pid: u32, changed: impl Fn() + Send + 'static) -> Option<
                 return;
             };
             CHANGED.with(|c| *c.borrow_mut() = Some(Box::new(changed)));
+            let mut msg = MSG::default();
+            // Force Windows to create this thread's message queue before publishing its thread ID so an immediate
+            // `Drop` -> `PostThreadMessageW(WM_QUIT)` cannot fail with `ERROR_INVALID_THREAD_ID`.
+            // SAFETY: plain call on this thread before entering `GetMessageW`.
+            let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
             // SAFETY: plain call.
             let _ = tx.send(Some(unsafe { GetCurrentThreadId() }));
-            let mut msg = MSG::default();
             // SAFETY: a plain message loop on this thread, until `WM_QUIT`.
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 // SAFETY: `msg` was filled by `GetMessageW`.
@@ -1438,8 +1447,9 @@ pub fn exe_metadata(path: &str) -> crate::ExeMetadata {
     if size == 0 {
         return crate::ExeMetadata::default();
     }
-    let mut block = vec![0u8; size as usize];
-    // SAFETY: `block` is `size` bytes long, as `GetFileVersionInfoW` requires.
+    // Allocate as `u16` so the buffer is 2-byte aligned for the UTF-16 slices returned by `VerQueryValueW`.
+    let mut block = vec![0u16; (size as usize).div_ceil(2)];
+    // SAFETY: `block` is at least `size` bytes long, as `GetFileVersionInfoW` requires.
     if unsafe { GetFileVersionInfoW(PCWSTR(wide.as_ptr()), None, size, block.as_mut_ptr().cast()) }.is_err() {
         return crate::ExeMetadata::default();
     }

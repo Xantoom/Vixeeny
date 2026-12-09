@@ -82,6 +82,8 @@ fn perform(action: ActionId, config: &Config, frozen: Option<ipc::Frozen>) {
         ActionId::CaptureRegion => {
             if let Err(e) = region::run(config, region::Mode::Editor, frozen) {
                 tracing::error!("editor failed: {e:#}");
+                let text = toast::failure_text(&e, lang(&config.general.language));
+                toast::notify(config, &toast::Toast::Failed(toast::Failed::Capture, text));
             }
         }
         ActionId::CaptureText | ActionId::CapturePin => {
@@ -148,6 +150,17 @@ fn direct_capture(
     held: Option<ipc::Frozen>,
 ) -> anyhow::Result<Option<(std::path::PathBuf, Option<toast::Thumb>)>> {
     use vixeeny_capture::{CaptureOptions, Capturer};
+
+    /// Releases the daemon's held screens on every exit path, including early errors.
+    struct ReleaseHeld(Option<ipc::Frozen>);
+    impl Drop for ReleaseHeld {
+        fn drop(&mut self) {
+            if let Some(frozen) = self.0.take() {
+                vixeeny_capture::freeze::release(&frozen);
+            }
+        }
+    }
+    let mut held = ReleaseHeld(held);
 
     vixeeny_platform::ensure_dpi_aware();
     let monitors = vixeeny_platform::monitors()?;
@@ -230,9 +243,9 @@ fn direct_capture(
     };
     // The screens the daemon held at the press; captured now if they cannot be read (the monitors changed, the device
     // was lost).
-    let mut result = held.as_ref().map(|frozen| {
-        let result = run(&mut vixeeny_capture::freeze::Held::new(frozen));
-        vixeeny_capture::freeze::release(frozen);
+    let mut result = held.0.take().map(|frozen| {
+        let result = run(&mut vixeeny_capture::freeze::Held::new(&frozen));
+        vixeeny_capture::freeze::release(&frozen);
         result
     });
     if let Some(Err(still::StillError::Capture(e))) = &result {

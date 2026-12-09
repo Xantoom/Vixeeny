@@ -447,15 +447,30 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     panel.on_meter(meter(handle.clone()));
     // The shortcuts the daemon could not register (it registers them again after each change). Windows tells when the
     // settings file or the taken shortcuts change.
-    let (config_changed, taken_changed) = (Bell::new(), Bell::new());
+    let (config_changed, taken_changed, update_changed) = (Bell::new(), Bell::new(), Bell::new());
     // Closed with the window: what listens to them holds the window's state, which goes then.
-    let mut bells = vec![config_changed.clone(), taken_changed.clone()];
+    let bells = vec![config_changed.clone(), taken_changed.clone(), update_changed.clone()];
+    let update_file = vixeeny_updater::state::file();
+    let mut update_watched = false;
     if let (Some(config_dir), Some(taken)) =
         (vixeeny_common::paths::config_dir(), vixeeny_common::paths::hotkeys_taken_file())
         && let Some(taken_dir) = taken.parent()
     {
-        let bells = [config_changed.clone(), taken_changed.clone()];
-        let watched = vixeeny_platform::on_dir_change(&[config_dir, taken_dir.to_path_buf()], move |i| bells[i].ring());
+        let same_update_dir = update_file.as_ref().and_then(|p| p.parent()) == Some(config_dir.as_path());
+        update_watched = same_update_dir;
+        let config_bell = config_changed.clone();
+        let taken_bell = taken_changed.clone();
+        let update_bell = update_changed.clone();
+        let watched = vixeeny_platform::on_dir_change(&[config_dir, taken_dir.to_path_buf()], move |i| {
+            if i == 0 {
+                config_bell.ring();
+                if same_update_dir {
+                    update_bell.ring();
+                }
+            } else {
+                taken_bell.ring();
+            }
+        });
         if !watched {
             tracing::warn!("settings: cannot watch the settings folders");
         }
@@ -624,11 +639,9 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     // Keep the navigation badge current when the background updater writes its state.
     panel.set_update(&update_view(lang));
     let mut _update_mailbox = None;
-    if let Some(path) = vixeeny_updater::state::file() {
-        let changed = Bell::new();
-        bells.push(changed.clone());
-        if let Some(dir) = path.parent() {
-            let bell = changed.clone();
+    if let Some(path) = update_file {
+        if !update_watched && let Some(dir) = path.parent() {
+            let bell = update_changed.clone();
             if !vixeeny_platform::on_dir_change(&[dir.to_path_buf()], move |_| bell.ring()) {
                 tracing::warn!("settings: cannot watch the update state");
             }
@@ -637,7 +650,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         let mut last = stamp();
         let update_handle = panel.handle();
         let panel_ref = Rc::clone(&panel);
-        _update_mailbox = changed.on_ring(move || {
+        _update_mailbox = update_changed.on_ring(move || {
             let now = stamp();
             if now == last {
                 return;

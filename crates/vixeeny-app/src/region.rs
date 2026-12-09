@@ -100,6 +100,7 @@ pub fn output_command(
     command: Command,
     session: &Session,
     hdr: Option<&HdrCapture>,
+    origin: Option<(i32, i32)>,
 ) -> Option<bool> {
     match command {
         Command::Close => Some(true),
@@ -126,6 +127,7 @@ pub fn output_command(
         }
         Command::CopyText => {
             let img = session.export()?;
+            vixeeny_overlay::step_aside();
             copy_text(config, img);
             Some(true)
         }
@@ -158,9 +160,14 @@ pub fn output_command(
         Command::Pin => {
             let img = session.export()?;
             let zone = session.zone()?;
-            // The editor's image covers the desktop: the zone is where it shows.
-            let desktop = vixeeny_platform::virtual_bounds(snapshot.monitors.iter().map(|m| &m.rect))?;
-            let at = (desktop.x + zone.x.round() as i32, desktop.y + zone.y.round() as i32);
+            let (ox, oy) = match origin {
+                Some(origin) => origin,
+                None => {
+                    let desktop = vixeeny_platform::virtual_bounds(snapshot.monitors.iter().map(|m| &m.rect))?;
+                    (desktop.x, desktop.y)
+                }
+            };
+            let at = (ox + zone.x.round() as i32, oy + zone.y.round() as i32);
             vixeeny_overlay::step_aside();
             Some(match pin(img, at) {
                 Ok(()) => true,
@@ -176,7 +183,7 @@ pub fn output_command(
 }
 
 /// Shows `img` pinned at `at` in a process of its own (`--pin`), which outlives the editor. The pixels go through its
-/// standard input: nothing is written to the disk.
+/// standard input on a background thread so the caller never blocks on the pipe buffer.
 fn pin(img: RgbaImage, at: (i32, i32)) -> anyhow::Result<()> {
     use std::io::Write as _;
     vixeeny_platform::allow_foreground_handoff();
@@ -188,7 +195,14 @@ fn pin(img: RgbaImage, at: (i32, i32)) -> anyhow::Result<()> {
         .context("cannot start the pinned picture")?;
     let mut input = child.stdin.take().context("no pipe to the pinned picture")?;
     let bgra = to_bgra(img);
-    input.write_all(&bgra).context("the pinned picture did not take its pixels")?;
+    std::thread::Builder::new()
+        .name("pin-writer".into())
+        .spawn(move || {
+            if let Err(e) = input.write_all(&bgra) {
+                tracing::warn!("pin writer: {e}");
+            }
+        })
+        .context("cannot spawn pin writer")?;
     Ok(())
 }
 
@@ -788,9 +802,15 @@ fn pick(
             {
                 remember_zone(desktop_zone(origin, zone));
             }
-            if let Some(close) =
-                output_command(&config, &snapshot, ActionId::CaptureRegion, command, session, hdr.borrow().as_ref())
-            {
+            if let Some(close) = output_command(
+                &config,
+                &snapshot,
+                ActionId::CaptureRegion,
+                command,
+                session,
+                hdr.borrow().as_ref(),
+                None,
+            ) {
                 return close;
             }
             match command {
@@ -934,7 +954,7 @@ fn edit_picture(config: Config, args: &[String]) -> anyhow::Result<()> {
         &screens,
         crate::settings::look_of(&config),
         move |command, session| {
-            output_command(&config, &snapshot, ActionId::CaptureRegion, command, session, None).unwrap_or(false)
+            output_command(&config, &snapshot, ActionId::CaptureRegion, command, session, None, None).unwrap_or(false)
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot create the editor window: {e}"))?;

@@ -64,20 +64,25 @@ fn double(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
 
 /// Divided by `factor`, each output pixel the mean of its block.
 fn shrink(width: u32, height: u32, bgra: &[u8], factor: u32) -> (u32, u32, Vec<u8>) {
-    let (ow, oh) = (width / factor, height / factor);
-    let (w, f) = (width as usize, factor as usize);
+    let (ow, oh) = ((width / factor).max(1), (height / factor).max(1));
+    let (w, h, f) = (width as usize, height as usize, factor as usize);
     let mut out = Vec::with_capacity(ow as usize * oh as usize * 4);
     for oy in 0..oh as usize {
         for ox in 0..ow as usize {
+            let y0 = oy * f;
+            let y1 = ((oy + 1) * f).min(h);
+            let x0 = ox * f;
+            let x1 = ((ox + 1) * f).min(w);
+            let count = ((y1 - y0) * (x1 - x0)).max(1) as u32;
             let mut sum = [0u32; 4];
-            for y in oy * f..(oy + 1) * f {
-                for x in ox * f..(ox + 1) * f {
+            for y in y0..y1 {
+                for x in x0..x1 {
                     for (c, s) in sum.iter_mut().enumerate() {
                         *s += u32::from(bgra[(y * w + x) * 4 + c]);
                     }
                 }
             }
-            out.extend(sum.map(|s| (s / (f * f) as u32) as u8));
+            out.extend(sum.map(|s| (s / count) as u8));
         }
     }
     (ow, oh, out)
