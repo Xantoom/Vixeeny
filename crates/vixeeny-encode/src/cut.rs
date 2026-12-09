@@ -841,7 +841,7 @@ struct Track {
     decoder: ffmpeg_next::decoder::Audio,
     resampler: Option<resampling::Context>,
     /// Mixed-ready samples, interleaved.
-    pending: Vec<f32>,
+    pending: std::collections::VecDeque<f32>,
     done: bool,
 }
 
@@ -860,7 +860,7 @@ impl Sound {
                 time_base: s.time_base(),
                 decoder: context.decoder().audio()?,
                 resampler: None,
-                pending: Vec::new(),
+                pending: std::collections::VecDeque::new(),
                 done: false,
             });
         }

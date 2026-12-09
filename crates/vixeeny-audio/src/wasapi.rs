@@ -750,14 +750,30 @@ fn capture_loop(stream: &Stream, kind: &SourceKind, sink: &mut dyn AudioSink, st
                 };
                 let _ = stream.capture.ReleaseBuffer(frames);
                 let dated = (qpc as i64).saturating_mul(100);
+                let duration_ns = i64::from(frames) * 1_000_000_000 / i64::from(SAMPLE_RATE);
                 let undated = flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32) != 0 || qpc == 0;
-                let time_ns = next_ns.filter(|_| undated).unwrap_or(dated);
-                next_ns = Some(time_ns + i64::from(frames) * 1_000_000_000 / i64::from(SAMPLE_RATE));
+                let time_ns =
+                    if undated { next_ns.unwrap_or_else(|| qpc_ns().saturating_sub(duration_ns)) } else { dated };
+                next_ns = Some(time_ns + duration_ns);
                 AudioChunk { time_ns, channels: stream.channels, samples }
             };
             sink.on_audio(step);
         }
     }
+}
+
+fn qpc_ns() -> i64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut now, mut freq) = (0_i64, 0_i64);
+    // SAFETY: valid out-pointers; QPC never fails on Windows XP and later.
+    unsafe {
+        let _ = QueryPerformanceCounter(&raw mut now);
+        let _ = QueryPerformanceFrequency(&raw mut freq);
+    }
+    if freq <= 0 {
+        return 0;
+    }
+    (i128::from(now) * 1_000_000_000 / i128::from(freq)) as i64
 }
 
 fn default_changed(stream: &Stream, kind: &SourceKind) -> bool {

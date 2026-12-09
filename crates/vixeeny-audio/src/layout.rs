@@ -41,9 +41,10 @@ pub fn convert(samples: &[f32], from: usize, to: usize) -> Cow<'_, [f32]> {
                 dst[..6].copy_from_slice(src);
             }
             (8, 6) => {
+                let norm = 1.0 / (1.0 + MIX);
                 dst[..4].copy_from_slice(&src[..4]);
-                dst[4] = src[4] + MIX * src[6];
-                dst[5] = src[5] + MIX * src[7];
+                dst[4] = (src[4] + MIX * src[6]) * norm;
+                dst[5] = (src[5] + MIX * src[7]) * norm;
             }
             // Stereo into surround: the front pair only.
             (2, _) => dst[..2].copy_from_slice(src),
@@ -117,7 +118,9 @@ mod tests {
         let seven = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.2, 0.2];
         let five = convert(&seven, 8, 6);
         assert_eq!(&five[..4], &seven[..4]);
-        assert!((five[4] - (0.5 + MIX * 0.2)).abs() < 1e-6);
+        assert!((five[4] - (0.5 + MIX * 0.2) / (1.0 + MIX)).abs() < 1e-6);
+        let loud = convert(&[1.0; 8], 8, 6);
+        assert!(loud.iter().all(|v| *v <= 1.0 + 1e-6), "{loud:?}");
         let back = convert(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], 6, 8);
         assert_eq!(&back[..], &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.0, 0.0]);
     }

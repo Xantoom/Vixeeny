@@ -93,6 +93,8 @@ pub(crate) struct AudioEncoder {
     pub(crate) codec: ffmpeg_next::Codec,
     resampler: resampling::Context,
     fifo: Vec<f32>,
+    input: frame::Audio,
+    converted: frame::Audio,
     frame_samples: usize,
     channels: usize,
     /// Index (in samples) of the next frame to encode.
@@ -139,7 +141,19 @@ impl AudioEncoder {
             0 => 960,
             n => n,
         };
-        Ok(Self { encoder: opened, codec, resampler, fifo: Vec::new(), frame_samples, channels, next_pts: 0 })
+        let mut input = frame::Audio::new(Sample::F32(SampleType::Packed), frame_samples, layout);
+        input.set_rate(SAMPLE_RATE);
+        Ok(Self {
+            encoder: opened,
+            codec,
+            resampler,
+            fifo: Vec::new(),
+            input,
+            converted: frame::Audio::empty(),
+            frame_samples,
+            channels,
+            next_pts: 0,
+        })
     }
 
     /// `codec` opened for `cfg`, with the sample format and the layout it takes.
@@ -222,15 +236,16 @@ impl AudioEncoder {
 
     fn encode(&mut self, interleaved: &[f32], out: &mut Vec<Packet>) -> Result<(), RecordError> {
         let frames = interleaved.len() / self.channels;
-        let mut input = frame::Audio::new(Sample::F32(SampleType::Packed), frames, layout_of(self.channels));
-        input.set_rate(SAMPLE_RATE);
+        if self.input.samples() != frames {
+            self.input = frame::Audio::new(Sample::F32(SampleType::Packed), frames, layout_of(self.channels));
+            self.input.set_rate(SAMPLE_RATE);
+        }
         let bytes: &[u8] = bytemuck_cast(interleaved);
-        input.data_mut(0)[..bytes.len()].copy_from_slice(bytes);
-        let mut converted = frame::Audio::empty();
-        self.resampler.run(&input, &mut converted)?;
-        converted.set_pts(Some(self.next_pts));
+        self.input.data_mut(0)[..bytes.len()].copy_from_slice(bytes);
+        self.resampler.run(&self.input, &mut self.converted)?;
+        self.converted.set_pts(Some(self.next_pts));
         self.next_pts += frames as i64;
-        self.encoder.send_frame(&converted)?;
+        self.encoder.send_frame(&self.converted)?;
         self.receive(out)
     }
 

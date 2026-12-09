@@ -1219,8 +1219,8 @@ fn write_snapshot(out: &mut Output, snapshot: &Snapshot, enc_tb: Rational) -> Re
                 let Some(pts) = packet.pts().map(|p| p - cut) else {
                     continue;
                 };
-                if pts < 0 {
-                    continue; // starts before the key frame
+                if pts + packet.duration().max(0) < 0 {
+                    continue; // ends before the key frame
                 }
                 packet.set_pts(Some(pts));
                 packet.set_dts(packet.dts().map(|d| d - cut));

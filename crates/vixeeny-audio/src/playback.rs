@@ -59,6 +59,10 @@ pub struct Speakers {
     render: IAudioRenderClient,
     clock: IAudioClock,
     volume: ISimpleAudioVolume,
+    /// Clock ticks per second (constant for the life of the client).
+    frequency: u64,
+    /// Last valid position reported by `GetPosition`, kept if the device is invalidated.
+    last_played: std::cell::Cell<f64>,
     /// Frames the buffer holds.
     buffer: u32,
     started: bool,
@@ -91,10 +95,14 @@ impl Speakers {
                 .map_err(os("Initialize"))?;
             client.SetEventHandle(wake.0).map_err(os("SetEventHandle"))?;
             let buffer = client.GetBufferSize().map_err(os("GetBufferSize"))?;
+            let clock: IAudioClock = client.GetService().map_err(os("GetService(clock)"))?;
+            let frequency = clock.GetFrequency().unwrap_or(u64::from(SAMPLE_RATE)).max(1);
             Ok(Self {
                 render: client.GetService().map_err(os("GetService(render)"))?,
-                clock: client.GetService().map_err(os("GetService(clock)"))?,
+                clock,
                 volume: client.GetService().map_err(os("GetService(volume)"))?,
+                frequency,
+                last_played: std::cell::Cell::new(0.0),
                 client,
                 buffer,
                 started: false,
@@ -148,11 +156,13 @@ impl Speakers {
     pub fn played(&self) -> f64 {
         let (mut position, mut qpc) = (0_u64, 0_u64);
         // SAFETY: valid out-pointers.
-        let frequency = unsafe {
-            let _ = self.clock.GetPosition(&raw mut position, Some(&raw mut qpc));
-            self.clock.GetFrequency().unwrap_or(u64::from(SAMPLE_RATE))
-        };
-        position as f64 / frequency.max(1) as f64
+        if unsafe { self.clock.GetPosition(&raw mut position, Some(&raw mut qpc)) }.is_ok() {
+            let seconds = position as f64 / self.frequency as f64;
+            self.last_played.set(seconds);
+            seconds
+        } else {
+            self.last_played.get()
+        }
     }
 
     /// Stops and forgets what is queued: the next write starts again from zero.
@@ -163,6 +173,7 @@ impl Speakers {
             let _ = self.client.Reset();
         }
         self.started = false;
+        self.last_played.set(0.0);
     }
 
     /// The preview's own volume (0 to 1), not the system's.

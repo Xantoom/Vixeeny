@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -136,8 +136,7 @@ impl SegInner {
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.file.seek(SeekFrom::Start(self.flushed))?;
-        self.file.write_all(&self.pending)?;
+        write_all_at(&self.file, self.flushed, &self.pending)?;
         self.flushed += self.pending.len() as u64;
         self.pending.clear();
         Ok(())
@@ -148,7 +147,8 @@ impl SegInner {
 /// progress keeps it alive).
 struct Segment {
     path: PathBuf,
-    /// Separate read handle for lock-free positional reads of already-flushed bytes during replay saves.
+    /// Separate read handle (its own kernel file object) for lock-free positional reads of already-flushed bytes during
+    /// replay saves.
     reader: File,
     flushed: std::sync::atomic::AtomicU64,
     inner: Mutex<SegInner>,
@@ -157,7 +157,9 @@ struct Segment {
 impl Segment {
     fn create(path: PathBuf) -> io::Result<Arc<Self>> {
         let file = File::options().read(true).write(true).create(true).truncate(true).open(&path)?;
-        let reader = file.try_clone()?;
+        // Open a distinct kernel file object rather than `try_clone()` (`DuplicateHandle`): on Windows, duplicated
+        // synchronous handles share one file pointer, so concurrent `seek_read` and `seek`+`write` would race.
+        let reader = File::open(&path)?;
         Ok(Arc::new(Self {
             path,
             reader,
@@ -193,14 +195,13 @@ impl Segment {
         if end <= self.flushed.load(std::sync::atomic::Ordering::Acquire) {
             return read_exact_at(&self.reader, offset, data);
         }
-        let mut inner = self.lock()?;
+        let inner = self.lock()?;
         if end > inner.flushed + inner.pending.len() as u64 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "packet exceeds replay segment"));
         }
         let disk = inner.flushed.saturating_sub(offset).min(data.len() as u64) as usize;
         if disk > 0 {
-            inner.file.seek(SeekFrom::Start(offset))?;
-            inner.file.read_exact(&mut data[..disk])?;
+            read_exact_at(&inner.file, offset, &mut data[..disk])?;
         }
         let pending = (offset + disk as u64).saturating_sub(inner.flushed) as usize;
         let rest = data.len() - disk;
@@ -224,6 +225,25 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result
         }
         offset += n as u64;
         buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = file.seek_write(buf, offset)?;
+        #[cfg(unix)]
+        let n = file.write_at(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write replay segment"));
+        }
+        offset += n as u64;
+        buf = &buf[n..];
     }
     Ok(())
 }
@@ -280,6 +300,13 @@ impl Held {
         match self {
             Self::Ram(p) => p.pts(),
             Self::Disk(d) => d.pts,
+        }
+    }
+
+    pub fn duration(&self) -> i64 {
+        match self {
+            Self::Ram(p) => p.duration(),
+            Self::Disk(d) => d.duration,
         }
     }
 
@@ -530,7 +557,12 @@ impl Ring {
         let audio = self
             .audio
             .iter()
-            .map(|q| q.iter().filter(|e| e.t >= start).map(|e| (e.t, e.packet.clone())).collect())
+            .map(|q| {
+                q.iter()
+                    .filter(|e| e.t + e.packet.duration().max(0) >= start)
+                    .map(|e| (e.t, e.packet.clone()))
+                    .collect()
+            })
             .collect();
         Some(Snapshot { start, video, audio })
     }

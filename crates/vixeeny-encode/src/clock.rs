@@ -147,15 +147,17 @@ impl Cfr {
     /// Pauses at `t`; the slots up to `t` are filled first.
     pub fn pause(&mut self, t: i64) -> Vec<Emit> {
         let out = self.on_tick(t);
-        if self.paused_at.is_none() && self.start.is_some() {
+        if self.paused_at.is_none() {
             self.paused_at = Some(t);
         }
         out
     }
 
     pub fn resume(&mut self, t: i64) {
-        if let Some(at) = self.paused_at.take() {
-            self.paused_total += t - at;
+        if let Some(at) = self.paused_at.take()
+            && self.start.is_some()
+        {
+            self.paused_total += (t - at).max(0);
         }
     }
 
@@ -348,5 +350,17 @@ mod tests {
     fn a_clock_started_late_still_begins_at_zero() {
         let mut c = Cfr::new(Fps::whole(60));
         assert_eq!(c.on_frame(987_654_321_000), [Emit::New(0)]);
+    }
+
+    #[test]
+    fn pausing_before_the_first_frame_holds_incoming_frames() {
+        let mut c = Cfr::new(Fps::whole(50));
+        assert!(c.pause(10 * MS).is_empty());
+        assert!(c.is_paused());
+        assert!(c.on_frame(20 * MS).is_empty());
+        assert!(c.on_tick(40 * MS).is_empty());
+        c.resume(50 * MS);
+        assert!(!c.is_paused());
+        assert_eq!(c.on_frame(60 * MS), [Emit::New(0)]);
     }
 }

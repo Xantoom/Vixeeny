@@ -11,6 +11,7 @@ use crate::audio::SAMPLE_RATE;
 
 pub struct Denoiser {
     graph: filter::Graph,
+    filtered: frame::Audio,
     next_pts: i64,
 }
 
@@ -31,7 +32,7 @@ impl Denoiser {
             .input("out", 0)?
             .parse(&format!("afftdn=nr={nr}:nf={nf}:tn=1,aformat=sample_fmts=flt:channel_layouts=stereo"))?;
         graph.validate()?;
-        Ok(Self { graph, next_pts: 0 })
+        Ok(Self { graph, filtered: frame::Audio::empty(), next_pts: 0 })
     }
 
     /// Filters interleaved stereo samples.
@@ -45,23 +46,16 @@ impl Denoiser {
         input.set_pts(Some(self.next_pts));
         self.next_pts += frames as i64;
         let bytes = frames * 2 * size_of::<f32>();
-        let slots = input.data_mut(0)[..bytes].as_chunks_mut::<4>().0.iter_mut().zip(interleaved);
-        for (dst, sample) in slots {
-            dst.copy_from_slice(&sample.to_ne_bytes());
-        }
+        // SAFETY: f32 has no padding and no invalid bit patterns as bytes; the length is exact.
+        let src = unsafe { std::slice::from_raw_parts(interleaved.as_ptr().cast::<u8>(), bytes) };
+        input.data_mut(0)[..bytes].copy_from_slice(src);
         self.graph.get("in").ok_or(Error::FilterNotFound)?.source().add(&input)?;
         let mut out = Vec::with_capacity(interleaved.len());
-        let mut filtered = frame::Audio::empty();
-        loop {
-            let mut sink = self.graph.get("out").ok_or(Error::FilterNotFound)?;
-            match sink.sink().frame(&mut filtered) {
-                Ok(()) => {
-                    let n = filtered.samples() * 2 * size_of::<f32>();
-                    out.extend(filtered.data(0)[..n].as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)));
-                }
-                // EAGAIN (needs more input) or EOF: nothing more for now.
-                Err(_) => break,
-            }
+        let mut sink_ctx = self.graph.get("out").ok_or(Error::FilterNotFound)?;
+        let mut sink = sink_ctx.sink();
+        while sink.frame(&mut self.filtered).is_ok() {
+            let n = self.filtered.samples() * 2 * size_of::<f32>();
+            out.extend(self.filtered.data(0)[..n].as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)));
         }
         Ok(out)
     }
