@@ -4,7 +4,7 @@
 use vixeeny_common::config::{Config, DiskAlert, ImageKind, Naming, TARGET_SOURCE};
 use vixeeny_common::i18n::Key;
 use vixeeny_encode::registry::{
-    BITRATE_RANGE, DEFAULT_BITRATE, DEFAULT_MAXRATE, Family, ParamType, PresetName, RateMode, rate_keys,
+    BITRATE_RANGE, DEFAULT_BITRATE, DEFAULT_MAXRATE, ParamType, PresetName, RateMode, rate_keys,
 };
 use vixeeny_encode::{replay, validate};
 
@@ -1159,18 +1159,17 @@ fn size_name((w, h): (u32, u32)) -> String {
     if !name.is_empty() { format!("{w} × {h} ({name})") } else { format!("{w} × {h}") }
 }
 
-/// The audio bitrates offered, in kbit/s (160 is recommended).
+/// The audio bitrates offered, in kbit/s (192 is recommended).
 const AUDIO_BITRATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
 
 /// The offered audio bitrate closest to `kbps` (a setting from an older version).
 fn audio_bitrate_option(kbps: u32) -> u32 {
-    AUDIO_BITRATES.iter().copied().min_by_key(|k| k.abs_diff(kbps)).unwrap_or(160)
+    AUDIO_BITRATES.iter().copied().min_by_key(|k| k.abs_diff(kbps)).unwrap_or(192)
 }
 
-/// The audio codec `auto` stands for: Opus beside AV1 (and VP9, and in WebM), else AAC.
-fn auto_audio_codec(env: &Env, config: &Config) -> &'static str {
-    let family = encoders::resolved(env, &config.video).and_then(|e| encoders::spec(&e.id)).map(|spec| spec.family);
-    if matches!(family, Some(Family::Av1 | Family::Vp9)) || config.video.container == "webm" { "opus" } else { "aac" }
+/// The audio codec `auto` stands for: Opus in MKV and WebM, else AAC.
+fn auto_audio_codec(config: &Config) -> &'static str {
+    if matches!(config.video.container.as_str(), "mkv" | "webm") { "opus" } else { "aac" }
 }
 
 /// One audio device recorded on its own: an output (`out:<id>`) or an input (`in:<id>`).
@@ -1457,12 +1456,12 @@ fn audio(env: &Env, config: &Config) -> Vec<Row> {
             |c, v| c.video.audio.routing = v,
         ));
     }
-    let auto = auto_audio_codec(env, config);
+    let auto = auto_audio_codec(config);
     rows.push(choice(
         "audio_codec",
         t(Key::SetAudioCodec),
         vec![
-            // Opus with AV1 and VP9, AAC with the rest.
+            // Opus in MKV and WebM, AAC in MP4.
             opt("auto", format!("{} ({})", t(Key::OptAuto), if auto == "opus" { "Opus" } else { "AAC" })),
             crate::heading(t(Key::OptGroupCompressed)),
             advised("aac", "AAC"),
@@ -1488,11 +1487,11 @@ fn audio(env: &Env, config: &Config) -> Vec<Row> {
                 .iter()
                 .map(|k| {
                     let label = format!("{k} kbit/s");
-                    if *k == 160 { advised(&k.to_string(), label) } else { opt(&k.to_string(), label) }
+                    if *k == 192 { advised(&k.to_string(), label) } else { opt(&k.to_string(), label) }
                 })
                 .collect(),
             |c| audio_bitrate_option(c.video.audio.bitrate_kbps).to_string(),
-            |c, v| c.video.audio.bitrate_kbps = v.parse().unwrap_or(160),
+            |c, v| c.video.audio.bitrate_kbps = v.parse().unwrap_or(192),
         ));
     }
     // Only Opus varies its bitrate (AAC stays constant).

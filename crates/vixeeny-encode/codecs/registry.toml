@@ -32,8 +32,8 @@ containers = ["mkv", "mp4", "fmp4"]
 
 [encoder.presets]
 quality = { crf = 18, preset = "veryfast" }
-balanced = { crf = 26, preset = "veryfast" }
-performance = { crf = 26, preset = "superfast" }
+balanced = { crf = 24, preset = "veryfast" }
+performance = { crf = 24, preset = "superfast" }
 
 [encoder.rate_control]
 quality = { name = "CRF", min = 0, max = 51, default = 23 }
@@ -104,8 +104,8 @@ containers = ["mkv", "mp4", "fmp4"]
 
 [encoder.presets]
 quality = { crf = 20, preset = "superfast" }
-balanced = { crf = 28, preset = "superfast" }
-performance = { crf = 28, preset = "ultrafast" }
+balanced = { crf = 26, preset = "superfast" }
+performance = { crf = 26, preset = "ultrafast" }
 
 [encoder.rate_control]
 quality = { name = "CRF", min = 0, max = 51, default = 24 }
@@ -227,8 +227,8 @@ containers = ["mkv", "mp4", "fmp4", "webm"]
 
 [encoder.presets]
 quality = { crf = 26, preset = 10 }
-balanced = { crf = 36, preset = 10 }
-performance = { crf = 36, preset = 12 }
+balanced = { crf = 33, preset = 10 }
+performance = { crf = 33, preset = 12 }
 
 [encoder.rate_control]
 quality = { name = "CRF", min = 1, max = 63, default = 30 }
@@ -272,8 +272,8 @@ containers = ["mkv", "mp4", "fmp4"]
 
 [encoder.presets]
 quality = { rc = "vbr", cq = 19, preset = "p4", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1 }
-balanced = { rc = "vbr", cq = 28, preset = "p4", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1 }
-performance = { rc = "vbr", cq = 28, preset = "p4", tune = "hq", bf = 0 }
+balanced = { rc = "vbr", cq = 25, preset = "p4", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1 }
+performance = { rc = "vbr", cq = 25, preset = "p4", tune = "hq", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "CQ", min = 1, max = 51, default = 24 }
@@ -286,7 +286,7 @@ key = "preset"
 ffmpeg_option = "preset"
 type = "enum"
 values = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
-default = "p5"
+default = "p4"
 
 [[encoder.params]]
 key = "multipass"
@@ -352,8 +352,8 @@ containers = ["mkv", "mp4", "fmp4"]
 
 [encoder.presets]
 quality = { rc = "vbr", cq = 20, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
-balanced = { rc = "vbr", cq = 30, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
-performance = { rc = "vbr", cq = 30, preset = "p5", tune = "hq", bf = 0 }
+balanced = { rc = "vbr", cq = 27, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
+performance = { rc = "vbr", cq = 27, preset = "p5", tune = "hq", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "CQ", min = 1, max = 51, default = 25 }
@@ -430,8 +430,8 @@ containers = ["mkv", "mp4", "fmp4", "webm"]
 
 [encoder.presets]
 quality = { rc = "vbr", cq = 24, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
-balanced = { rc = "vbr", cq = 36, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
-performance = { rc = "vbr", cq = 36, preset = "p5", tune = "hq", bf = 0 }
+balanced = { rc = "vbr", cq = 33, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
+performance = { rc = "vbr", cq = 33, preset = "p5", tune = "hq", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "CQ", min = 1, max = 63, default = 30 }

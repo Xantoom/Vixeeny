@@ -704,7 +704,7 @@ pub struct Jpeg {
 
 impl Default for Jpeg {
     fn default() -> Self {
-        Self { quality: 90 }
+        Self { quality: 85 }
     }
 }
 
@@ -736,7 +736,7 @@ pub struct Jxl {
 
 impl Default for Jxl {
     fn default() -> Self {
-        Self { lossless: true, quality: 90, effort: 7 }
+        Self { lossless: true, quality: 90, effort: 5 }
     }
 }
 
@@ -754,7 +754,7 @@ pub const AVIF_MAX_SPEED: u8 = 6;
 
 impl Default for Avif {
     fn default() -> Self {
-        Self { quality: 80, depth: 10, speed: 6 }
+        Self { quality: 75, depth: 10, speed: 6 }
     }
 }
 
@@ -847,7 +847,7 @@ pub struct Audio {
     pub sources: Vec<String>,
     /// The sources of the other modes (an output device, the programs ticked), back when their mode is chosen again.
     pub set_aside: Vec<String>,
-    /// `auto` = Opus beside AV1 (and VP9, and in WebM), else AAC.
+    /// `auto` = Opus in MKV and WebM, else AAC (MP4 players and editors fail on Opus).
     pub codec: String,
     pub bitrate_kbps: u32,
     pub vbr: bool,
@@ -969,7 +969,7 @@ impl Default for Audio {
             sources: vec![TARGET_SOURCE.into()],
             set_aside: Vec::new(),
             codec: "auto".into(),
-            bitrate_kbps: 160,
+            bitrate_kbps: 192,
             vbr: true,
             channels: "stereo".into(),
             mic_noise_reduction: false,
@@ -1595,7 +1595,7 @@ mod tests {
         assert_eq!((replay.resolution.as_str(), replay.fps, replay.preset.as_str()), ("1080p", 60, "performance"));
         assert_eq!((cfg.replay.duration_seconds, cfg.replay.duration_unit.as_str()), (180, "minutes"));
         assert_eq!(cfg.video.preset, "balanced");
-        assert_eq!((replay.audio.codec.as_str(), replay.audio.bitrate_kbps), ("aac", 160));
+        assert_eq!((replay.audio.codec.as_str(), replay.audio.bitrate_kbps), ("aac", 192));
         assert_eq!((replay.audio.capture.as_str(), replay.audio.routing.as_str()), ("target", "mix_all"));
         // The videos keep theirs, and the replay takes them all, sound included, when it follows them.
         assert_eq!(cfg.video.auto_codec, "");

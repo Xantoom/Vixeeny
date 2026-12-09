@@ -87,9 +87,9 @@ pub struct PngSettings {
 }
 
 impl Default for PngSettings {
-    /// Defaults: fast compression, oxipng off.
+    /// Defaults: standard compression, oxipng off.
     fn default() -> Self {
-        Self { compression: PngCompression::Fast, oxipng_level: None }
+        Self { compression: PngCompression::Default, oxipng_level: None }
     }
 }
 
@@ -121,7 +121,7 @@ pub struct JpegSettings {
 impl Default for JpegSettings {
     fn default() -> Self {
         Self {
-            quality: 90,
+            quality: 85,
             // Full colour: screenshots are text and interfaces, which 4:2:0 fringes.
             chroma: Chroma::Yuv444,
             // Progressive is 1 % smaller but takes three times as long (4K game frame: 110 ms against 38), and decodes
@@ -160,9 +160,9 @@ pub struct AvifSettings {
 }
 
 impl Default for AvifSettings {
-    /// Defaults: quality 80, 10 bits, 4:4:4.
+    /// Defaults: quality 75, 10 bits, 4:4:4.
     fn default() -> Self {
-        Self { quality: 80, speed: 6, depth: 10, chroma: Chroma::Yuv444 }
+        Self { quality: 75, speed: 6, depth: 10, chroma: Chroma::Yuv444 }
     }
 }
 
@@ -176,9 +176,9 @@ pub struct JxlSettings {
 }
 
 impl Default for JxlSettings {
-    /// Defaults: lossless, effort 7.
+    /// Defaults: lossless, effort 5.
     fn default() -> Self {
-        Self { lossless: true, distance: 1.0, effort: 7 }
+        Self { lossless: true, distance: 1.0, effort: 5 }
     }
 }
 

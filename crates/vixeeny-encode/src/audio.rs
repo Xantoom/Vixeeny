@@ -34,7 +34,7 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
-    /// `auto` = Opus beside AV1 (and VP9, and in WebM, which only takes Opus), else AAC.
+    /// `auto` = Opus in MKV and WebM, else AAC (Windows Media Player and editors fail on Opus in MP4).
     pub fn from_setting(name: &str, container: OutputContainer, video: Family) -> Option<Self> {
         Some(match name {
             "auto" => Self::auto(container, video),
@@ -48,12 +48,8 @@ impl AudioCodec {
     }
 
     /// What `auto` stands for.
-    pub const fn auto(container: OutputContainer, video: Family) -> Self {
-        if matches!(video, Family::Av1 | Family::Vp9) || matches!(container, OutputContainer::WebM) {
-            Self::Opus
-        } else {
-            Self::Aac
-        }
+    pub const fn auto(container: OutputContainer, _video: Family) -> Self {
+        if matches!(container, OutputContainer::WebM | OutputContainer::Mkv) { Self::Opus } else { Self::Aac }
     }
 
     /// FFmpeg encoder names to try, best first, for `kbps` kbit/s.
@@ -256,6 +252,16 @@ fn bytemuck_cast(samples: &[f32]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_codec_picks_aac_for_mp4_and_opus_for_mkv_and_webm() {
+        for family in [Family::H264, Family::Hevc, Family::Av1, Family::Vp9] {
+            assert_eq!(AudioCodec::auto(OutputContainer::Mp4Hybrid, family), AudioCodec::Aac);
+            assert_eq!(AudioCodec::auto(OutputContainer::Mp4Fragmented, family), AudioCodec::Aac);
+            assert_eq!(AudioCodec::auto(OutputContainer::Mkv, family), AudioCodec::Opus);
+            assert_eq!(AudioCodec::auto(OutputContainer::WebM, family), AudioCodec::Opus);
+        }
+    }
 
     #[test]
     fn audio_packet_contents_and_timestamps_do_not_depend_on_input_chunk_sizes() {

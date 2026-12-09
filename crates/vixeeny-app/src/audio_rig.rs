@@ -66,7 +66,7 @@ fn frames_ns(frames: i64) -> i64 {
 
 impl Denoise {
     fn new() -> Option<Self> {
-        match vixeeny_encode::denoise::Denoiser::new(12.0, -45.0) {
+        match vixeeny_encode::denoise::Denoiser::new(16.0, -45.0) {
             Ok(filter) => Some(Self { filter, base_ns: 0, in_frames: 0, out_frames: 0 }),
             Err(e) => {
                 tracing::warn!("microphone noise reduction is not available: {e}");

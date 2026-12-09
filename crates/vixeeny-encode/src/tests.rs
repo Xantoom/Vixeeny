@@ -63,7 +63,7 @@ fn the_custom_options_follow_the_rate_mode() {
     let o = custom("nvenc_h264", &[("rc.quality", "28")]);
     assert_eq!(o["rc"], "vbr");
     assert_eq!(o["cq"], "28");
-    assert_eq!(o["preset"], "p5");
+    assert_eq!(o["preset"], "p4");
     assert!(!o.contains_key("b") && !o.contains_key("bf") && !o.contains_key("g"));
     // VBR: no quality left over, the rates in bit/s, two seconds of buffer.
     let o = custom(
