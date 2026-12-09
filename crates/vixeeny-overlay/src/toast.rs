@@ -340,11 +340,15 @@ pub fn paint_card(
     let (bx, by, bw, bh) = l.countdown;
     c.fill_rect(rect(bx, by, bw, bh), t.divider)?;
     if content.picture_only
-        && let Some(bitmap) = thumb
+        && let (Some(bitmap), Some(picture)) = (thumb, &content.thumb)
     {
         let (px, py, pw, ph) = l.picture;
+        let frame = rect(px, py, pw, ph);
+        let scale = (pw / picture.width.max(1) as f32).min(ph / picture.height.max(1) as f32);
+        let (dw, dh) = (picture.width as f32 * scale, picture.height as f32 * scale);
         c.push_round_clip(card, radius)?;
-        let drawn = c.picture(bitmap, rect(px, py, pw, ph));
+        let filled = c.fill_rect(frame, t.bg_deep);
+        let drawn = filled.and_then(|()| c.picture(bitmap, rect(px + (pw - dw) * 0.5, py + (ph - dh) * 0.5, dw, dh)));
         c.pop_layer();
         drawn?;
         return c.stroke_round(card, radius, 1.0, t.stroke_strong);

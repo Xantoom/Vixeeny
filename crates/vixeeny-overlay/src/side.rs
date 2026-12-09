@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, PostMessageW, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER,
 };
 use windows::core::Result;
 
@@ -472,6 +472,8 @@ impl Strip {
         {
             self.selected = i as i32;
             self.tip_on = true;
+        } else {
+            self.tip_on = false;
         }
     }
 
@@ -496,6 +498,7 @@ impl Strip {
 
     pub fn pointer_left(&mut self) {
         self.hover = None;
+        self.tip_on = false;
     }
 
     pub fn key(&mut self, key: StripKey) {
@@ -845,6 +848,21 @@ impl Inner {
         }
         if self.exiting.get() {
             return None;
+        }
+        if msg == WM_NCHITTEST {
+            let m = self.model.borrow();
+            if m.pinned {
+                let mut pt = windows::Win32::Foundation::POINT {
+                    x: (lparam.0 & 0xffff) as u16 as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32,
+                };
+                // SAFETY: converts screen coordinates to client coordinates for our live HWND.
+                let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(self.popup.hwnd, &mut pt) };
+                if m.layout.at(pt.x as f32, pt.y as f32) == Target::Outside {
+                    return Some(LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize));
+                }
+            }
+            return Some(LRESULT(windows::Win32::UI::WindowsAndMessaging::HTCLIENT as isize));
         }
         let (x, y) = popup::point(lparam);
         match msg {

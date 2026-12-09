@@ -339,6 +339,7 @@ pub fn panel(c: &Canvas<'_>, t: &Theme, u: f32, look: &PanelLook) -> Result<()> 
             &[(0.0, black.with_alpha(0.0)), (1.0, black)],
         )?;
         let (kx, ky) = (x + s * sw * u, y + (1.0 - v) * sh * u);
+        c.stroke_circle(kx, ky, 6.0 * u, 1.0 * u, black.with_alpha(0.75))?;
         c.stroke_circle(kx, ky, 5.0 * u, 2.0 * u, white)?;
         let (hx, hy, hw, hh) = form.hue();
         let (x, y) = at(hx, hy);

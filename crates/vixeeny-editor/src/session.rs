@@ -219,6 +219,7 @@ impl Session {
     /// they look at 100 %.
     pub fn set_ui_scale(&mut self, scale: f32) {
         self.ui_scale = scale.clamp(0.5, 4.0);
+        self.selection.set_scale(self.ui_scale);
         self.set_width(DEFAULT_WIDTH * self.ui_scale);
     }
 

@@ -615,6 +615,7 @@ impl Shared {
                         let (cx, cy) = (bx + (x + BUTTON / 2.0) * u, by + (y + BUTTON / 2.0) * u);
                         let gap = (BUTTON / 2.0 + 14.0) * u;
                         let pw = pane.size.0 as f32;
+                        let ph = pane.size.1 as f32;
                         // Beside an upright bar, on the side away from the zone if it fits.
                         let right = cx + gap;
                         let left = cx - gap - bubble.0;
@@ -625,9 +626,12 @@ impl Shared {
                             BarSide::Left => (right, cy - bubble.1 / 2.0),
                             // Above the bar, unless the screen's top edge is in the way.
                             BarSide::Above if by >= 48.0 * u => (cx - bubble.0 / 2.0, cy - gap - bubble.1),
-                            _ => (cx - bubble.0 / 2.0, cy + gap),
+                            // Below the bar, flipping above if the bottom edge would clip the tooltip.
+                            _ if cy + gap + bubble.1 <= ph => (cx - bubble.0 / 2.0, cy + gap),
+                            _ => (cx - bubble.0 / 2.0, cy - gap - bubble.1),
                         };
                         let left = left.clamp(0.0, (pw - bubble.0).max(0.0));
+                        let top = top.clamp(0.0, (ph - bubble.1).max(0.0));
                         let m = paint::TIP_MARGIN * u;
                         if pane.tip.glide_to(gfx, (left - m).round(), (top - m).round(), 0.1, t.animations)? {
                             pane.tip.appear(gfx, 0.0, 0.1, t.animations)?;
@@ -661,7 +665,10 @@ impl Shared {
                     pane.panel.appear(gfx, if above { 4.0 * u } else { -4.0 * u }, 0.1, t.animations)?;
                 }
             }
-            None => pane.panel.hide()?,
+            None => {
+                pane.panel.hide()?;
+                Self::light(gfx, t, u, &pane.panel_glow, None)?;
+            }
         }
         Ok(())
     }
@@ -681,15 +688,32 @@ impl Shared {
         glow.set(gfx, lit, || Ok(size), |c| paint::glow(c, t, u, offset), t.animations)
     }
 
+    fn button_enabled(&self, k: usize) -> bool {
+        let view = self.shown();
+        match layout::button(k).button {
+            Button::Live => self.can_live(),
+            Button::Undo => view.can_undo,
+            Button::Redo => view.can_redo,
+            Button::Clear => view.can_clear,
+            _ => true,
+        }
+    }
+
     /// The pointer's shape where it is.
     fn update_pointer(&self, cursor: CursorHint) {
-        let mut ui = self.ui.borrow_mut();
-        let shape = match (ui.press, ui.hover) {
-            (Some(Press::Button(_) | Press::Panel(_)), _) | (None, Some(Hover::Button(_))) => Pointer::Hand,
+        let (press, hover) = {
+            let ui = self.ui.borrow();
+            (ui.press, ui.hover)
+        };
+        let shape = match (press, hover) {
+            (Some(Press::Button(b)), _) | (None, Some(Hover::Button(b))) if self.button_enabled(b) => Pointer::Hand,
+            (Some(Press::Button(_)), _) | (None, Some(Hover::Button(_))) => Pointer::Arrow,
+            (Some(Press::Panel(_)), _) => Pointer::Hand,
             (None, Some(Hover::Panel(hit))) if hit != PanelHit::Background => Pointer::Hand,
             (Some(Press::Picking(_)), _) | (None, Some(Hover::Bar | Hover::Panel(_))) => Pointer::Arrow,
             _ => Pointer::Zone(cursor),
         };
+        let mut ui = self.ui.borrow_mut();
         if ui.pointer != Some(shape) && ui.pointer_pane.is_some() {
             ui.pointer = Some(shape);
             // SAFETY: plain call with a system cursor.
@@ -1023,11 +1047,13 @@ impl Shared {
             PanelHit::Palette(i) => {
                 if let Some(c) = Color::PALETTE.get(i) {
                     session.set_color(*c);
+                    ui.hsv = rgb_to_hsv(f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0);
                 }
             }
             PanelHit::Recent(i) => {
                 if let Some(c) = view.recent_colors.get(i) {
                     session.set_color(*c);
+                    ui.hsv = rgb_to_hsv(f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0);
                 }
             }
             PanelHit::OwnColour => {

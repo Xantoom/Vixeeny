@@ -15,9 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, HTCAPTION, WM_CLOSE, WM_CONTEXTMENU, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETCURSOR,
-    WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED,
+    GetCursorPos, GetWindowRect, HTCAPTION, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETCURSOR, WM_SYSKEYDOWN,
+    WM_WINDOWPOSCHANGED,
 };
 use windows::core::Result;
 
@@ -230,7 +231,7 @@ pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl 
                     let _ = draw_close_button(&gfx_ref, &close_surface, outer, u, dark, false, false);
                     let on_pin = pin_ref.upgrade().is_some_and(|p| cursor_in(p.hwnd));
                     if !on_pin && btn_shown.replace(false) {
-                        btn.hide();
+                        btn.withdraw();
                     }
                     Some(LRESULT(0))
                 }
@@ -264,6 +265,19 @@ pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl 
                 if let Some(btn) = btn_ref.upgrade() {
                     let target = place_close_button(pin_rect, &monitors, outer);
                     btn.place(target);
+                    // Keep the close button above the pin in topmost Z-order (matters for the inside-corner fallback).
+                    // SAFETY: plain Z-order raise on our live topmost popup without stealing focus.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            btn.hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             };
             match msg {
@@ -295,9 +309,29 @@ pub fn run(img: &RgbaImage, at: (i32, i32), menu: &Menu, dark: bool, copy: impl 
                         && btn_shown.replace(false)
                         && let Some(btn) = btn_ref.upgrade()
                     {
-                        btn.hide();
+                        btn.withdraw();
                     }
                     Some(LRESULT(0))
+                }
+                WM_ACTIVATE => {
+                    if (wparam.0 & 0xffff) != 0
+                        && btn_shown.get()
+                        && let Some(btn) = btn_ref.upgrade()
+                    {
+                        // SAFETY: keep the close button above the focused pin in topmost Z-order.
+                        unsafe {
+                            let _ = SetWindowPos(
+                                btn.hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                    None
                 }
                 WM_WINDOWPOSCHANGED => {
                     if let Some(popup) = popup_ref.upgrade()

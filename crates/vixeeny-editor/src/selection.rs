@@ -82,11 +82,17 @@ pub struct Selection {
     /// Where the zone was just drawn (the pointer still rests on its corner): there the zone moves rather than resizes,
     /// until the pointer goes away.
     fresh: Option<Point>,
+    /// Display DPI scale factor so handle hit targets match their drawn visual size on HiDPI monitors.
+    scale: f32,
 }
 
 impl Selection {
     pub fn new(bounds: Rect, windows: Vec<Rect>) -> Self {
-        Self { bounds, rect: None, mode: Mode::Idle, windows, press: None, hover_window: None, fresh: None }
+        Self { bounds, rect: None, mode: Mode::Idle, windows, press: None, hover_window: None, fresh: None, scale: 1.0 }
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale.max(1.0);
     }
 
     /// The zone, once one exists (also while it is being drawn).
@@ -100,7 +106,7 @@ impl Selection {
 
     /// The pointer still rests where the zone was just drawn.
     fn rests_on_fresh_zone(&self, p: Point) -> bool {
-        self.fresh.is_some_and(|at| at.distance(p) <= HANDLE_RADIUS * 2.0)
+        self.fresh.is_some_and(|at| at.distance(p) <= HANDLE_RADIUS * self.scale * 2.0)
     }
 
     /// A zone exists and no gesture is running: the toolbar can show.
@@ -119,9 +125,10 @@ impl Selection {
     /// Which handle (if any) is under `p`.
     pub fn handle_at(&self, p: Point) -> Option<Handle> {
         let r = self.rect?;
-        Handle::ALL.into_iter().find(|h| h.position(&r).distance(p) <= HANDLE_RADIUS * 1.5).or_else(|| {
+        let hr = HANDLE_RADIUS * self.scale;
+        Handle::ALL.into_iter().find(|h| h.position(&r).distance(p) <= hr * 1.5).or_else(|| {
             // Edges between the handles: grabbing the border resizes too.
-            let e = HANDLE_RADIUS;
+            let e = hr;
             let inner = r.inflate(-e).contains(p);
             let outer = r.inflate(e).contains(p);
             if inner || !outer {
