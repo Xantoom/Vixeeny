@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Result;
 
+use crate::frame_clock::FrameClock;
 use crate::gfx::Gfx;
 use crate::scene;
 use crate::window::{self, Capture, Focus, Pointer};
@@ -43,6 +44,8 @@ pub const WM_MOUSELEAVE: u32 = 0x02a3;
 const WM_MAIL: u32 = WM_APP + 1;
 /// Free for the popups' own use.
 pub const WM_POPUP: u32 = WM_APP + 2;
+/// A frame asked of the clock of [`Popup::frame_clock`].
+pub const WM_FRAME: u32 = WM_APP + 3;
 
 fn key(hwnd: HWND) -> isize {
     hwnd.0 as isize
@@ -229,6 +232,15 @@ impl Popup {
     pub fn post(&self, wparam: usize) {
         // SAFETY: plain call on a window of this thread.
         let _ = unsafe { PostMessageW(Some(self.hwnd), WM_POPUP, WPARAM(wparam), LPARAM(0)) };
+    }
+
+    /// A clock that posts [`WM_FRAME`] to the window for each frame asked of it.
+    pub fn frame_clock(&self) -> Result<FrameClock> {
+        let hwnd = key(self.hwnd);
+        FrameClock::new(move || {
+            // SAFETY: plain call; a window that is gone makes it fail, nothing else.
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_FRAME, WPARAM(0), LPARAM(0)) };
+        })
     }
 }
 

@@ -43,8 +43,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Result;
 
 use crate::controls::{Box2, NoteLine, scrollbar_thumb};
+use crate::frame_clock::FrameClock;
 use crate::gfx::Gfx;
-use crate::popup::{self, Mailbox, Popup, Sender, WM_MOUSELEAVE};
+use crate::popup::{self, Mailbox, Popup, Sender, WM_FRAME, WM_MOUSELEAVE};
 use crate::theme::{Look, Theme};
 use crate::window::Pointer;
 
@@ -52,7 +53,8 @@ use self::anim::{Animator, Ease};
 use self::paint::{FLYOUT_MAX_VIS, Flyout, Hit, PaintInput, Target, row_scroll_offset};
 
 const SAVE_TIMER_ID: usize = 1;
-const ANIM_TIMER_ID: usize = 2;
+/// How close to its target a scroll is over, in pixels.
+const SCROLL_REST: f32 = 0.15;
 const LOGO_PNG: &[u8] = include_bytes!("../../../../packaging/icons/vixeeny-128.png");
 
 /// One line of the about page.
@@ -264,7 +266,7 @@ struct Inner {
     page_changed: bool,
     confirming: u8,
     anim: Animator,
-    anim_timer_on: bool,
+    clock: FrameClock,
     search_query: String,
     search_focused: bool,
     search_caret: usize,
@@ -322,21 +324,22 @@ impl Inner {
         Theme::with_mica(self.look, self.mica_avail && self.active)
     }
 
-    fn sync_anim_timer(&mut self, now: Instant) {
-        let scrolling = (self.scroll_target - self.scroll_y).abs() > 0.15;
-        let active = self.anim.is_active(now) || scrolling;
-        if active && !self.anim_timer_on {
-            self.anim_timer_on = true;
-            // SAFETY: live window of this thread; ~60 Hz timer only while actively animating, stopped on idle.
-            unsafe {
-                SetTimer(Some(self.popup.hwnd), ANIM_TIMER_ID, 16, None);
-            }
-        } else if !active && self.anim_timer_on {
-            self.anim_timer_on = false;
-            // SAFETY: matches `SetTimer` above.
-            unsafe {
-                let _ = KillTimer(Some(self.popup.hwnd), ANIM_TIMER_ID);
-            }
+    fn scrolling(&self) -> bool {
+        (self.scroll_target - self.scroll_y).abs() > SCROLL_REST
+    }
+
+    /// Glides to `target`. From rest, the motion starts now: the time since the last frame is not part of it.
+    fn scroll_to(&mut self, target: f32) {
+        if !self.scrolling() {
+            self.last_frame = Instant::now();
+        }
+        self.scroll_target = target;
+    }
+
+    /// Asks for the next frame while something moves.
+    fn request_frame(&self, now: Instant) {
+        if self.anim.is_active(now) || self.scrolling() {
+            self.clock.request();
         }
     }
 
@@ -513,7 +516,7 @@ impl Inner {
         self.last_frame = now;
         if self.anim.enabled {
             let diff = self.scroll_target - self.scroll_y;
-            if diff.abs() <= 0.15 {
+            if diff.abs() <= SCROLL_REST {
                 self.scroll_y = self.scroll_target;
             } else {
                 self.scroll_y += diff * (1.0 - (-dt * 12.0).exp());
@@ -587,7 +590,7 @@ impl Inner {
             self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         }
-        self.sync_anim_timer(now);
+        self.request_frame(now);
         // SAFETY: live DirectComposition device.
         unsafe { self.gfx.dcomp.Commit() }
     }
@@ -1149,7 +1152,7 @@ impl Inner {
         if let Some(next) = next
             && ((next - self.scroll_target).abs() > 0.2 || (next - self.scroll_y).abs() > 0.2)
         {
-            self.scroll_target = next;
+            self.scroll_to(next);
             return true;
         }
         false
@@ -1412,6 +1415,7 @@ impl SettingsPanel {
         let mut env = Env::new(lang, version);
         env.auto_lang = auto_lang;
         env.accent = look.accent;
+        let clock = popup.frame_clock()?;
         let inner = Rc::new(RefCell::new(Inner {
             gfx,
             popup,
@@ -1436,7 +1440,7 @@ impl SettingsPanel {
             page_changed: false,
             confirming: 0,
             anim: Animator::new(look.animations),
-            anim_timer_on: false,
+            clock,
             search_query: String::new(),
             search_focused: false,
             search_caret: 0,
@@ -1819,7 +1823,7 @@ impl SettingsPanel {
                         }
                         Some(LRESULT(0))
                     }
-                    WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+                    WM_FRAME => {
                         let _ = s.paint();
                         Some(LRESULT(0))
                     }
@@ -1841,7 +1845,7 @@ impl SettingsPanel {
                         let step = -delta / 120.0 * 96.0 * s.scale;
                         let next = (s.scroll_target + step).clamp(0.0, s.max_scroll);
                         if (next - s.scroll_target).abs() > 0.2 || (next - s.scroll_y).abs() > 0.2 {
-                            s.scroll_target = next;
+                            s.scroll_to(next);
                             let _ = s.paint();
                         }
                         Some(LRESULT(0))
