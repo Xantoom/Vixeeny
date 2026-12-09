@@ -52,8 +52,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     if vixeeny_platform::own_windows::handle(hwnd.0 as isize, msg, wparam.0) {
         return LRESULT(0);
     }
-    // Cloned out of the map: a handler may open or close popups.
-    let handler = HANDLERS.with(|h| h.borrow().get(&key(hwnd)).cloned());
+    // Cloned out of the map: a handler may open or close popups. The map is already gone for the last messages of a
+    // window that lives until its thread ends.
+    let handler = HANDLERS.try_with(|h| h.borrow().get(&key(hwnd)).cloned()).ok().flatten();
     if let Some(handler) = handler
         && let Some(result) = handler(msg, wparam, lparam)
     {
@@ -395,5 +396,23 @@ pub fn pump_while(keep: impl Fn() -> bool) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The settings window lives until its thread ends: its own handler holds it.
+    #[test]
+    fn a_window_its_handler_keeps_goes_with_the_thread() {
+        let thread = std::thread::spawn(|| {
+            let kept = Rc::new(RefCell::new(None));
+            let holder = Rc::clone(&kept);
+            let (window, _sender) =
+                mailbox::<()>(move |()| drop(holder.borrow_mut().take())).expect("a message window");
+            *kept.borrow_mut() = Some(window);
+        });
+        thread.join().expect("the window closes without its messages being routed");
     }
 }
