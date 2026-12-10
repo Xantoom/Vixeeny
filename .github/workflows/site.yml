@@ -1,0 +1,22 @@
+name: Site
+# xantoom.dev writes each app's latest version into its pages when it builds: this has it build again when a draft
+# release is published.
+on:
+  release:
+    types: [published]
+permissions: {}
+jobs:
+  rebuild:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      # SITE_TOKEN can only start workflows of Xantoom/xantoom.dev. Without it, the site's daily build shows the version.
+      - name: Start the site's build
+        env:
+          GH_TOKEN: ${{ secrets.SITE_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::No SITE_TOKEN secret: xantoom.dev shows this version after its next daily build."
+            exit 0
+          fi
+          gh workflow run ci.yml --repo Xantoom/xantoom.dev --ref main
