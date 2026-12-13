@@ -193,13 +193,17 @@ pub fn move_folder_contents(from: &Path, to: &Path) -> std::io::Result<usize> {
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
+    let ft = std::fs::symlink_metadata(src)?.file_type();
+    if ft.is_symlink() {
+        return Ok(());
+    }
+    if ft.is_dir() {
         std::fs::create_dir_all(dst)?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
         }
-    } else {
+    } else if ft.is_file() {
         std::fs::copy(src, dst)?;
     }
     Ok(())

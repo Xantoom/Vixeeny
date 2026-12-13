@@ -100,25 +100,23 @@ fn update_due() -> bool {
     now.saturating_sub(checked_at) >= CHECK_INTERVAL_SECS
 }
 
+fn top_level_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("  \"{key}\":");
+    json.lines().find_map(|line| line.strip_prefix(&prefix).map(str::trim_start))
+}
+
 fn state_is_clean_for(json: &str, version: &str) -> bool {
-    let has_ready = json
-        .find("\"ready\"")
-        .and_then(|i| json[i + 7..].split_once(':'))
-        .is_none_or(|(_, rest)| !rest.trim_start().starts_with("null"));
+    let has_ready = top_level_value(json, "ready").is_none_or(|rest| !rest.starts_with("null"));
     if has_ready {
         return false;
     }
     let expected = format!("\"{version}\"");
-    json.find("\"last_run\"")
-        .and_then(|i| json[i + 10..].split_once(':'))
-        .is_some_and(|(_, rest)| rest.trim_start().starts_with(&expected))
+    top_level_value(json, "last_run").is_some_and(|rest| rest.starts_with(&expected))
 }
 
 fn json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let (_, rest) = json[idx + needle.len()..].split_once(':')?;
-    let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
+    let rest = top_level_value(json, key)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
 }
 

@@ -85,7 +85,15 @@ impl AppLink {
 
 /// Accepts connections until the listener fails. Meant to run on its own thread.
 pub fn serve(listener: &Listener, tx: &EventTx, link: &AppLink) {
+    const MAX_CONCURRENT: usize = 16;
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct ActiveGuard;
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
     loop {
         let stream = match listener.accept() {
             Ok(stream) => stream,
@@ -96,9 +104,16 @@ pub fn serve(listener: &Listener, tx: &EventTx, link: &AppLink) {
                 continue;
             }
         };
+        if ACTIVE.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            tracing::warn!("ipc connection limit reached, dropping peer");
+            continue;
+        }
+        let guard = ActiveGuard;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, link) = (tx.clone(), link.clone());
         let spawned = std::thread::Builder::new().name(format!("ipc-{id}")).stack_size(128 * 1024).spawn(move || {
+            let _guard = guard;
             if let Err(e) = connection(stream, id, &tx, &link) {
                 tracing::debug!("ipc connection {id} ended: {e}");
             }
@@ -152,6 +167,10 @@ fn connection(stream: Stream, id: u64, tx: &EventTx, link: &AppLink) -> Result<(
             ipc::write_msg(&mut &*stream, &reply)
         }
         Hello::App { pid } => {
+            if !peer.is_some_and(vixeeny_platform::peer_is_our_app) {
+                tracing::warn!("rejected Hello::App from untrusted peer {peer:?} (claimed pid {pid})");
+                return Ok(());
+            }
             tracing::debug!("app connected (pid {pid}, connection {id})");
             link.install(id, Arc::clone(&stream));
             tx.send(Event::AppConnected);

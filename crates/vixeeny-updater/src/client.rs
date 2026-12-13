@@ -48,6 +48,7 @@ fn build_agent(recv_body: Option<Duration>) -> ureq::Agent {
         .timeout_send_request(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(recv_body)
+        .https_only(true)
         .user_agent(concat!("Vixeeny/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
@@ -291,8 +292,13 @@ fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u
                                 if n == 0 {
                                     break;
                                 }
+                                let next_got = got + n as u64;
+                                anyhow::ensure!(
+                                    next_got <= expected_len,
+                                    "oversized range chunk ({next_got}/{expected_len})"
+                                );
                                 writer.write_all(&buf[..n])?;
-                                got += n as u64;
+                                got = next_got;
                                 let _ = tx.send(n as u64);
                             }
                             anyhow::ensure!(got == expected_len, "short range read ({got}/{expected_len})");
@@ -550,9 +556,10 @@ fn restart(dir: &Path, reopen: Option<ControlRequest>) {
     }
 }
 
-/// Where [`download_setup`] puts the installer; removed at the next start ([`clean_up`]).
+/// Where [`download_setup`] puts the installer; removed at the next start ([`clean_up`]). Kept in the user's cache
+/// directory rather than shared `%TEMP%` to avoid predictable-path junction attacks before elevation.
 fn setup_dir() -> PathBuf {
-    std::env::temp_dir().join("Vixeeny-setup")
+    vixeeny_common::paths::cache_dir().unwrap_or_else(std::env::temp_dir).join("Vixeeny-setup")
 }
 
 /// The installer, downloaded and checked. Its file cannot be changed while this lives: what is started is what was

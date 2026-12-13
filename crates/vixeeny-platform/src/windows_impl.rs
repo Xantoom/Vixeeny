@@ -810,6 +810,16 @@ pub fn on_foreground_change(changed: impl Fn(WindowId) + Send + 'static) -> bool
                 // SAFETY: `msg` was filled by `GetMessageW`.
                 unsafe { DispatchMessageW(&msg) };
             }
+            WATCH.with(|w| {
+                if let Some(watch) = w.borrow_mut().take()
+                    && let Some(moves) = watch.moves
+                {
+                    // SAFETY: hook installed on this thread.
+                    let _ = unsafe { UnhookWinEvent(moves) };
+                }
+            });
+            // SAFETY: hook installed on this thread.
+            let _ = unsafe { UnhookWinEvent(hook) };
         })
         .is_ok();
     spawned && rx.recv().unwrap_or(false)
@@ -1000,9 +1010,16 @@ pub fn on_game_windows(pid: u32, changed: impl Fn() + Send + 'static) -> Option<
 pub fn on_process_exit(pid: u32, ended: impl FnOnce() + Send + 'static) -> bool {
     use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
     use windows::Win32::System::Threading::{INFINITE, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-    // SAFETY: the handle is waited on, then closed, by the thread that receives it.
+    struct ProcessGuard(usize);
+    impl Drop for ProcessGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a live process handle owned by this guard.
+            let _ = unsafe { CloseHandle(HANDLE(self.0 as *mut c_void)) };
+        }
+    }
+    // SAFETY: the handle is owned by `ProcessGuard` and closed even if thread spawn fails.
     let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-        Ok(handle) => Some(handle.0 as usize),
+        Ok(handle) => Some(ProcessGuard(handle.0 as usize)),
         // No such process: it has already ended.
         Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => None,
         Err(_) => return false,
@@ -1010,13 +1027,11 @@ pub fn on_process_exit(pid: u32, ended: impl FnOnce() + Send + 'static) -> bool 
     std::thread::Builder::new()
         .name("process-exit".into())
         .spawn(move || {
-            if let Some(h) = process {
-                let h = HANDLE(h as *mut c_void);
-                // SAFETY: `h` is a live process handle owned by this thread.
-                unsafe {
-                    WaitForSingleObject(h, INFINITE);
-                    let _ = CloseHandle(h);
-                }
+            if let Some(guard) = process {
+                let h = HANDLE(guard.0 as *mut c_void);
+                // SAFETY: `h` is a live process handle owned by `guard`.
+                unsafe { WaitForSingleObject(h, INFINITE) };
+                drop(guard);
             }
             ended();
         })
@@ -1034,11 +1049,20 @@ pub fn on_dir_change(dirs: &[std::path::PathBuf], changed: impl Fn(usize) + Send
         FindFirstChangeNotificationW, FindNextChangeNotification,
     };
     use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
-    let mut handles = Vec::with_capacity(dirs.len());
+    struct ChangeGuard(Vec<usize>);
+    impl Drop for ChangeGuard {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                // SAFETY: change notification handles owned by this guard.
+                let _ = unsafe { FindCloseChangeNotification(HANDLE(*h as *mut c_void)) };
+            }
+        }
+    }
+    let mut guard = ChangeGuard(Vec::with_capacity(dirs.len()));
     for dir in dirs {
         let _ = std::fs::create_dir_all(dir);
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: a NUL-terminated path; the handle is closed by the thread below.
+        // SAFETY: a NUL-terminated path; the handle is owned by `guard` and closed on drop.
         let watch = unsafe {
             FindFirstChangeNotificationW(
                 windows::core::PCWSTR(wide.as_ptr()),
@@ -1047,26 +1071,19 @@ pub fn on_dir_change(dirs: &[std::path::PathBuf], changed: impl Fn(usize) + Send
             )
         };
         match watch {
-            Ok(h) => handles.push(h.0 as usize),
+            Ok(h) => guard.0.push(h.0 as usize),
             Err(_) => break,
         }
     }
-    let close = |handles: &[usize]| {
-        for h in handles {
-            // SAFETY: change notification handles opened above.
-            let _ = unsafe { FindCloseChangeNotification(HANDLE(*h as *mut c_void)) };
-        }
-    };
-    if handles.len() != dirs.len() {
-        close(&handles);
+    if guard.0.len() != dirs.len() {
         return false;
     }
     std::thread::Builder::new()
         .name("dir-change".into())
         .spawn(move || {
-            let live: Vec<HANDLE> = handles.iter().map(|h| HANDLE(*h as *mut c_void)).collect();
+            let live: Vec<HANDLE> = guard.0.iter().map(|h| HANDLE(*h as *mut c_void)).collect();
             loop {
-                // SAFETY: live handles owned by this thread.
+                // SAFETY: live handles owned by `guard` for the duration of this loop.
                 let waited = unsafe { WaitForMultipleObjects(&live, false, INFINITE) };
                 let i = waited.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
                 // SAFETY: as above; the notification is armed again for the next change.
@@ -1075,7 +1092,7 @@ pub fn on_dir_change(dirs: &[std::path::PathBuf], changed: impl Fn(usize) + Send
                 }
                 changed(i);
             }
-            close(&handles);
+            drop(guard);
         })
         .is_ok()
 }
@@ -1337,6 +1354,18 @@ pub fn focus_tagged_window(tag: &str) -> bool {
 }
 
 /// Opens a file, folder or address with the program Windows associates with it.
+fn windows_dir() -> std::path::PathBuf {
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is a writable UTF-16 buffer of length 260.
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len <= buf.len() {
+        std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        std::path::PathBuf::from(r"C:\Windows")
+    }
+}
+
 pub fn open_path(path: &str) -> Result<()> {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -1344,8 +1373,7 @@ pub fn open_path(path: &str) -> Result<()> {
     if crate::elevation::rights() == crate::elevation::Rights::Elevated {
         // What it opens (a browser, a picture viewer) must not get the administrator's rights: the Explorer already
         // running, which does not have them, opens it.
-        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        return std::process::Command::new(std::path::Path::new(&windows).join("explorer.exe"))
+        return std::process::Command::new(windows_dir().join("explorer.exe"))
             .arg(path)
             .spawn()
             .map(drop)
@@ -1358,17 +1386,45 @@ pub fn open_path(path: &str) -> Result<()> {
     if result.0 as usize > 32 { Ok(()) } else { Err(PlatformError::Os(format!("cannot open {path}"))) }
 }
 
-/// Opens the folder of `path` in the Explorer with the file selected.
+/// Opens the folder of `path` in the Explorer with the file selected, using the Shell item-ID API (no command-line
+/// parsing or quoting).
 pub fn reveal(path: &str) -> Result<()> {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{PCWSTR, w};
-    let args: Vec<u16> = format!("/select,\"{path}\"").encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: every string is NUL-terminated and outlives the call.
-    let result =
-        unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL) };
-    // Values above 32 mean success.
-    if result.0 as usize > 32 { Ok(()) } else { Err(PlatformError::Os(format!("cannot show {path}"))) }
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows::core::PCWSTR;
+    let wide = utf16z(path);
+    // SAFETY: `wide` is NUL-terminated; the PIDL returned by `ILCreateFromPathW` is freed via `ILFree` and COM is
+    // uninitialized only when this call initialized it.
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let res = if pidl.is_null() {
+            Err(PlatformError::Os(format!("cannot show {path}")))
+        } else {
+            let r = SHOpenFolderAndSelectItems(pidl, None, 0)
+                .map_err(|e| PlatformError::Os(format!("cannot show {path}: {e}")));
+            ILFree(Some(pidl));
+            r
+        };
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+/// Returns `true` when `pid` is the sibling `vixeeny-app.exe` from this executable's install folder.
+pub fn peer_is_our_app(pid: u32) -> bool {
+    let Some(peer_path) = process_path(pid) else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(expected) = exe.parent().map(|d| d.join("vixeeny-app.exe")) else {
+        return false;
+    };
+    peer_path.eq_ignore_ascii_case(&expected.to_string_lossy())
 }
 
 /// The DXGI outputs of every graphics card: `(monitor, is HDR, peak nits, GDI device name)`. Reuses a thread-local
@@ -1690,6 +1746,10 @@ pub fn exe_icon(path: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
             return None;
         }
         let (w, h) = (bitmap.bmWidth as u32, bitmap.bmHeight as u32);
+        if w > 1024 || h > 1024 {
+            return None;
+        }
+        let byte_len = usize::try_from(w).ok()?.checked_mul(usize::try_from(h).ok()?)?.checked_mul(4)?;
         let mut header = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -1702,7 +1762,7 @@ pub fn exe_icon(path: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; byte_len];
         // SAFETY: the screen DC is released; the buffer holds `h` rows of `w` 32-bit pixels.
         let rows = unsafe {
             let dc = GetDC(None);

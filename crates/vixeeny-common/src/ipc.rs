@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Hard cap on a message, so a corrupt length prefix cannot make us allocate gigabytes.
-pub const MAX_MESSAGE_BYTES: u32 = 16 * 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: u32 = 64 * 1024;
 
 pub use crate::actions::ActionId;
 
@@ -189,8 +189,11 @@ pub fn read_msg<R: Read, T: DeserializeOwned>(r: &mut R) -> Result<Option<T>, Ip
     if len > MAX_MESSAGE_BYTES {
         return Err(IpcError::TooLarge(len));
     }
-    let mut payload = vec![0u8; len as usize];
-    r.read_exact(&mut payload)?;
+    let mut payload = Vec::new();
+    r.take(u64::from(len)).read_to_end(&mut payload)?;
+    if payload.len() != len as usize {
+        return Err(IpcError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)));
+    }
     Ok(Some(postcard::from_bytes(&payload)?))
 }
 
