@@ -60,6 +60,7 @@ fn pending() -> anyhow::Result<()> {
         }
         // Nothing to install: this version runs, perhaps for the first time.
         None => {
+            client::clean_up();
             sync_installed_apps();
             let config = Config::current();
             crate::whats_new::on_start(&config);

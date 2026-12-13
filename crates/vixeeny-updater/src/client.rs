@@ -34,6 +34,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(180);
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 fn agent() -> ureq::Agent {
+    build_agent(None)
+}
+
+fn build_agent(recv_body: Option<Duration>) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .tls_config(
@@ -43,7 +47,7 @@ fn agent() -> ureq::Agent {
         // A server that takes the request and never answers must not hold the check or the download forever.
         .timeout_send_request(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(Duration::from_secs(60)))
+        .timeout_recv_body(recv_body)
         .user_agent(concat!("Vixeeny/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
@@ -75,7 +79,7 @@ impl Sink for Vec<u8> {
 
 /// A file being downloaded, kept from one attempt to the next.
 struct Part {
-    file: std::fs::File,
+    file: std::io::BufWriter<std::fs::File>,
     len: u64,
 }
 
@@ -85,7 +89,7 @@ impl Part {
         // needs.
         let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
         let len = std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))?;
-        Ok(Self { file, len })
+        Ok(Self { file: std::io::BufWriter::with_capacity(256 * 1024, file), len })
     }
 }
 
@@ -95,8 +99,9 @@ impl Sink for Part {
     }
 
     fn restart(&mut self) -> std::io::Result<()> {
-        self.file.set_len(0)?;
-        std::io::Seek::seek(&mut self.file, std::io::SeekFrom::Start(0))?;
+        std::io::Write::flush(&mut self.file)?;
+        self.file.get_mut().set_len(0)?;
+        std::io::Seek::seek(self.file.get_mut(), std::io::SeekFrom::Start(0))?;
         self.len = 0;
         Ok(())
     }
@@ -105,6 +110,12 @@ impl Sink for Part {
         std::io::Write::write_all(&mut self.file, bytes)?;
         self.len += bytes.len() as u64;
         Ok(())
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::io::Write::flush(&mut self.file);
     }
 }
 
@@ -162,6 +173,166 @@ fn fetch(
             Err(e) => return Err(e).with_context(|| format!("GET {url}")),
         }
     }
+}
+
+/// Downloads a large file to `path`: uses parallel HTTP range streams when starting fresh on a server that supports
+/// ranges (saturates fast links against CDNs that throttle single streams), falling back to resumable sequential
+/// [`fetch`] otherwise.
+fn fetch_file(
+    agent: &ureq::Agent,
+    url: &str,
+    path: &Path,
+    limit: u64,
+    expected: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> anyhow::Result<()> {
+    const PARALLEL_MIN: u64 = 4 << 20;
+    let existing = std::fs::metadata(path).map_or(0, |m| m.len());
+    if expected > 0 && existing == expected {
+        return Ok(());
+    }
+    if existing == 0
+        && (expected == 0 || expected >= PARALLEL_MIN)
+        && let Ok(true) = fetch_parallel(url, path, limit, progress)
+    {
+        return Ok(());
+    }
+    fetch(agent, url, &mut Part::open(path)?, limit, expected, progress)
+}
+
+/// Parses the total length from a `Content-Range: bytes 0-0/12345` header.
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let total = header.rsplit('/').next()?.trim();
+    total.parse().ok()
+}
+
+/// Downloads `url` into `path` with concurrent HTTP `Range` workers. Returns `Ok(false)` when the server does not
+/// advertise range support or the file is small, so the caller can fall back to [`fetch`].
+fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<bool> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use ureq::ResponseExt;
+
+    const PARALLEL_MIN: u64 = 4 << 20;
+    const CHUNK_SIZE: u64 = 4 << 20;
+    const WORKERS: usize = 6;
+
+    let probe_agent = build_agent(Some(Duration::from_secs(60)));
+    let probe = probe_agent.get(url).header("Range", "bytes=0-0").call()?;
+    if probe.status().as_u16() != 206 {
+        return Ok(false);
+    }
+    let Some(total) =
+        probe.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range_total)
+    else {
+        return Ok(false);
+    };
+    anyhow::ensure!(total <= limit, "{url} is larger than expected");
+    if total < PARALLEL_MIN {
+        return Ok(false);
+    }
+    let direct_url = probe.get_uri().to_string();
+    drop(probe);
+
+    let tmp = path.with_extension("parallel");
+    let pre = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
+    pre.set_len(total)?;
+    drop(pre);
+
+    let mut chunks = Vec::new();
+    let mut off = 0u64;
+    while off < total {
+        let end = (off + CHUNK_SIZE - 1).min(total - 1);
+        chunks.push((off, end));
+        off = end + 1;
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let worker_count = WORKERS.min(chunks.len());
+    let (tx, rx) = std::sync::mpsc::channel::<u64>();
+
+    let result: anyhow::Result<()> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let direct_url = &direct_url;
+            let tmp = &tmp;
+            let chunks = &chunks;
+            let next_chunk = &next_chunk;
+            let failed = &failed;
+            handles.push(s.spawn(move || -> anyhow::Result<()> {
+                let agent = build_agent(Some(Duration::from_secs(60)));
+                let mut buf = vec![0u8; 256 * 1024];
+                let file = std::fs::OpenOptions::new().write(true).open(tmp)?;
+                let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+                while !failed.load(Ordering::Acquire) {
+                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(start, end)) = chunks.get(idx) else {
+                        break;
+                    };
+                    let mut attempts = 0u8;
+                    loop {
+                        attempts += 1;
+                        let range = format!("bytes={start}-{end}");
+                        let resp = agent.get(direct_url).header("Range", &range).call();
+                        let res = resp.map_err(anyhow::Error::from).and_then(|r| {
+                            anyhow::ensure!(r.status().as_u16() == 206, "unexpected status {}", r.status());
+                            writer.flush()?;
+                            writer.get_mut().seek(SeekFrom::Start(start))?;
+                            let mut reader = r.into_body().into_reader();
+                            let expected_len = end - start + 1;
+                            let mut got = 0u64;
+                            loop {
+                                if failed.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                let n = reader.read(&mut buf)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                writer.write_all(&buf[..n])?;
+                                got += n as u64;
+                                let _ = tx.send(n as u64);
+                            }
+                            anyhow::ensure!(got == expected_len, "short range read ({got}/{expected_len})");
+                            Ok(())
+                        });
+                        match res {
+                            Ok(()) => break,
+                            Err(e) if attempts < 2 && !failed.load(Ordering::Acquire) => {
+                                log(&format!("retrying chunk {idx}: {e}"));
+                            }
+                            Err(e) => {
+                                failed.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                writer.flush()?;
+                Ok(())
+            }));
+        }
+        drop(tx);
+        let mut done = 0u64;
+        for n in rx {
+            done = (done + n).min(total);
+            progress(done, total);
+        }
+        for h in handles {
+            h.join().map_err(|_| anyhow::anyhow!("download worker panicked"))??;
+        }
+        Ok(())
+    });
+
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
 }
 
 /// Downloads a small file (at most `limit` bytes) into memory.
@@ -278,7 +449,7 @@ pub fn download(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<String> {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    fetch(&agent, &files.archive.url, &mut Part::open(&part)?, 600 << 20, files.archive.size, progress)?;
+    fetch_file(&agent, &files.archive.url, &part, 600 << 20, files.archive.size, progress)?;
     // Nothing is unpacked before the checks pass; a file that fails them is downloaded anew. The file is held read only
     // from the check to the unpacking, so what is unpacked is what was checked.
     let mut held = read_only(&part)?;
@@ -417,7 +588,7 @@ pub fn download_setup(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<Setu
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder)?;
     let path = folder.join(&setup.name);
-    fetch(&agent, &setup.url, &mut Part::open(&path)?, 300 << 20, setup.size, progress)?;
+    fetch_file(&agent, &setup.url, &path, 300 << 20, setup.size, progress)?;
     // Read only from now on, by everyone (Windows starts it all the same).
     let held = read_only(&path)?;
     let checked = verify::check(std::io::BufReader::new(&held), &setup.name, signature, verify::PUBLIC_KEY);
@@ -590,8 +761,8 @@ pub fn recover() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Removes what an update left behind (the old files, still in use while it ran, and the console updater of the
-/// versions before 0.9.2).
+/// Removes what an update left behind (the old files, still in use while it ran, stale FFmpeg libraries from pre-0.15
+/// versions, empty folders and oversized update logs).
 pub fn clean_up() {
     if let Ok(dir) = install_dir() {
         let backup = dir.join(BACKUP);
@@ -607,9 +778,54 @@ pub fn clean_up() {
         for old in ["vixeeny-updater.exe", "vixeeny-daemon.exe", "avdevice-63.dll"] {
             let _ = std::fs::remove_file(dir.join(old));
         }
+        remove_stale_ffmpeg_dlls(&dir);
+        remove_empty_subdirs(&dir);
     }
     // The installer that moved Vixeeny to Program Files.
-    let _ = std::fs::remove_dir_all(setup_dir());
+    let setup = setup_dir();
+    let _ = std::fs::remove_dir_all(&setup);
+    let _ = std::fs::remove_file(setup.with_extension("turn"));
+    state::trim_log();
+}
+
+/// Deletes leftover FFmpeg DLLs from older major SONAMEs (e.g. upgrades from 0.10–0.14 before `files.txt` existed) that
+/// are not listed in the current `files.txt` manifest.
+fn remove_stale_ffmpeg_dlls(dir: &Path) {
+    let manifest = swap::listed(dir);
+    if manifest.is_empty() {
+        return;
+    }
+    let kept: std::collections::HashSet<String> =
+        manifest.iter().map(|p| p.to_string_lossy().to_ascii_lowercase()).collect();
+    const PREFIXES: &[&str] =
+        &["avcodec-", "avdevice-", "avfilter-", "avformat-", "avutil-", "postproc-", "swresample-", "swscale-"];
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".dll") && PREFIXES.iter().any(|p| name.starts_with(p)) && !kept.contains(&name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Removes empty subdirectories left in `dir` after old files were deleted (ignoring `.update-*` folders).
+fn remove_empty_subdirs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(".update-") {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let path = entry.path();
+            remove_empty_subdirs(&path);
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -643,5 +859,27 @@ mod tests {
         assert!(already_installed(&with("0.0.1")));
         assert!(!already_installed(&with("999.0.0")));
         assert!(!already_installed(&State::default()));
+    }
+
+    #[test]
+    fn parses_content_range_total() {
+        assert_eq!(parse_content_range_total("bytes 0-0/52428800"), Some(52_428_800));
+        assert_eq!(parse_content_range_total("bytes 0-1023/2048"), Some(2048));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+    }
+
+    #[test]
+    fn removes_only_unlisted_ffmpeg_dlls() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(swap::MANIFEST), "Vixeeny.exe\navcodec-62.dll\n").unwrap();
+        std::fs::write(dir.path().join("avcodec-62.dll"), b"new").unwrap();
+        std::fs::write(dir.path().join("avcodec-61.dll"), b"old").unwrap();
+        std::fs::write(dir.path().join("swscale-8.dll"), b"old").unwrap();
+        std::fs::write(dir.path().join("portable.flag"), b"").unwrap();
+        remove_stale_ffmpeg_dlls(dir.path());
+        assert!(dir.path().join("avcodec-62.dll").exists());
+        assert!(dir.path().join("portable.flag").exists());
+        assert!(!dir.path().join("avcodec-61.dll").exists());
+        assert!(!dir.path().join("swscale-8.dll").exists());
     }
 }

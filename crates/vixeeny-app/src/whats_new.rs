@@ -18,7 +18,7 @@ pub fn on_start(config: &Config) {
     };
     let mut state = State::load(&path);
     let arrived = state.arrived(CURRENT);
-    take_print_screen_once(&mut state);
+    take_print_screen_on_start(&mut state, config, arrived);
     if let Err(e) = state.save(&path) {
         tracing::warn!("update state: {e}");
         return;
@@ -33,17 +33,26 @@ pub fn on_start(config: &Config) {
     }
 }
 
-/// Once per user, whatever installed Vixeeny (the installer does it too, an update or a portable copy does not): the
-/// Print Screen key opens Windows' Snipping Tool no more, over Vixeeny's own capture. Tried again at the next start
-/// when Windows refused.
-fn take_print_screen_once(state: &mut State) {
-    if state.print_screen_taken {
+/// Disables Windows' Snipping Tool Print Screen shortcut on first run or after an update whenever Vixeeny binds Print
+/// Screen, so Vixeeny receives the key. Tried again at the next start when Windows refused.
+fn take_print_screen_on_start(state: &mut State, config: &Config, updated: bool) {
+    if !updated && state.print_screen_taken {
+        return;
+    }
+    if !uses_print_screen(config) {
         return;
     }
     match take_print_screen(state) {
         Ok(()) => state.print_screen_taken = true,
         Err(e) => tracing::warn!("cannot turn off the Snipping Tool's Print Screen key: {e}"),
     }
+}
+
+fn uses_print_screen(config: &Config) -> bool {
+    vixeeny_common::actions::ActionId::ALL.iter().filter_map(|&a| config.hotkeys.get(a)).flatten().any(|combo| {
+        let lower = combo.to_ascii_lowercase();
+        lower.contains("printscreen") || lower.contains("prtsc")
+    })
 }
 
 /// Takes the Print Screen key from Windows' Snipping Tool when it has it, and records that it had it (the uninstaller

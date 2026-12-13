@@ -20,6 +20,27 @@ pub fn log(message: &str) {
     }
 }
 
+/// Caps `update.log` to 256 KiB so it does not grow without bound across updates.
+pub fn trim_log() {
+    const MAX_BYTES: u64 = 256 * 1024;
+    const KEEP_BYTES: usize = 128 * 1024;
+    let Some(path) = vixeeny_common::paths::config_dir().map(|d| d.join("update.log")) else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return;
+    };
+    if meta.len() <= MAX_BYTES {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let start = bytes.len().saturating_sub(KEEP_BYTES);
+    let cut = bytes[start..].iter().position(|&b| b == b'\n').map_or(start, |i| start + i + 1);
+    let _ = vixeeny_common::paths::write_atomic(&path, &bytes[cut..]);
+}
+
 pub fn file() -> Option<PathBuf> {
     vixeeny_common::paths::config_dir().map(|d| d.join("update.json"))
 }

@@ -28,7 +28,7 @@ pub struct Journal {
 pub const MANIFEST: &str = "files.txt";
 
 /// The files `dir`'s manifest lists; none without one. A line that would leave `dir` is skipped.
-fn listed(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn listed(dir: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
         return Vec::new();
     };
@@ -69,9 +69,10 @@ pub fn extract(zip: impl io::Read + io::Seek, dest: &Path) -> io::Result<()> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = std::fs::File::create(&out)?;
-        io::copy(&mut entry, &mut file)?;
-        file.sync_all()?;
+        let file = std::fs::File::create(&out)?;
+        let mut writer = io::BufWriter::with_capacity(256 * 1024, file);
+        io::copy(&mut entry, &mut writer)?;
+        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     }
     Ok(())
 }
@@ -112,9 +113,8 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 pub fn install(staged: &Path, target: &Path, backup: &Path) -> io::Result<Journal> {
     std::fs::create_dir_all(backup)?;
     let files = files_under(staged)?;
-    // Read before the new manifest replaces it.
-    // Names compared as Windows does, without case: a file whose name only changes case is replaced, not removed and
-    // then missing.
+    // Read before the new manifest replaces it. Names compared as Windows does, without case: a file whose name only
+    // changes case is replaced, not removed and then missing.
     let key = |p: &Path| p.to_string_lossy().to_lowercase();
     let kept: std::collections::HashSet<String> = files.iter().map(|f| key(f)).collect();
     let removed: Vec<PathBuf> =
@@ -142,8 +142,8 @@ pub fn install(staged: &Path, target: &Path, backup: &Path) -> io::Result<Journa
     match moved {
         Ok(()) => Ok(journal),
         Err(e) => {
-            // Undone here: the journal goes with the backup, or the next start would take it for an install cut
-            // short and undo it again. What could not be put back keeps both, for that next start.
+            // Undone here: the journal goes with the backup, or the next start would take it for an install cut short
+            // and undo it again. What could not be put back keeps both, for that next start.
             if undo(&journal, target, backup).is_ok() {
                 let _ = std::fs::remove_dir_all(backup);
             }
