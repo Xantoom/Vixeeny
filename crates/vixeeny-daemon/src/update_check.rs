@@ -100,9 +100,56 @@ fn update_due() -> bool {
     now.saturating_sub(checked_at) >= CHECK_INTERVAL_SECS
 }
 
+/// Returns the slice right after `:` for a top-level JSON object key, skipping nested objects/arrays and string values.
 fn top_level_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let prefix = format!("  \"{key}\":");
-    json.lines().find_map(|line| line.strip_prefix(&prefix).map(str::trim_start))
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' if depth == 1 => {
+                let start = i + 1;
+                i = start;
+                while i < bytes.len() {
+                    if esc {
+                        esc = false;
+                    } else if bytes[i] == b'\\' {
+                        esc = true;
+                    } else if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let found = &json[start..i.min(bytes.len())];
+                let after = json.get(i + 1..)?.trim_start();
+                if let Some(rest) = after.strip_prefix(':')
+                    && found == key
+                {
+                    return Some(rest.trim_start());
+                }
+            }
+            b'"' => in_str = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn state_is_clean_for(json: &str, version: &str) -> bool {
