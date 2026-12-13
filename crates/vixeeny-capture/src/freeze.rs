@@ -538,6 +538,10 @@ fn make_reader(adapter: i64) -> Result<Reader, CaptureError> {
     }
     .map_err(os("EnumAdapterByLuid"))?;
     let (device, context) = d3d_device(Some(&dxgi_adapter))?;
+    if let Ok(mt) = context.cast::<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>() {
+        // SAFETY: enables thread-safe access to the shared immediate context across capture/editor threads.
+        let _ = unsafe { mt.SetMultithreadProtected(true) };
+    }
     Ok(Reader { adapter, device, context })
 }
 

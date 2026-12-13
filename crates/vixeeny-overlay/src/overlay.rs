@@ -1127,6 +1127,9 @@ impl Shared {
     /// The wheel turned by `delta` (120 a notch) over pane `i`: the tool in hand draws larger or smaller, and a ring
     /// shows the size for a moment.
     fn wheel(&self, i: usize, delta: f32) {
+        if delta == 0.0 {
+            return;
+        }
         let steps = (delta / 120.0).round() as i32;
         let steps = if steps == 0 { delta.signum() as i32 } else { steps };
         let mut session = self.session.borrow_mut();

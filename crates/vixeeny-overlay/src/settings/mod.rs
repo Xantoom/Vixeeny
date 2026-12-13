@@ -1401,9 +1401,15 @@ impl SettingsPanel {
         let monitors = vixeeny_platform::monitors().unwrap_or_default();
         let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
         let scale = primary.map_or(1.0, |m| m.scale_factor() as f32).max(1.0);
-        let (w, h) = ((1040.0 * scale).round() as u32, (760.0 * scale).round() as u32);
+        let (mut w, mut h) = ((1040.0 * scale).round() as u32, (760.0 * scale).round() as u32);
         let (x, y) = primary.map_or((100, 80), |m| {
-            (m.rect.x + (m.rect.width as i32 - w as i32) / 2, m.rect.y + (m.rect.height as i32 - h as i32) / 2)
+            let work = m.work;
+            let margin = (24.0 * scale).round() as u32;
+            w = w.min(work.width.saturating_sub(margin).max(640));
+            h = h.min(work.height.saturating_sub(margin).max(480));
+            let cx = work.x + (work.width as i32 - w as i32) / 2;
+            let cy = work.y + (work.height as i32 - h as i32) / 2;
+            (cx.max(work.x), cy.max(work.y))
         });
         let (popup, mica_avail) = Popup::new_frameless(&gfx, PhysicalRect::new(x, y, w, h), "Vixeeny", look)?;
         // Query the actual monitor DPI for this HWND (handles multi-monitor setups with different scaling).
@@ -1495,7 +1501,12 @@ impl SettingsPanel {
                 Mail::Lines(lines) => s.about_lines = lines,
                 Mail::Extra(text) => s.extra = text,
                 Mail::Update(view) => s.update = view,
-                Mail::MicLevel(level) => s.mic_level = level,
+                Mail::MicLevel(level) => {
+                    if (s.mic_level - level).abs() < 1e-3 {
+                        return;
+                    }
+                    s.mic_level = level;
+                }
                 Mail::Probe(probe) => {
                     s.env.probe = probe;
                     s.env.detecting = false;

@@ -1124,6 +1124,15 @@ impl Worker {
             return Ok(());
         };
         if background {
+            // Reap completed trailer writers so OS thread handles do not accumulate and disk-full errors surface early.
+            let mut i = 0;
+            while i < self.closing.len() {
+                if self.closing[i].is_finished() {
+                    self.closing.swap_remove(i).join().map_err(|_| RecordError::Worker)??;
+                } else {
+                    i += 1;
+                }
+            }
             let handle = std::thread::Builder::new()
                 .name("vixeeny-trailer".into())
                 .spawn(move || {

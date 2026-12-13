@@ -101,6 +101,13 @@ fn decode_png_pq(bytes: &[u8]) -> Result<Option<Decoded>, ImageError> {
     if !pq {
         return Ok(None);
     }
+    let (out_color, out_depth) = reader.output_color_type();
+    if !matches!(
+        (out_color, out_depth),
+        (png::ColorType::Rgb | png::ColorType::Grayscale, png::BitDepth::Eight | png::BitDepth::Sixteen)
+    ) {
+        return Ok(None);
+    }
     check_size(u64::from(reader.info().width), u64::from(reader.info().height))?;
     let mut buf = vec![0; reader.output_buffer_size().ok_or_else(|| bad("image too large"))?];
     let info = reader.next_frame(&mut buf).map_err(bad)?;

@@ -10,11 +10,8 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
-        (width > 0 && height > 0 && data.len() == width as usize * height as usize * 4).then_some(Self {
-            width,
-            height,
-            data,
-        })
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        (width > 0 && height > 0 && data.len() == expected).then_some(Self { width, height, data })
     }
 
     pub(crate) fn row_bytes(&self) -> usize {

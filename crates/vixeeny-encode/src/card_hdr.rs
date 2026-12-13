@@ -140,11 +140,19 @@ fn cell(
         StructureByteStride: 4,
         ..Default::default()
     };
+    let zero: u32 = 0;
+    let init = windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA {
+        pSysMem: (&raw const zero).cast(),
+        SysMemPitch: 4,
+        SysMemSlicePitch: 0,
+    };
     let mut buffer: Option<ID3D11Buffer> = None;
     let (mut uav, mut srv) = (None, None);
-    // SAFETY: a one-element structured buffer and views of all of it; valid out-pointers.
+    // SAFETY: a one-element structured buffer initialized to 0 and views of all of it; valid out-pointers.
     unsafe {
-        device.CreateBuffer(&raw const desc, None, Some(&raw mut buffer)).map_err(d3d::call("CreateBuffer"))?;
+        device
+            .CreateBuffer(&raw const desc, Some(&raw const init), Some(&raw mut buffer))
+            .map_err(d3d::call("CreateBuffer"))?;
         let buffer = buffer.ok_or(D3dError::Missing("no buffer"))?;
         device
             .CreateUnorderedAccessView(&buffer, None, Some(&raw mut uav))

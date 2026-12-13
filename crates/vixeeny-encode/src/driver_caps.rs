@@ -539,8 +539,8 @@ mod amf {
             let n = method::<unsafe extern "system" fn(*mut Object) -> i32>(input.0, IO_FORMAT_COUNT)(input.0);
             (0..n)
                 .filter_map(|i| {
-                    let (mut format, mut native) = (0, false);
-                    let status = method::<unsafe extern "system" fn(*mut Object, i32, *mut i32, *mut bool) -> i32>(
+                    let (mut format, mut native) = (0i32, 0u8);
+                    let status = method::<unsafe extern "system" fn(*mut Object, i32, *mut i32, *mut u8) -> i32>(
                         input.0,
                         IO_FORMAT_AT,
                     )(input.0, i, &raw mut format, &raw mut native);

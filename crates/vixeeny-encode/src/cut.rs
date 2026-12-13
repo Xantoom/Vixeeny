@@ -953,8 +953,9 @@ impl Sound {
         let index = s.index();
         if let Some(track) = self.tracks.iter_mut().find(|t| t.stream == index) {
             let _ = track.decoder.send_packet(&packet);
+            self.drain()?;
         }
-        self.drain()
+        Ok(())
     }
 
     /// Takes what the decoders have, resampled, into the tracks' queues.

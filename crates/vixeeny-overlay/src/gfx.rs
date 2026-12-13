@@ -224,6 +224,7 @@ impl Gfx {
     /// Gives back what Direct2D and the graphics card keep of the drawings (the effects' intermediate surfaces, the
     /// glyphs) while nothing is on screen; the next drawing takes again what it needs.
     pub fn release(&self) {
+        self.formats.borrow_mut().clear();
         // SAFETY: plain calls; nothing is being drawn (the caller shows nothing).
         unsafe {
             self.d2d.ClearResources(0);
@@ -312,16 +313,18 @@ impl Gfx {
         // SAFETY: `update` lies inside the surface; the context returned is only used until `EndDraw`, which is always
         // called.
         let dc: ID2D1DeviceContext = unsafe { surface.BeginDraw(Some(&update), &mut offset)? };
-        // SAFETY: plain state calls on the context DirectComposition gave.
-        let solid = unsafe {
-            dc.SetDpi(96.0, 96.0);
-            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            dc.Clear(Some(&D2D1_COLOR_F::default()));
-            dc.CreateSolidColorBrush(&color(Rgba([0.0, 0.0, 0.0, 1.0])), None)?
-        };
-        let result = f(&Canvas { dc: &dc, gfx: self, solid: &solid });
+        let result = (|| {
+            // SAFETY: plain state calls on the context DirectComposition gave.
+            let solid = unsafe {
+                dc.SetDpi(96.0, 96.0);
+                dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc.Clear(Some(&D2D1_COLOR_F::default()));
+                dc.CreateSolidColorBrush(&color(Rgba([0.0, 0.0, 0.0, 1.0])), None)?
+            };
+            f(&Canvas { dc: &dc, gfx: self, solid: &solid })
+        })();
         // SAFETY: matches the successful `BeginDraw` above.
         let ended = unsafe { surface.EndDraw() };
         result.and(ended)
@@ -459,7 +462,11 @@ impl Gfx {
             }
             fmt
         };
-        self.formats.borrow_mut().insert(key, fmt.clone());
+        let mut formats = self.formats.borrow_mut();
+        if formats.len() >= 256 {
+            formats.clear();
+        }
+        formats.insert(key, fmt.clone());
         Ok(fmt)
     }
 
@@ -664,14 +671,16 @@ impl Gfx {
             dc.SetTarget(&target);
             dc.SetDpi(96.0, 96.0);
             dc.BeginDraw();
-            dc.SetTransform(&Matrix3x2::identity());
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            dc.Clear(Some(&D2D1_COLOR_F::default()));
-            let solid = dc.CreateSolidColorBrush(&color(Rgba([0.0, 0.0, 0.0, 1.0])), None)?;
-            let drawn = f(&Canvas { dc, gfx: self, solid: &solid });
-            dc.EndDraw(None, None)?;
+            let drawn = (|| {
+                dc.SetTransform(&Matrix3x2::identity());
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                dc.Clear(Some(&D2D1_COLOR_F::default()));
+                let solid = dc.CreateSolidColorBrush(&color(Rgba([0.0, 0.0, 0.0, 1.0])), None)?;
+                f(&Canvas { dc, gfx: self, solid: &solid })
+            })();
+            let ended = dc.EndDraw(None, None);
             dc.SetTarget(None::<&ID2D1Image>);
-            drawn?;
+            drawn.and(ended)?;
             read_back(&target, (w, h), 4)
         }
     }
@@ -847,8 +856,8 @@ impl Canvas<'_> {
             self.dc.GetTransform(&mut old);
             self.dc.SetTarget(&list);
             self.dc.SetTransform(&Matrix3x2::identity());
-            let brush = self.brush(Rgba([0.0, 0.0, 0.0, 1.0]))?;
-            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &brush);
+            let brush = self.set_brush(Rgba([0.0, 0.0, 0.0, 1.0]));
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, brush);
             self.dc.SetTarget(&target);
             self.dc.SetTransform(&old);
             list.Close()?;
@@ -860,9 +869,9 @@ impl Canvas<'_> {
                 D2D1_PROPERTY_TYPE_FLOAT,
                 &deviation.to_le_bytes(),
             )?;
-            let mut rgba = Vec::with_capacity(16);
-            for v in c.0 {
-                rgba.extend_from_slice(&v.to_le_bytes());
+            let mut rgba = [0u8; 16];
+            for (i, v) in c.0.iter().enumerate() {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
             effect.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, &rgba)?;
             let output = effect.GetOutput()?;

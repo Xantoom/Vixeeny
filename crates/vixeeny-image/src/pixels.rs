@@ -16,11 +16,16 @@ impl<'a> Bgra<'a> {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ImageError> {
-        let row = self.width as usize * 4;
         if self.width == 0 || self.height == 0 {
             return Err(ImageError::BadBuffer("empty image"));
         }
-        if self.stride < row || self.data.len() < self.stride * (self.height as usize - 1) + row {
+        let Some(row) = (self.width as usize).checked_mul(4) else {
+            return Err(ImageError::BadBuffer("image dimensions overflow"));
+        };
+        let Some(needed) = self.stride.checked_mul(self.height as usize - 1).and_then(|n| n.checked_add(row)) else {
+            return Err(ImageError::BadBuffer("image dimensions overflow"));
+        };
+        if self.stride < row || self.data.len() < needed {
             return Err(ImageError::BadBuffer("buffer smaller than width × height"));
         }
         Ok(())

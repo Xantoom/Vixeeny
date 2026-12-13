@@ -46,6 +46,12 @@ pub struct WgcBackend {
 // used on another (the app makes it while starting).
 unsafe impl Send for WgcBackend {}
 
+impl Drop for WgcBackend {
+    fn drop(&mut self) {
+        card_tonemap::clear();
+    }
+}
+
 impl WgcBackend {
     pub fn new() -> Result<Self, CaptureError> {
         if !GraphicsCaptureSession::IsSupported().map_err(os("IsSupported"))? {

@@ -858,6 +858,9 @@ impl Inner {
     }
 
     fn step(&self, frames: i64) {
+        if self.frames.is_empty() {
+            return;
+        }
         let p = self.state.get().position as i64 + frames;
         self.seek(p.clamp(0, self.frames.len() as i64 - 1) as usize);
     }
@@ -1374,7 +1377,8 @@ impl Inner {
         // The playhead and the time are layers of their own: playing moves the one and draws the other again, not the
         // whole bands.
         let look = BottomLook {
-            state: CutState { position: 0, ..state },
+            // Normalize `progress` to presence only: the bar itself is driven by `self.fill_clip` without repainting.
+            state: CutState { position: 0, progress: state.progress.map(|_| 0.0), ..state },
             hover: Target::None,
             held: None,
             export: self.export_look(),
@@ -1690,9 +1694,9 @@ fn paint_video(
     let (vx, vy, vw, vh) = l.video;
     let picture = rect(vx * u, (vy - l.band.1) * u, vw * u, vh * u);
     c.push_round_clip(picture, CARD_RADIUS * u)?;
-    c.picture(bitmap, picture)?;
+    let drawn = c.picture(bitmap, picture);
     c.pop_layer();
-    Ok(())
+    drawn
 }
 
 /// Draws `mark` `size` pixels wide at `(x, y)`.

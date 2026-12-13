@@ -69,10 +69,14 @@ pub struct History {
 }
 
 impl History {
-    /// Applies a new edit; the redo branch is dropped.
+    /// Applies a new edit; the redo branch is dropped. Capped at 200 edits to bound memory in long live sessions.
     pub fn commit(&mut self, doc: &mut Document, edit: Edit) {
+        const MAX_UNDO: usize = 200;
         edit.apply(doc);
         self.revision += 1;
+        if self.undo.len() >= MAX_UNDO {
+            self.undo.remove(0);
+        }
         self.undo.push(edit);
         self.redo.clear();
         self.nudging = false;

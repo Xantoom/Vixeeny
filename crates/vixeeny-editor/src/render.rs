@@ -274,10 +274,10 @@ pub fn arrow_shape(from: Point, to: Point, width: f32) -> Option<ArrowShape> {
     })
 }
 
-/// The box behind a text that has a background.
+/// The box behind a text that has a background (`Annotation::bounds` already includes the background padding).
 pub fn text_background(a: &Annotation) -> Option<(Rect, Color)> {
     match a {
-        Annotation::Text { size, background: Some(bg), .. } => Some((a.bounds().inflate(size * 0.2), *bg)),
+        Annotation::Text { background: Some(bg), .. } => Some((a.bounds(), *bg)),
         _ => None,
     }
 }

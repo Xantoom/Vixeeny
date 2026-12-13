@@ -25,7 +25,11 @@ impl Hdr<'_> {
         if self.width == 0 || self.height == 0 {
             return Err(ImageError::BadBuffer("empty image"));
         }
-        if self.rgba.len() < self.width as usize * self.height as usize * 4 {
+        let Some(needed) = (self.width as usize).checked_mul(self.height as usize).and_then(|n| n.checked_mul(4))
+        else {
+            return Err(ImageError::BadBuffer("image dimensions overflow"));
+        };
+        if self.rgba.len() < needed {
             return Err(ImageError::BadBuffer("buffer smaller than width × height"));
         }
         Ok(())

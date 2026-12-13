@@ -254,6 +254,7 @@ fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> 
 
 enum DeleteJob {
     Remove(PathBuf, Option<File>, Option<File>),
+    RemoveDir(PathBuf),
     #[cfg(test)]
     Drain(std::sync::mpsc::Sender<()>),
 }
@@ -270,6 +271,9 @@ fn delete_channel() -> &'static std::sync::mpsc::Sender<DeleteJob> {
                         drop(reader);
                         drop(writer);
                         let _ = std::fs::remove_file(p);
+                    }
+                    DeleteJob::RemoveDir(dir) => {
+                        let _ = std::fs::remove_dir(dir);
                     }
                     #[cfg(test)]
                     DeleteJob::Drain(done) => {
@@ -432,9 +436,11 @@ impl DiskStore {
 impl Drop for DiskStore {
     fn drop(&mut self) {
         self.current = None;
-        // Empty once the segments are gone; a save still running keeps its files and the folder (the stale-folder
-        // cleanup of a later run removes it).
-        let _ = std::fs::remove_dir(&self.dir);
+        // Enqueued after segment drops so `replay-rm` removes the directory right after unlinking its files.
+        let dir = std::mem::take(&mut self.dir);
+        if !dir.as_os_str().is_empty() && delete_channel().send(DeleteJob::RemoveDir(dir.clone())).is_err() {
+            let _ = std::fs::remove_dir(&dir);
+        }
     }
 }
 

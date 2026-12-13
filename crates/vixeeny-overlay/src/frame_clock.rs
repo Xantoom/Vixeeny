@@ -50,15 +50,19 @@ impl FrameClock {
 /// `DCompositionWaitForCompositorClock`.
 type CompositorClock = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
 
-/// The compositor's clock, which follows the screen the windows are on. Windows 11 only, hence looked up.
+/// The compositor's clock, which follows the screen the windows are on. Windows 11 only, hence looked up once and
+/// cached (avoiding repeated `LoadLibraryW` refcount leaks).
 fn compositor_clock() -> Option<CompositorClock> {
-    type FarProc = unsafe extern "system" fn() -> isize;
-    // SAFETY: dcomp stays loaded for the process; the function has had this signature since it exists.
-    unsafe {
-        let lib = LoadLibraryW(w!("dcomp.dll")).ok()?;
-        let wait = GetProcAddress(lib, s!("DCompositionWaitForCompositorClock"))?;
-        Some(std::mem::transmute::<FarProc, CompositorClock>(wait))
-    }
+    static CACHED: std::sync::OnceLock<Option<CompositorClock>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        type FarProc = unsafe extern "system" fn() -> isize;
+        // SAFETY: dcomp stays loaded for the process; the function has had this signature since it exists.
+        unsafe {
+            let lib = LoadLibraryW(w!("dcomp.dll")).ok()?;
+            let wait = GetProcAddress(lib, s!("DCompositionWaitForCompositorClock"))?;
+            Some(std::mem::transmute::<FarProc, CompositorClock>(wait))
+        }
+    })
 }
 
 /// Blocks until the next refresh. Returns at once when the screens are off: nobody sees the motion, and it ends by

@@ -28,7 +28,13 @@ impl CpuFrame {
     }
 
     pub fn from_raw(width: u32, height: u32, stride: usize, data: Vec<u8>) -> Result<Self, CaptureError> {
-        if stride < width as usize * BYTES_PER_PIXEL || data.len() < stride * height as usize {
+        let Some(row) = (width as usize).checked_mul(BYTES_PER_PIXEL) else {
+            return Err(CaptureError::Os("inconsistent frame dimensions".into()));
+        };
+        let Some(needed) = stride.checked_mul(height as usize) else {
+            return Err(CaptureError::Os("inconsistent frame dimensions".into()));
+        };
+        if stride < row || data.len() < needed {
             return Err(CaptureError::Os("inconsistent frame dimensions".into()));
         }
         Ok(Self { width, height, stride, data })

@@ -99,7 +99,12 @@ pub fn same(a: &str, b: &str) -> bool {
 
 /// Whether Windows keeps `text` for itself.
 pub fn kept_by_windows(text: &str) -> bool {
-    KEPT_BY_WINDOWS.iter().any(|k| same(k, text))
+    static PARSED: std::sync::LazyLock<Vec<Hotkey>> =
+        std::sync::LazyLock::new(|| KEPT_BY_WINDOWS.iter().filter_map(|k| Hotkey::parse(k).ok()).collect());
+    let Ok(key) = Hotkey::parse(text) else {
+        return false;
+    };
+    PARSED.contains(&key)
 }
 
 #[cfg(test)]
