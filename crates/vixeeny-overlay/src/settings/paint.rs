@@ -667,29 +667,29 @@ fn paint_overview(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f
 fn paint_pc_tile(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, tile: &Tile) -> Result<()> {
     paint_card(c, t, u, b)?;
     let pad = (16.0 * u).round();
-    let icon_area = (40.0 * u).round();
+    let icon_area = (44.0 * u).round();
     let ix = b.x + pad;
     let iy = b.y + (b.h - icon_area) * 0.5;
     if tile.kind == TileKind::Screen {
         let aspect = tile.aspect.clamp(0.5, 3.0);
         let (sw, sh) = if aspect >= 1.0 {
-            (icon_area, (icon_area / aspect).max(14.0 * u))
+            (icon_area, (icon_area / aspect).max(16.0 * u))
         } else {
-            ((icon_area * aspect).max(14.0 * u), icon_area)
+            ((icon_area * aspect).max(16.0 * u), icon_area)
         };
         let sr = Box2::new(ix + (icon_area - sw) * 0.5, iy + (icon_area - sh) * 0.5, sw, sh);
         c.fill_round(sr.d2d(), 3.0 * u, if tile.primary { t.accent_soft } else { t.control })?;
         c.stroke_round(sr.d2d(), 3.0 * u, 1.5, if tile.primary { t.accent } else { t.stroke_strong })?;
-        c.text(&tile.badge, sr.d2d(), 11.0 * u, if tile.primary { t.accent } else { t.text_2 }, Align::Centre)?;
+        c.text(&tile.badge, sr.d2d(), 11.5 * u, if tile.primary { t.accent } else { t.text_2 }, Align::Centre)?;
     } else {
         let svg = match tile.kind {
             TileKind::Cpu => crate::icons::CPU,
             TileKind::Gpu => crate::icons::GPU,
-            TileKind::Ram => crate::icons::LAYER,
-            TileKind::Disk => crate::icons::SAVE,
+            TileKind::Ram => crate::icons::RAM,
+            TileKind::Disk => crate::icons::DRIVE,
             TileKind::Screen => crate::icons::DESKTOP,
         };
-        let sz = (20.0 * u).round();
+        let sz = (28.0 * u).round();
         c.icon(svg, ix + (icon_area - sz) * 0.5, iy + (icon_area - sz) * 0.5, sz, t.text_2)?;
     }
     let tx = ix + icon_area + 14.0 * u;
@@ -902,13 +902,13 @@ fn paint_row(
         c.picture(bmp, rect(b.x + pad + indent, b.y + (b.h - isz) * 0.5, isz, isz))?;
     }
 
-    let sub_text = if is_folder {
+    let sub_text: std::borrow::Cow<'_, str> = if is_folder {
         match &val {
-            Value::Text(s) => s.as_str(),
-            _ => "",
+            Value::Text(s) => std::borrow::Cow::Owned(vixeeny_common::paths::display_dir(s)),
+            _ => std::borrow::Cow::Borrowed(""),
         }
     } else {
-        row.detail.as_str()
+        std::borrow::Cow::Borrowed(row.detail.as_str())
     };
 
     let label_x = b.x + pad + indent + lead;
@@ -927,7 +927,7 @@ fn paint_row(
     if has_sub {
         let sub_r = rect(label_x, label_y + 22.0 * u, label_w, 16.0 * u);
         c.push_clip(sub_r);
-        c.text(sub_text, sub_r, 12.0 * u, t.text_3, Align::Leading)?;
+        c.text(&sub_text, sub_r, 12.0 * u, t.text_3, Align::Leading)?;
         c.pop_clip();
     }
 
@@ -986,7 +986,7 @@ fn paint_row(
                     let selected_label =
                         options.iter().find(|o| !o.heading && o.value == cur).map_or(cur, |o| o.label.as_str());
                     let (tw, _) = c.gfx.measure(selected_label, 14.0 * u, Font::Ui)?;
-                    let fit_w = (tw + 44.0 * u).ceil().max((72.0 * u).ceil()).min(val_w);
+                    let fit_w = (tw + 52.0 * u).ceil().max((72.0 * u).ceil()).min(val_w);
                     let cb = Box2::new(b.x + b.w - pad - fit_w, cy, fit_w, ch);
                     ctl_left = cb.x;
                     let target = Target::RowCombo(row.id.clone());
@@ -1802,11 +1802,29 @@ fn paint_about(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32,
         y += ch + 8.0 * u;
     }
 
-    // Logs folder framed card.
+    // Logs folder framed card with inline "Show" button.
     if let Some(log_dir) = vixeeny_common::paths::log_dir() {
         let ch = (64.0 * u).round();
         paint_card(c, t, u, Box2::new(x, y, w, ch))?;
-        let cw = (w - 2.0 * pad).max(40.0);
+        let show_lbl = tr(Key::UiShow, inp.lang);
+        let (bw, bh) = measure_button(c.gfx, u, show_lbl, true)?;
+        let bb = Box2::new(x + w - pad - bw, y + (ch - bh) * 0.5, bw, bh);
+        let target = Target::AboutAction("logs");
+        let st = ctrl_state(&target, inp.hover, inp.pressed, true);
+        paint_button(
+            c,
+            t,
+            u,
+            bb,
+            ButtonProps {
+                label: show_lbl,
+                icon: Some(crate::icons::FOLDER_OPEN),
+                style: ButtonStyle::Normal,
+                state: st,
+            },
+        )?;
+        hits.push(Hit { rect: bb, target, slider_range: None });
+        let cw = (bb.x - (x + pad) - 12.0 * u).max(40.0);
         c.push_clip(rect(x + pad, y + 8.0 * u, cw, ch - 16.0 * u));
         c.text(tr(Key::UiLogs, inp.lang), rect(x + pad, y + 12.0 * u, cw, 20.0 * u), 14.0 * u, t.text, Align::Leading)?;
         c.text(
@@ -1820,10 +1838,9 @@ fn paint_about(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32,
         y += ch + 24.0 * u;
     }
 
-    // Horizontal row of 4 buttons with icons (`height: 32px`, `14px` font, `16px` icons).
+    // Horizontal row of 3 buttons with icons (`height: 32px`, `14px` font, `16px` icons).
     let actions = [
         ("github", crate::icons::GITHUB, tr(Key::UiGithub, inp.lang)),
-        ("logs", crate::icons::FOLDER_OPEN, tr(Key::UiLogs, inp.lang)),
         ("licenses", crate::icons::DOCUMENT, tr(Key::UiLicenses, inp.lang)),
         ("report", crate::icons::BUG, tr(Key::UiReport, inp.lang)),
     ];
@@ -1890,7 +1907,8 @@ fn paint_flyout(
     for opt in &fly.options {
         if let Ok((tw, _)) = c.gfx.measure(&opt.label, 13.0 * u, Font::Ui) {
             let extra = if opt.recommended { rec_badge_w + 8.0 * u } else { 0.0 };
-            max_opt_w = max_opt_w.max((tw + 44.0 * u + extra + sb_pad).ceil());
+            // 2*pad (12) + left inset (10) + right reserve (28) = 50, plus 6px slack for DirectWrite overhang.
+            max_opt_w = max_opt_w.max((tw + 56.0 * u + extra + sb_pad).ceil());
         }
     }
     let menu_w = max_opt_w.min(inp.w as f32 - 24.0 * u);

@@ -214,8 +214,35 @@ fn high_word(v: isize) -> i32 {
 }
 
 fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
-    // SAFETY: plain call.
-    unsafe { GetKeyState(i32::from(vk.0)) < 0 }
+    // SAFETY: plain calls; checking both synchronous and async state catches modifiers held before focus arrived as
+    // well as modifiers released just after the key event was queued.
+    unsafe {
+        GetKeyState(i32::from(vk.0)) < 0
+            || windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk.0)) < 0
+    }
+}
+
+/// Gives keyboard focus to `hwnd`, attaching to the current foreground window's input thread if Windows' foreground
+/// lock rejects a direct `SetForegroundWindow` (so shortcuts like Ctrl+A work immediately without clicking first).
+fn claim_foreground(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain calls on a window of this thread; any thread input attachment is detached immediately.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+            let our_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != our_tid && AttachThreadInput(our_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(our_tid, fg_tid, false);
+            }
+        }
+        let _ = SetFocus(Some(hwnd));
+    }
 }
 
 fn color_of_hsv(h: f32, s: f32, v: f32) -> Color {
@@ -1670,12 +1697,7 @@ impl Overlay {
                 }
             }
             let hwnd = shared.panes[front].hwnd;
-            // SAFETY: plain calls on a window of this thread.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(Some(hwnd));
-            }
+            claim_foreground(hwnd);
             for p in &shared.panes {
                 window::set_cloak(p.hwnd, false);
             }

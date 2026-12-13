@@ -506,7 +506,7 @@ impl Session {
                     None
                 }
                 'a' => {
-                    self.selection.select_all();
+                    self.select_all();
                     None
                 }
                 _ => None,
