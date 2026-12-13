@@ -29,7 +29,7 @@ pub use windows_impl::{
     on_process_exit, open_path, print_screen_opens_snipping_tool, process_alive, process_ancestors, process_name,
     process_path, reveal, run_in_background, set_app_id, set_exe_icon, single_instance, style_window, system_accent,
     system_prefers_dark, tag_window, take_print_screen, top_level_windows, transparency_effects, user_locale,
-    wait_for_composition, wallpaper, window_info, window_shown,
+    wait_for_composition, wallpaper, window_client_rect, window_document_rect, window_info, window_shown,
 };
 
 /// A graphics adapter as the OS reports it (the encoder probe derives its own view from it).

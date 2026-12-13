@@ -123,11 +123,12 @@ fn perform(action: ActionId, config: &Config, frozen: Option<ipc::Frozen>) {
     }
 }
 
-/// The window the user clicks among those on screen; `None` when they give up.
+/// The window the user clicks among those on screen, and an optional sub-rectangle (client area or browser web-page
+/// viewport) when `Tab` was pressed; `None` when they give up.
 fn pick_window(
     monitors: &[vixeeny_platform::MonitorInfo],
     cursor: (i32, i32),
-) -> anyhow::Result<Option<vixeeny_platform::WindowInfo>> {
+) -> anyhow::Result<Option<(vixeeny_platform::WindowInfo, Option<vixeeny_platform::PhysicalRect>)>> {
     let bounds = vixeeny_platform::virtual_bounds(monitors.iter().map(|m| &m.rect)).context("no screen")?;
     // Those on a screen (a minimized window is far outside). Vixeeny's settings can be taken too; its popups are not
     // listed (tool windows).
@@ -136,10 +137,21 @@ fn pick_window(
         .filter(|w| w.pid != std::process::id() && w.rect.intersection(&bounds).is_some())
         .collect();
     let rects = windows.iter().map(|w| w.rect).collect();
+    let ids: Vec<vixeeny_platform::WindowId> = windows.iter().map(|w| w.id).collect();
     let scale = vixeeny_platform::monitor_at(monitors, cursor.0, cursor.1).map_or(1.0, |m| m.scale_factor() as f32);
     let accent = vixeeny_platform::system_accent().unwrap_or([0, 120, 212]);
-    let chosen = vixeeny_overlay::picker::pick(rects, bounds, cursor, accent, scale)?;
-    Ok(chosen.and_then(|i| windows.into_iter().nth(i)))
+    let chosen = vixeeny_overlay::picker::pick(rects, bounds, cursor, accent, scale, move |i| {
+        let id = ids[i];
+        let mut out = Vec::new();
+        if let Some(client) = vixeeny_platform::window_client_rect(id) {
+            out.push(client);
+        }
+        if let Some(doc) = vixeeny_platform::window_document_rect(id) {
+            out.push(doc);
+        }
+        out
+    })?;
+    Ok(chosen.and_then(|(i, sub)| windows.into_iter().nth(i).map(|w| (w, sub))))
 }
 
 /// Takes and saves the capture (from the screens the daemon `held` at the press, when it did); returns where, with the
@@ -165,17 +177,17 @@ fn direct_capture(
     vixeeny_platform::ensure_dpi_aware();
     let monitors = vixeeny_platform::monitors()?;
     let cursor = vixeeny_platform::cursor_position()?;
-    let foreground = if action == ActionId::CaptureWindow {
-        // The user points at the window to capture.
+    let (foreground, window_sub) = if action == ActionId::CaptureWindow {
+        // The user points at the window (or its content area via Tab) to capture.
         match pick_window(&monitors, cursor)? {
-            Some(window) => Some(window),
+            Some((window, sub)) => (Some(window), sub),
             None => return Ok(None),
         }
     } else {
-        vixeeny_platform::foreground_window()?
+        (vixeeny_platform::foreground_window()?, None)
     };
     let started = std::time::Instant::now();
-    let zone = (action == ActionId::CaptureLastRegion).then(region::last_zone).flatten();
+    let zone = if action == ActionId::CaptureLastRegion { region::last_zone() } else { window_sub };
     let snapshot = still::Snapshot { monitors, cursor, foreground, zone };
     let image_settings = &config.image.for_action(action);
     let dir = if image_settings.keep_copy {
@@ -748,7 +760,8 @@ impl Recording {
                             pick_window(&vixeeny_platform::monitors()?, vixeeny_platform::cursor_position()?)
                         })();
                         match picked {
-                            Ok(Some(window)) => record::Film::Window(window),
+                            Ok(Some((_, Some(sub)))) => record::Film::Zone(sub),
+                            Ok(Some((window, None))) => record::Film::Window(window),
                             Ok(None) => return,
                             Err(e) => {
                                 tracing::error!("cannot pick the window to record: {e:#}");

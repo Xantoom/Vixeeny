@@ -643,6 +643,61 @@ pub fn captured_as_seen(window: WindowId) -> bool {
     covers(&drawn, &monitor)
 }
 
+/// The client area of `window` (excluding title bar and window borders) in physical screen pixels, or `None` when
+/// unavailable or empty.
+pub fn window_client_rect(window: WindowId) -> Option<PhysicalRect> {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let hwnd = hwnd_of(window);
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: valid out-pointers; fails cleanly if the window is gone.
+    let ok = unsafe { GetClientRect(hwnd, &mut client).is_ok() && ClientToScreen(hwnd, &mut origin).as_bool() };
+    if !ok {
+        return None;
+    }
+    let width = u32::try_from(client.right - client.left).ok().filter(|&w| w > 0)?;
+    let height = u32::try_from(client.bottom - client.top).ok().filter(|&h| h > 0)?;
+    Some(PhysicalRect::new(origin.x, origin.y, width, height))
+}
+
+/// The main document / web-page viewport inside `window` (e.g. a browser tab without the tab bar, address bar or
+/// bookmarks bar), queried via Windows UI Automation (`UIA_DocumentControlTypeId`) and clipped to the window's client
+/// area. Returns `None` when no distinct document viewport is exposed.
+pub fn window_document_rect(window: WindowId) -> Option<PhysicalRect> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    };
+    let hwnd = hwnd_of(window);
+    let clip = window_client_rect(window)?;
+    // SAFETY: COM and UI Automation calls on this thread; COM is uninitialized only if we initialized it.
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let uninit = init.is_ok();
+        let found = (|| -> Option<PhysicalRect> {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let root = uia.ElementFromHandle(hwnd).ok()?;
+            let cond = uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+                .ok()?;
+            let doc = root.FindFirst(TreeScope_Descendants, &cond).ok()?;
+            let r = doc.CurrentBoundingRectangle().ok()?;
+            let w = u32::try_from(r.right - r.left).ok().filter(|&w| w >= 64)?;
+            let h = u32::try_from(r.bottom - r.top).ok().filter(|&h| h >= 64)?;
+            let rect = PhysicalRect::new(r.left, r.top, w, h).intersection(&clip)?;
+            (rect.width >= 64 && rect.height >= 64 && rect != clip).then_some(rect)
+        })();
+        if uninit {
+            CoUninitialize();
+        }
+        found
+    }
+}
+
 /// Calls `changed` with the window concerned, on a thread of its own, each time a window comes to the foreground and
 /// each time the window in the foreground goes full screen or leaves it (a game that takes the screen after its splash
 /// window), for as long as the program runs. Nothing is polled: Windows tells. The window comes from Windows' own

@@ -69,9 +69,27 @@ fn screen_filled_by<'a>(window: &WindowInfo, monitors: &'a [MonitorInfo]) -> Opt
     filled.next().is_none().then_some(monitor)
 }
 
-/// The part of the picture of every screen that the last zone again takes: `(left, top, width, height)` in it, for a
-/// picture of `size` laid out like the monitors. `None` for the other captures.
+/// The part of the captured picture to keep: `(left, top, width, height)` for `CaptureLastRegion` or a cropped
+/// `CaptureWindow` (client area / web-page viewport). `None` for uncropped captures.
 fn zone_part(action: ActionId, snap: &Snapshot, size: (u32, u32)) -> Result<Option<(u32, u32, u32, u32)>, StillError> {
+    if action == ActionId::CaptureWindow {
+        let Some(sub) = snap.zone else {
+            return Ok(None);
+        };
+        let window = snap.foreground.as_ref().ok_or(StillError::NoWindow)?;
+        let (origin_x, origin_y) = if let Some(monitor) = screen_filled_by(window, &snap.monitors) {
+            (monitor.rect.x, monitor.rect.y)
+        } else {
+            // WGC window captures may include Windows' invisible DWM resize borders on left/right.
+            let pad_x = size.0.saturating_sub(window.rect.width) / 2;
+            (window.rect.x - pad_x as i32, window.rect.y)
+        };
+        let x = (sub.x - origin_x).max(0) as u32;
+        let y = (sub.y - origin_y).max(0) as u32;
+        let w = sub.width.min(size.0.saturating_sub(x));
+        let h = sub.height.min(size.1.saturating_sub(y));
+        return Ok((w > 0 && h > 0).then_some((x, y, w, h)));
+    }
     if action != ActionId::CaptureLastRegion {
         return Ok(None);
     }
@@ -285,11 +303,18 @@ pub fn run<B: std::ops::DerefMut<Target: StillBackend>>(
     } else {
         let frame = capturer.grab(&target, options)?;
         let grabbed = started.elapsed();
+        let part = zone_part(action, snap, (frame.width, frame.height))?;
+        let base = match part {
+            Some((x, y, w, h)) => {
+                Bgra::new(w, h, frame.stride, &frame.data[y as usize * frame.stride + x as usize * 4..])
+            }
+            None => Bgra::new(frame.width, frame.height, frame.stride, &frame.data),
+        };
         let set = backdrop.map(|(make, scale)| {
             let b = make();
-            let layout = backdrop::layout(frame.width, frame.height, scale);
+            let layout = backdrop::layout(base.width, base.height, scale);
             let window =
-                card::Window::Sdr { width: frame.width, height: frame.height, stride: frame.stride, bgra: &frame.data };
+                card::Window::Sdr { width: base.width, height: base.height, stride: base.stride, bgra: base.data };
             let on_card =
                 card_setting(&layout, &b, 1.0).map(|setting| card::set_on_card(device.as_ref(), &window, &setting));
             match on_card {
@@ -298,20 +323,15 @@ pub fn run<B: std::ops::DerefMut<Target: StillBackend>>(
                     if let Some(Err(e)) = card {
                         tracing::debug!("backdrop on the processor: {e}");
                     }
-                    let window = backdrop::linear_from_bgra(frame.width, frame.height, frame.stride, &frame.data);
+                    let window = backdrop::linear_from_bgra(base.width, base.height, base.stride, base.data);
                     let set = backdrop::set_on(&window, &b, scale, 1.0);
                     (set.width, set.height, backdrop::linear_to_bgra(&set))
                 }
             }
         });
-        let part = zone_part(action, snap, (frame.width, frame.height))?;
-        let image = match (&set, part) {
-            (Some((w, h, bgra)), _) => Bgra::new(*w, *h, *w as usize * 4, bgra),
-            // The zone, read in place.
-            (None, Some((x, y, w, h))) => {
-                Bgra::new(w, h, frame.stride, &frame.data[y as usize * frame.stride + x as usize * 4..])
-            }
-            (None, None) => Bgra::new(frame.width, frame.height, frame.stride, &frame.data),
+        let image = match &set {
+            Some((w, h, bgra)) => Bgra::new(*w, *h, *w as usize * 4, bgra),
+            None => base,
         };
         let path = save_image(action, snap, dest, output, metadata, &image)?;
         tracing::info!("grabbed in {grabbed:?}, encoded and written in {:?}", started.elapsed() - grabbed);
@@ -331,8 +351,17 @@ pub fn save_image(
 ) -> Result<PathBuf, StillError> {
     let small = vixeeny_image::scale::downscale_bgra(image, output.scale);
     let image = &small.as_ref().map_or(*image, |(w, h, px)| Bgra::new(*w, *h, *w as usize * 4, px));
-    let bytes = vixeeny_image::encode(output.format, image, output.settings)?;
-    let path = write_named(action, snap, dest, output.format, metadata, (image.width, image.height), &bytes)?;
+    let format = output.format.fit_size(image.width, image.height);
+    if format != output.format {
+        tracing::info!(
+            "{}x{} exceeds {}'s dimension limit, saving as PNG",
+            image.width,
+            image.height,
+            output.format.extension()
+        );
+    }
+    let bytes = vixeeny_image::encode(format, image, output.settings)?;
+    let path = write_named(action, snap, dest, format, metadata, (image.width, image.height), &bytes)?;
     if let Some(after) = dest.after_save {
         let file = dest.keep_copy.then_some(path.as_path());
         after(image, Some(Encoded { bytes: &bytes, file }), &stem_of(&path));
@@ -352,9 +381,10 @@ pub fn save_hdr(
     let small = scaled_hdr(capture, output.scale);
     let image = hdr_image(small.as_ref().unwrap_or(capture));
     let size = (image.width, image.height);
+    let format = output.format.fit_size(size.0, size.1);
     // An Ultra HDR JPEG is a JPEG of the SDR rendering (with a gain map): the clipboard takes the file as it is. Other
     // HDR files are not the SDR rendering: it is encoded on its own, side by side with the file.
-    let reuse = output.format == ImageFormat::Jpeg;
+    let reuse = format == ImageFormat::Jpeg;
     let stem = file_stem(action, snap, dest, metadata, size);
     std::thread::scope(|scope| {
         let sdr = dest.after_save.map(|after| {
@@ -367,8 +397,8 @@ pub fn save_hdr(
                 sdr
             })
         });
-        let bytes = vixeeny_image::encode_hdr(output.format, &image, output.settings)?;
-        let path = write_named(action, snap, dest, output.format, metadata, size, &bytes)?;
+        let bytes = vixeeny_image::encode_hdr(format, &image, output.settings)?;
+        let path = write_named(action, snap, dest, format, metadata, size, &bytes)?;
         let sdr = sdr.and_then(|done| done.join().ok());
         if let (true, Some(after), Some(sdr)) = (reuse, dest.after_save, sdr) {
             let encoded = Encoded { bytes: &bytes, file: dest.keep_copy.then_some(path.as_path()) };
