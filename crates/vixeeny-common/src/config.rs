@@ -1684,7 +1684,7 @@ mod tests {
         assert_eq!((replay.resolution.as_str(), replay.fps, replay.preset.as_str()), ("1080p", 60, "performance"));
         assert_eq!((cfg.replay.duration_seconds, cfg.replay.duration_unit.as_str()), (180, "minutes"));
         assert_eq!(cfg.video.preset, "balanced");
-        assert_eq!((replay.audio.codec.as_str(), replay.audio.bitrate_kbps), ("aac", 192));
+        assert_eq!((replay.audio.codec.as_str(), replay.audio.bitrate_kbps), ("auto", 192));
         assert_eq!((replay.audio.capture.as_str(), replay.audio.routing.as_str()), ("target", "mix_all"));
         // The videos keep theirs, and the replay takes them all, sound included, when it follows them.
         assert_eq!(cfg.video.auto_codec, "");
