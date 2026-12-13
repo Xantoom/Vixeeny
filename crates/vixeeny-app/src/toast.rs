@@ -508,6 +508,7 @@ fn content_of(toast: &Toast, thumb: Option<Thumb>) -> ToastContent {
     };
     content.clickable = clickable(toast);
     content.place = vixeeny_overlay::toast::Place::from_name(&config.notifications.place);
+    content.lifetime_ms = config.notifications.duration_ms();
     static APP_ICON: std::sync::OnceLock<Option<Thumb>> = std::sync::OnceLock::new();
     content.app_icon = APP_ICON
         .get_or_init(|| {

@@ -1902,6 +1902,17 @@ pub fn notifications(env: &Env, config: &Config) -> Vec<Row> {
             |c, v| c.notifications.place = v,
         ),
     ));
+    rows.push(Row {
+        detail: t(Key::SetNotifyDurationDetail),
+        suffix: " s".into(),
+        ..slider(
+            "notify_duration",
+            t(Key::SetNotifyDuration),
+            (1, 10, 1),
+            |c| i64::from(c.notifications.duration_secs.clamp(1, 10)),
+            |c, v| c.notifications.duration_secs = v.clamp(1, 10) as u8,
+        )
+    });
     rows.extend([
         header("h_notify_captures", t(Key::GrpNotifyCaptures)),
         sampled(toggle(

@@ -433,6 +433,17 @@ keys! {
     ActCaptureText => "Copy the text of a region", "Copier le texte d'une zone";
     ActCapturePin => "Pin a region", "Épingler une zone";
     ActRecordDiscard => "Discard the recording", "Abandonner l'enregistrement";
+    FolderMoveTitle => "Move existing files?", "Déplacer les fichiers existants ?";
+    FolderMoveBody => "Move the files from
+{from}
+to
+{to}?", "Déplacer les fichiers de
+{from}
+vers
+{to} ?";
+    SetNotifyDuration => "Display time", "Durée d'affichage";
+    SetNotifyDurationDetail => "How long notifications stay on screen, in seconds",
+        "Durée d'affichage des notifications à l'écran, en secondes";
 }
 
 impl Lang {

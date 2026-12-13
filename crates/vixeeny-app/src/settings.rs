@@ -126,14 +126,11 @@ fn update_state() -> UpdateState {
     vixeeny_updater::state::file().map(|p| UpdateState::load(&p)).unwrap_or_default()
 }
 
-/// What the update card says, from what the last check and download left.
-fn update_view(lang: Lang) -> UpdateView {
-    let state = update_state();
-    let current = env!("CARGO_PKG_VERSION");
-    // What changes in the version offered, when there is one; else what changed in this one (built into the program, or
-    // kept when it was downloaded).
+/// Release notes for the update tab: what changes in the version offered when it has notes, else what changed in the
+/// running version (so the tab never goes blank while checking, downloading or restarting).
+fn update_notes(state: &UpdateState, current: &str, lang: Lang) -> (String, Vec<vixeeny_overlay::controls::NoteLine>) {
     let offered = state.newer_than(current).filter(|r| !r.notes.is_empty());
-    let (notes_title, notes) = match offered {
+    match offered {
         Some(release) => (
             tr(Key::UpdateNotesOf, lang).replace("{version}", &release.version),
             crate::whats_new::overlay_notes(release.notes_in(lang)),
@@ -143,7 +140,14 @@ fn update_view(lang: Lang) -> UpdateView {
             .map_or_else(Default::default, |notes| {
                 (tr(Key::UpdateNotes, lang).to_owned(), crate::whats_new::overlay_notes(notes))
             }),
-    };
+    }
+}
+
+/// What the update card says, from what the last check and download left.
+fn update_view(lang: Lang) -> UpdateView {
+    let state = update_state();
+    let current = env!("CARGO_PKG_VERSION");
+    let (notes_title, notes) = update_notes(&state, current, lang);
     let view = update_card(&state, current, lang);
     UpdateView { notes_title, notes, ..view }
 }
@@ -213,10 +217,13 @@ fn check_for_update(handle: PanelHandle, lang: Lang) {
     if CHECKING.swap(true, Ordering::AcqRel) {
         return;
     }
+    let (notes_title, notes) = update_notes(&update_state(), env!("CARGO_PKG_VERSION"), lang);
     handle.set_update(UpdateView {
         stage: UpdateStage::Checking,
         title: tr(Key::UpdateChecking, lang).into(),
         detail: tr(Key::UpdateInstalled, lang).replace("{version}", env!("CARGO_PKG_VERSION")),
+        notes_title: notes_title.clone(),
+        notes: notes.clone(),
         ..UpdateView::default()
     });
     std::thread::spawn(move || {
@@ -232,7 +239,8 @@ fn check_for_update(handle: PanelHandle, lang: Lang) {
                     detail: tr(Key::UpdateCheckFailed, lang).into(),
                     progress: 0.0,
                     action: tr(Key::UiRetry, lang).into(),
-                    ..UpdateView::default()
+                    notes_title,
+                    notes,
                 });
             }
         }
@@ -313,9 +321,18 @@ fn megabytes(bytes: u64) -> String {
 
 /// Downloads with the progress on the card; the card then offers to restart.
 fn download_update(handle: PanelHandle, lang: Lang) {
-    let version = update_state().newer_than(env!("CARGO_PKG_VERSION")).map(|r| r.version.clone()).unwrap_or_default();
+    let state = update_state();
+    let current = env!("CARGO_PKG_VERSION");
+    let version = state.newer_than(current).map(|r| r.version.clone()).unwrap_or_default();
+    let (notes_title, notes) = update_notes(&state, current, lang);
     let title = tr(Key::UpdateDownloading, lang).replace("{version}", &version);
-    handle.set_update(UpdateView { stage: UpdateStage::Downloading, title: title.clone(), ..UpdateView::default() });
+    handle.set_update(UpdateView {
+        stage: UpdateStage::Downloading,
+        title: title.clone(),
+        notes_title: notes_title.clone(),
+        notes: notes.clone(),
+        ..UpdateView::default()
+    });
     std::thread::spawn(move || {
         let mut shown = u64::MAX;
         let result = client::download(&mut |done, total| {
@@ -328,7 +345,8 @@ fn download_update(handle: PanelHandle, lang: Lang) {
                     detail: format!("{} / {}", megabytes(done), megabytes(total)),
                     progress: done as f32 / total.max(1) as f32,
                     action: String::new(),
-                    ..UpdateView::default()
+                    notes_title: notes_title.clone(),
+                    notes: notes.clone(),
                 });
             }
         });
@@ -346,10 +364,13 @@ fn download_update(handle: PanelHandle, lang: Lang) {
 
 /// Installs in a process of its own and closes this window: the new version opens it again.
 fn restart_for_update(handle: &PanelHandle, lang: Lang) {
+    let (notes_title, notes) = update_notes(&update_state(), env!("CARGO_PKG_VERSION"), lang);
     handle.set_update(UpdateView {
         stage: UpdateStage::Restarting,
         title: tr(Key::UpdateInstalling, lang).into(),
         progress: 1.0,
+        notes_title,
+        notes,
         ..UpdateView::default()
     });
     match crate::update::spawn_install() {
@@ -529,12 +550,43 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
             panel_ref.apply_look(look_of(config));
         }
     });
-    panel.on_browse(|current| {
+    let browse_lang = Rc::clone(&file);
+    panel.on_browse(move |current| {
+        let old_dir = vixeeny_common::paths::expand_user_dir(current);
         let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = vixeeny_common::paths::expand_user_dir(current) {
-            dialog = dialog.set_directory(dir);
+        if let Some(dir) = old_dir.as_deref()
+            && let Some(existing) = dir.ancestors().find(|a| a.is_dir())
+        {
+            dialog = dialog.set_directory(existing);
         }
-        dialog.pick_folder().map(|p| p.display().to_string())
+        let picked = dialog.pick_folder()?;
+        if let Some(old) = old_dir
+            && old.is_dir()
+            && !vixeeny_common::paths::is_protected_user_root(&old)
+            && old.to_string_lossy().to_ascii_lowercase() != picked.to_string_lossy().to_ascii_lowercase()
+        {
+            if vixeeny_common::paths::folder_has_entries(&old) {
+                let lang = crate::lang(&browse_lang.borrow().config.general.language);
+                let title = tr(Key::FolderMoveTitle, lang);
+                let body = tr(Key::FolderMoveBody, lang)
+                    .replace("{from}", &old.display().to_string())
+                    .replace("{to}", &picked.display().to_string());
+                let answer = rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .set_title(title)
+                    .set_description(body)
+                    .show();
+                if answer == rfd::MessageDialogResult::Yes
+                    && let Err(e) = vixeeny_common::paths::move_folder_contents(&old, &picked)
+                {
+                    tracing::warn!("moving folder contents {} -> {}: {e}", old.display(), picked.display());
+                }
+            } else {
+                vixeeny_common::paths::remove_if_empty(&old);
+            }
+        }
+        Some(picked.display().to_string())
     });
 
     {

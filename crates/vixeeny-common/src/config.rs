@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::ipc::ActionId;
 
 /// Schema version written by this build. Bump it and add a migration to [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// `MIGRATIONS[n]` upgrades a table from schema `n + 1` to `n + 2`.
 pub type Migration = fn(&mut toml::Table);
@@ -27,6 +27,7 @@ pub const MIGRATIONS: &[Migration] = &[
     v11_common_image_encoding,
     v12_more_shortcuts,
     v13_tuned_defaults,
+    v14_folders_and_notifications,
 ];
 
 /// 0.9 → 1.0: MP4 recordings are fragmented (a recording cut short still plays), and the cursor is left out of videos
@@ -341,6 +342,27 @@ fn v13_tuned_defaults(table: &mut toml::Table) {
         .and_then(toml::Value::as_table_mut)
     {
         replace_int(audio, "bitrate_kbps", 160, 192);
+    }
+}
+
+/// Moves former default save folders to `Screens` / `Records` / `Replays` and stops showing "Replay off" notifications
+/// by default when the user never opted into them.
+fn v14_folders_and_notifications(table: &mut toml::Table) {
+    if let Some(paths) = table.get_mut("paths").and_then(toml::Value::as_table_mut) {
+        for (kind, old, new) in [
+            ("images", "{pictures}", crate::paths::DEFAULT_IMAGES),
+            ("videos", "{videos}", crate::paths::DEFAULT_VIDEOS),
+            ("replays", "{videos}/Replay", crate::paths::DEFAULT_REPLAYS),
+        ] {
+            if paths.get(kind).and_then(toml::Value::as_str) == Some(old) {
+                paths.insert(kind.into(), new.into());
+            }
+        }
+    }
+    if let Some(notifications) = table.get_mut("notifications").and_then(toml::Value::as_table_mut)
+        && notifications.get("game_start").and_then(toml::Value::as_str) == Some("both")
+    {
+        notifications.insert("game_start".into(), "on".into());
     }
 }
 
@@ -1133,6 +1155,8 @@ pub struct Notifications {
     pub updates: bool,
     /// Where the cards go: `bottom_right`, `bottom_center`, `bottom_left`, `top_right`, `top_center` or `top_left`.
     pub place: String,
+    /// How long each notification stays visible, in seconds (1 to 10).
+    pub duration_secs: u8,
 }
 
 impl Default for Notifications {
@@ -1143,10 +1167,11 @@ impl Default for Notifications {
             text_copied: true,
             recording_saved: true,
             replay_saved: true,
-            game_start: "both".into(),
+            game_start: "on".into(),
             failures: true,
             updates: true,
             place: "bottom_right".into(),
+            duration_secs: 2,
         }
     }
 }
@@ -1155,6 +1180,11 @@ impl Notifications {
     /// The card when a game starts, the replay on (`true`) or off.
     pub fn game_start(&self, on: bool) -> bool {
         self.enabled && matches!((self.game_start.as_str(), on), ("both", _) | ("on", true))
+    }
+
+    /// Clamped notification lifetime in milliseconds (1000 to 10000).
+    pub fn duration_ms(&self) -> u32 {
+        u32::from(self.duration_secs.clamp(1, 10)) * 1000
     }
 }
 

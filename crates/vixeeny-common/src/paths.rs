@@ -112,10 +112,98 @@ pub fn expand_user_dir(template: &str) -> Option<PathBuf> {
     Some(PathBuf::from(expanded))
 }
 
-/// The folders files go to when nothing else is set: Windows' own Pictures and Videos.
-pub const DEFAULT_IMAGES: &str = "{pictures}";
-pub const DEFAULT_VIDEOS: &str = "{videos}";
-pub const DEFAULT_REPLAYS: &str = "{videos}/Replay";
+/// The folders files go to when nothing else is set: dedicated subfolders of Windows' Pictures and Videos.
+pub const DEFAULT_IMAGES: &str = "{pictures}/Screens";
+pub const DEFAULT_VIDEOS: &str = "{videos}/Records";
+pub const DEFAULT_REPLAYS: &str = "{videos}/Replays";
+
+/// Whether `path` is a Windows known root folder (drive root, user home, Pictures, Videos, Desktop, Documents,
+/// Downloads) that must never be deleted or emptied automatically when changing a save folder.
+pub fn is_protected_user_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        s.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    let target = norm(path);
+    let Some(user) = UserDirs::new() else {
+        return false;
+    };
+    let roots = [
+        Some(user.home_dir()),
+        user.picture_dir(),
+        user.video_dir(),
+        user.desktop_dir(),
+        user.document_dir(),
+        user.download_dir(),
+    ];
+    roots.into_iter().flatten().any(|r| norm(r) == target)
+}
+
+/// Whether `dir` is an existing directory containing at least one file or subdirectory.
+pub fn folder_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().and_then(|mut it| it.next()).is_some()
+}
+
+/// Removes `dir` if it is an empty directory and not a protected Windows user root. Returns `true` when deleted.
+pub fn remove_if_empty(dir: &Path) -> bool {
+    if !dir.is_dir() || is_protected_user_root(dir) || folder_has_entries(dir) {
+        return false;
+    }
+    std::fs::remove_dir(dir).is_ok()
+}
+
+/// Moves every file and subdirectory from `from` into `to` (renaming when on the same volume, copying then removing
+/// across volumes; existing targets in `to` are left untouched). Removes `from` afterward if it is empty and not a
+/// protected root.
+pub fn move_folder_contents(from: &Path, to: &Path) -> std::io::Result<usize> {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    if norm(from) == norm(to) || !from.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(to)?;
+    let to_norm = norm(to);
+    let mut moved = 0usize;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let src_norm = norm(&src);
+        // Never move the destination folder into itself when `to` lives inside `from`.
+        if to_norm == src_norm || to_norm.starts_with(&format!("{src_norm}\\")) {
+            continue;
+        }
+        let dst = to.join(entry.file_name());
+        if dst.exists() {
+            continue;
+        }
+        if std::fs::rename(&src, &dst).is_err() {
+            copy_recursive(&src, &dst)?;
+            if src.is_dir() {
+                std::fs::remove_dir_all(&src)?;
+            } else {
+                std::fs::remove_file(&src)?;
+            }
+        }
+        moved += 1;
+    }
+    let _ = remove_if_empty(from);
+    Ok(moved)
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
 
 /// Whether a `[paths]` setting can hold files: it is a folder, or it can be made one (the nearest part of it that
 /// exists is a folder: a drive that is not plugged in has none). Nothing is created.
@@ -196,6 +284,30 @@ mod tests {
         assert!(!shown.contains('{') && !shown.contains('/'), "{shown}");
         assert!(shown.ends_with("Vixeeny\\Replays"), "{shown}");
         assert_eq!(display_dir(r"D:\Captures"), r"D:\Captures");
+    }
+
+    #[test]
+    fn empty_folder_is_removed_and_non_empty_folder_moves_contents() {
+        let root = std::env::temp_dir().join(format!("vx-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let empty = root.join("Records");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!folder_has_entries(&empty));
+        assert!(remove_if_empty(&empty));
+        assert!(!empty.exists());
+
+        let old = root.join("Old");
+        let new = root.join("New");
+        std::fs::create_dir_all(old.join("sub")).unwrap();
+        std::fs::write(old.join("a.mp4"), b"1").unwrap();
+        std::fs::write(old.join("sub").join("b.mp4"), b"2").unwrap();
+        assert!(folder_has_entries(&old));
+        assert!(!remove_if_empty(&old));
+        assert_eq!(move_folder_contents(&old, &new).unwrap(), 2);
+        assert!(new.join("a.mp4").exists());
+        assert!(new.join("sub").join("b.mp4").exists());
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -51,6 +51,8 @@ pub struct ToastContent {
     pub app_icon: Option<RgbaImage>,
     /// A click on the card does something (opens the file, the settings): it lights under the pointer.
     pub clickable: bool,
+    /// How long the card stays visible in milliseconds (`0` uses [`LIFETIME_MS`]).
+    pub lifetime_ms: u32,
 }
 
 /// What the user did with the card.
@@ -509,7 +511,7 @@ impl Card {
 
     /// Starts the card's life again (`on`), its bar emptying until it ends, or holds it (the bar full).
     fn set_timer(&self, gfx: &Gfx, on: bool) {
-        let ms = LIFETIME_MS;
+        let ms = if self.content.lifetime_ms > 0 { self.content.lifetime_ms } else { LIFETIME_MS };
         // SAFETY: plain timer and property calls, with an animation of the same device, on a window of this thread.
         let bar = unsafe {
             if on {
