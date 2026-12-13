@@ -273,7 +273,7 @@ containers = ["mkv", "mp4", "fmp4"]
 [encoder.presets]
 quality = { rc = "vbr", cq = 19, preset = "p4", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1 }
 balanced = { rc = "vbr", cq = 25, preset = "p4", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1 }
-performance = { rc = "vbr", cq = 25, preset = "p4", tune = "hq", bf = 0 }
+performance = { rc = "vbr", cq = 25, preset = "p2", tune = "hq", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "CQ", min = 1, max = 51, default = 24 }
@@ -353,7 +353,7 @@ containers = ["mkv", "mp4", "fmp4"]
 [encoder.presets]
 quality = { rc = "vbr", cq = 20, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
 balanced = { rc = "vbr", cq = 27, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
-performance = { rc = "vbr", cq = 27, preset = "p5", tune = "hq", bf = 0 }
+performance = { rc = "vbr", cq = 27, preset = "p3", tune = "hq", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "CQ", min = 1, max = 51, default = 25 }
@@ -430,8 +430,8 @@ containers = ["mkv", "mp4", "fmp4", "webm"]
 
 [encoder.presets]
 quality = { rc = "vbr", cq = 24, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
-balanced = { rc = "vbr", cq = 33, preset = "p5", tune = "hq", multipass = "qres", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
-performance = { rc = "vbr", cq = 33, preset = "p5", tune = "hq", bf = 0 }
+balanced = { rc = "vbr", cq = 33, preset = "p5", tune = "hq", spatial-aq = 1, temporal-aq = 1, b_ref_mode = "middle" }
+performance = { rc = "vbr", cq = 33, preset = "p3", tune = "hq", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "CQ", min = 1, max = 63, default = 30 }
@@ -510,7 +510,7 @@ containers = ["mkv", "mp4", "fmp4"]
 [encoder.presets]
 quality = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 51, vbaq = 1, preencode = 1, high_motion_quality_boost_enable = 1 }
 balanced = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 40, vbaq = 1, preencode = 1, high_motion_quality_boost_enable = 1 }
-performance = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 40 }
+performance = { usage = "transcoding", quality = "balanced", rc = "qvbr", qvbr_quality_level = 40 }
 
 [encoder.rate_control]
 quality = { name = "QVBR", min = 1, max = 51, default = 6, inverted = true }
@@ -586,7 +586,7 @@ containers = ["mkv", "mp4", "fmp4"]
 [encoder.presets]
 quality = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 51, vbaq = 1, preencode = 1, high_motion_quality_boost_enable = 1 }
 balanced = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 41, vbaq = 1, preencode = 1, high_motion_quality_boost_enable = 1 }
-performance = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 41 }
+performance = { usage = "transcoding", quality = "balanced", rc = "qvbr", qvbr_quality_level = 41 }
 
 [encoder.rate_control]
 quality = { name = "QVBR", min = 1, max = 51, default = 4, inverted = true }
@@ -653,8 +653,8 @@ containers = ["mkv", "mp4", "fmp4", "webm"]
 # Constant quality is QVBR (see AMF H.264); AV1's adaptive quantization is CAQ.
 [encoder.presets]
 quality = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 51, aq_mode = "caq", preencode = 1, high_motion_quality_boost_enable = 1 }
-balanced = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 34, aq_mode = "caq", preencode = 1, high_motion_quality_boost_enable = 1 }
-performance = { usage = "transcoding", quality = "quality", rc = "qvbr", qvbr_quality_level = 34 }
+balanced = { usage = "transcoding", quality = "balanced", rc = "qvbr", qvbr_quality_level = 34, aq_mode = "caq", preencode = 1, high_motion_quality_boost_enable = 1 }
+performance = { usage = "transcoding", quality = "balanced", rc = "qvbr", qvbr_quality_level = 34 }
 
 [encoder.rate_control]
 quality = { name = "QVBR", min = 1, max = 51, default = 8, inverted = true }
@@ -722,7 +722,7 @@ containers = ["mkv", "mp4", "fmp4"]
 [encoder.presets]
 quality = { global_quality = 16, preset = "medium" }
 balanced = { global_quality = 23, preset = "medium" }
-performance = { global_quality = 23, preset = "medium", bf = 0 }
+performance = { global_quality = 23, preset = "fast", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "ICQ", min = 1, max = 51, default = 20 }
@@ -773,7 +773,7 @@ containers = ["mkv", "mp4", "fmp4"]
 [encoder.presets]
 quality = { global_quality = 16, preset = "medium" }
 balanced = { global_quality = 23, preset = "medium" }
-performance = { global_quality = 23, preset = "medium", bf = 0 }
+performance = { global_quality = 23, preset = "fast", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "ICQ", min = 1, max = 51, default = 20 }
@@ -824,7 +824,7 @@ containers = ["mkv", "mp4", "fmp4", "webm"]
 [encoder.presets]
 quality = { global_quality = 12, preset = "medium" }
 balanced = { global_quality = 22, preset = "medium" }
-performance = { global_quality = 22, preset = "medium", bf = 0 }
+performance = { global_quality = 22, preset = "fast", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "ICQ", min = 1, max = 51, default = 16 }
@@ -875,7 +875,7 @@ containers = ["mkv", "mp4", "fmp4", "webm"]
 [encoder.presets]
 quality = { global_quality = 20, preset = "medium" }
 balanced = { global_quality = 30, preset = "medium" }
-performance = { global_quality = 30, preset = "medium", bf = 0 }
+performance = { global_quality = 30, preset = "fast", bf = 0 }
 
 [encoder.rate_control]
 quality = { name = "ICQ", min = 1, max = 51, default = 24 }

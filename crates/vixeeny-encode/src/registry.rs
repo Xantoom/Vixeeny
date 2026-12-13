@@ -461,13 +461,21 @@ impl Encoder {
     /// ([`Tools::amf_throughput`](crate::probe::Tools)), keeps up. Without it, and on Intel, from the speed of the
     /// media engine at its default preset ([`Tools::engine_fps`], measured per generation); AMF's quality preset is
     /// then taken as halving it (rigaya's quality settings, which add the pre-analysis, cost 40 to 75 % on H.264 and
-    /// AV1).
-    pub fn speed_for(&self, pixel_rate: u64, tools: Option<crate::probe::Tools>) -> Option<(&'static str, String)> {
+    /// AV1). The fastest-needed speed option for `pixel_rate`, never slowing down past `baseline` when the preset
+    /// already starts on a faster step (such as `performance` for replays or `amf_av1` `balanced`).
+    fn speed_for_with_floor(
+        &self,
+        pixel_rate: u64,
+        tools: Option<crate::probe::Tools>,
+        baseline: Option<&str>,
+    ) -> Option<(&'static str, String)> {
         let needed = frames_needed(pixel_rate);
         let engine = f64::from(tools.map_or(0, |t| t.engine_fps));
         let amf_throughput = tools.map_or([0; 4], |t| t.amf_throughput);
         let pick = |key: &'static str, steps: &[(&str, f64)]| {
-            let value = steps.iter().find(|(_, fps)| *fps >= needed).or(steps.last()).map(|(v, _)| (*v).to_owned())?;
+            let floor = baseline.and_then(|b| steps.iter().position(|(v, _)| *v == b)).unwrap_or(0);
+            let slice = &steps[floor..];
+            let value = slice.iter().find(|(_, fps)| *fps >= needed).or(slice.last()).map(|(v, _)| (*v).to_owned())?;
             Some((key, value))
         };
         let nvenc = self.id.starts_with("nvenc");
@@ -498,6 +506,10 @@ impl Encoder {
         }
     }
 
+    pub fn speed_for(&self, pixel_rate: u64, tools: Option<crate::probe::Tools>) -> Option<(&'static str, String)> {
+        self.speed_for_with_floor(pixel_rate, tools, None)
+    }
+
     /// The FFmpeg options of a simple preset for a recording of `size` at `fps`: the encoder's speed follows the number
     /// of pixels to encode, and from 4K on the quality scale eases a little (the same look, much lighter files).
     pub fn preset_options(
@@ -512,9 +524,10 @@ impl Encoder {
         let rate = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
         // The performance preset of a software encoder keeps its own speed (there, the speed is the tools).
         if (preset != PresetName::Performance || self.kind == Kind::Hardware)
-            && let Some((key, value)) = self.speed_for(rate, tools)
+            && let Some((key, _)) = self.speed_for(rate, tools)
             && let Some(param) = self.params.iter().find(|p| p.key == key)
-            && options.contains_key(&param.ffmpeg_option)
+            && let Some(baseline) = options.get(&param.ffmpeg_option).cloned()
+            && let Some((_, value)) = self.speed_for_with_floor(rate, tools, Some(&baseline))
         {
             options.insert(param.ffmpeg_option.clone(), value);
         }
@@ -696,7 +709,10 @@ impl Encoder {
             }
         }
         let share = if self.family == Family::Av1 { DEEP_LOOKAHEAD_SHARE.1 } else { DEEP_LOOKAHEAD_SHARE.0 };
+        // On AV1, lookahead level 3 costs ~39% of throughput: reserve it for quality/multipass encodes.
+        let allow_deep = self.family != Family::Av1 || options.get("multipass").is_some_and(|m| m != "disabled");
         if deep_lookahead
+            && allow_deep
             && tools.lookahead_level >= 3
             && !options.contains_key("lookahead_level")
             && speed.is_some_and(|fps| fps * share >= needed)

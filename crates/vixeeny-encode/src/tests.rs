@@ -666,11 +666,14 @@ fn simple_presets_follow_the_resolution_and_frame_rate() {
     assert_eq!(opts((1920, 1080), 60)["cq"], "24");
     assert_eq!(opts((3840, 2160), 60)["cq"], "26");
     assert_eq!(opts((3840, 2160), 120)["preset"], "p1");
-    // The performance preset of a hardware encoder takes the same speed as the balanced one; a software one keeps its
-    // own.
+    // The performance preset starts faster (for replays running during games) and never slows down past its baseline;
+    // a software encoder keeps its own too.
     let speed =
         |e: &crate::registry::Encoder, preset| e.preset_options(preset, (1920, 1080), 60, None)["preset"].clone();
-    assert_eq!(speed(av1, PresetName::Performance), speed(av1, PresetName::Balanced));
+    assert_eq!((speed(av1, PresetName::Balanced).as_str(), speed(av1, PresetName::Performance).as_str()), ("p5", "p3"));
+    let amf_av1 = r.get("amf_av1").unwrap();
+    assert_eq!(amf_av1.preset_options(PresetName::Balanced, (1920, 1080), 60, None)["quality"], "balanced");
+    assert_eq!(amf_av1.preset_options(PresetName::Performance, (1920, 1080), 60, None)["quality"], "balanced");
     let x264 = r.get("libx264").unwrap();
     assert_eq!(
         (speed(x264, PresetName::Balanced).as_str(), speed(x264, PresetName::Performance).as_str()),
@@ -780,6 +783,11 @@ fn nvenc_analyses_deeper_when_it_has_the_time_and_splits_frames_last() {
     assert_eq!((o["preset"].as_str(), o["lookahead_level"].as_str()), ("p5", "3"));
     let o = fit("nvenc_av1", PresetName::Balanced, blackwell, (3840, 2160), 60);
     assert_eq!(o["preset"], "p5");
+    assert!(!o.contains_key("lookahead_level"));
+    // AV1 reserves deep look-ahead for the quality preset (multipass on) when it has room to spare.
+    let o = fit("nvenc_av1", PresetName::Quality, blackwell, (1920, 1080), 60);
+    assert_eq!(o["lookahead_level"], "3");
+    let o = fit("nvenc_av1", PresetName::Balanced, blackwell, (1920, 1080), 60);
     assert!(!o.contains_key("lookahead_level"));
     // 4K120: HEVC at P3 keeps up alone; AV1 does not even at P1, so its frames are split, which P3 then keeps up with.
     let o = fit("nvenc_hevc", PresetName::Balanced, blackwell, (3840, 2160), 120);

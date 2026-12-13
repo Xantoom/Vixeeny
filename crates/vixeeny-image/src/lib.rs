@@ -59,6 +59,25 @@ impl ImageFormat {
         !matches!(self, Self::WebP) && self.available()
     }
 
+    /// Maximum pixel dimension along either axis supported by this format, or `None` when practically unbounded.
+    pub const fn max_side(self) -> Option<u32> {
+        match self {
+            Self::WebP => Some(16_383),
+            Self::Jpeg => Some(65_535),
+            Self::Avif => Some(65_536),
+            Self::Png | Self::Jxl => None,
+        }
+    }
+
+    /// Returns `self` when `width`×`height` fits within the format's dimension limit, or `Png` otherwise (e.g. very
+    /// tall scrolling captures when WebP is selected).
+    pub const fn fit_size(self, width: u32, height: u32) -> Self {
+        match self.max_side() {
+            Some(max) if width > max || height > max => Self::Png,
+            _ => self,
+        }
+    }
+
     /// Parses the `image.format` setting.
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {

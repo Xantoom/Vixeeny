@@ -364,6 +364,19 @@ fn v14_folders_and_notifications(table: &mut toml::Table) {
     {
         notifications.insert("game_start".into(), "on".into());
     }
+    if let Some(image) = table.get_mut("image").and_then(toml::Value::as_table_mut) {
+        for key in std::iter::once("defaults").chain(ImageKind::ALL.into_iter().map(ImageKind::name)) {
+            if let Some(webp) = image
+                .get_mut(key)
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|p| p.get_mut("webp"))
+                .and_then(toml::Value::as_table_mut)
+                && webp.get("effort").and_then(toml::Value::as_integer) == Some(4)
+            {
+                webp.insert("effort".into(), 3.into());
+            }
+        }
+    }
 }
 
 /// Each kind of screenshot keeps the image settings used before the split.
@@ -788,7 +801,7 @@ pub struct Webp {
 
 impl Default for Webp {
     fn default() -> Self {
-        Self { lossless: true, quality: 90, effort: 4 }
+        Self { lossless: true, quality: 90, effort: 3 }
     }
 }
 
@@ -938,7 +951,7 @@ impl Video {
         Self {
             resolution: "1080p".into(),
             preset: "performance".into(),
-            audio: Audio { routing: "mix_all".into(), codec: "aac".into(), ..Audio::default() },
+            audio: Audio { routing: "mix_all".into(), codec: "auto".into(), ..Audio::default() },
             ..Self::default()
         }
     }
