@@ -249,8 +249,13 @@ pub fn apply_frameless_theme(hwnd: HWND, dark: bool) -> bool {
     }
     .is_ok();
     let mica = want_mica && ok;
-    let m = if mica { -1 } else { 0 };
-    let margins = MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+    let margins = if mica {
+        MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+    } else {
+        // Keep a 1 px top DWM margin even with transparency off so Windows 11 keeps rounded corners and never falls
+        // back to painting native caption buttons behind the custom title bar.
+        MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }
+    };
     // SAFETY: valid margins pointer on a live window.
     let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
     mica

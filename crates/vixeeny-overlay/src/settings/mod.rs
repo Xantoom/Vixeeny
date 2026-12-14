@@ -37,8 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, KillTimer, MINMAXINFO, NCCALCSIZE_PARAMS, PostQuitMessage, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
     SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 use windows::core::Result;
 
@@ -1708,6 +1708,15 @@ impl SettingsPanel {
             let mut s = self.inner.borrow_mut();
             let st = Rc::clone(&self.inner);
             s.popup.on_message(move |msg, wparam, lparam| {
+                if msg == WM_NCACTIVATE {
+                    // Accept the activation change without letting `DefWindowProcW` paint native DWM caption buttons
+                    // (`—`, `□`, `×`) behind our custom title bar.
+                    return Some(LRESULT(1));
+                }
+                if msg == WM_NCPAINT {
+                    // Suppress default non-client painting (ghost caption buttons on Windows 11 / non-Mica).
+                    return Some(LRESULT(0));
+                }
                 if msg == WM_NCCALCSIZE && wparam.0 != 0 {
                     // Remove the default non-client title bar while keeping Windows 11 rounded corners and Snap Assist.
                     // When maximized, inset by the invisible frame thickness so caption buttons stay fully on screen.
