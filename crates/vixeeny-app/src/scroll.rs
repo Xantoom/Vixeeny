@@ -232,9 +232,15 @@ fn capture_loop(
         if shared.cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        // Every frame, in order: the smaller the step between two, the surer the match.
+        // Every frame, in order: the smaller the step between two, the surer the match. Check cancel/finish inside the
+        // drain loop too so a high-refresh monitor (144–240 Hz) can never starve Finish/Cancel or live preview updates.
         let mut changed = false;
+        let drain_start = Instant::now();
         while let Some(captured) = stream.recv(Duration::ZERO)? {
+            if shared.cancel.load(Ordering::Relaxed) {
+                buffers.give(captured.frame.data);
+                return Ok(None);
+            }
             let is_hdr = hdr.is_some() && captured.hdr;
             let frame = match &hdr {
                 Some(hdr) if captured.hdr => hdr.frame_into(&captured.frame, &mut bgra_buf, &mut layer_buf),
@@ -259,6 +265,9 @@ fn capture_loop(
                 _ => {}
             }
             changed = true;
+            if shared.finish.load(Ordering::Relaxed) || drain_start.elapsed() >= PREVIEW_EVERY {
+                break;
+            }
         }
         if shared.finish.load(Ordering::Relaxed) {
             return Ok(stitcher.finish().map(|s| (s, hdr.map(|h| h.info))));
