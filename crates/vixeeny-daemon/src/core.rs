@@ -144,13 +144,21 @@ impl Core {
     }
 
     fn run(&mut self, action: ActionId, fx: &mut Vec<Effect>) {
-        self.last_action = Some(action);
         if self.connected && self.ready && !self.exit_expected {
+            self.last_action = Some(action);
             fx.push(Effect::SendToApp(DaemonToApp::RunAction { action, frozen: None }));
         } else if self.current.is_some() && !self.exit_expected {
+            self.last_action = Some(action);
             // Starting up: deliver once `Ready` arrives.
             self.queued.push(action);
+        } else if matches!(
+            action,
+            ActionId::ReplaySave | ActionId::ReplayEdit | ActionId::RecordPause | ActionId::RecordDiscard
+        ) {
+            // Nothing is recording or buffering when `vixeeny-app` is not running: avoid spawning a process (and
+            // showing Windows' spinning app-start cursor) just to ignore the shortcut.
         } else {
+            self.last_action = Some(action);
             self.last_id += 1;
             self.current = Some(self.last_id);
             self.exit_expected = false;
@@ -345,6 +353,14 @@ mod tests {
         let mut core = Core::new();
         assert_eq!(core.handle(Event::Control(ControlRequest::ReloadConfig)), vec![Effect::ReloadConfig]);
         assert_eq!(core.handle(Event::App(AppToDaemon::ConfigChanged)), vec![Effect::ReloadConfig]);
+    }
+
+    #[test]
+    fn session_only_shortcuts_do_not_spawn_the_app_when_idle() {
+        let mut core = Core::new();
+        for action in [ActionId::ReplaySave, ActionId::ReplayEdit, ActionId::RecordPause, ActionId::RecordDiscard] {
+            assert!(core.handle(Event::Action(action)).is_empty(), "{action:?} must not spawn app");
+        }
     }
 
     #[test]
