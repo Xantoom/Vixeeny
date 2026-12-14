@@ -45,6 +45,9 @@ enum Ctl {
     Screen(bool),
     /// Replay only: films the game's new window (its last one closed, or another shows in its place).
     Window(vixeeny_platform::WindowId),
+    /// Replay only: flushes the current ring buffer to a temporary disk file (zero RAM held while waiting for the same
+    /// game to reopen within 5 minutes).
+    Park(PathBuf),
 }
 
 /// Told each time a recording changes state (paused, resumed, ended): the app reports it then, instead of looking.
@@ -154,6 +157,7 @@ struct DrainedCtl {
     toggle_pause: bool,
     screen: Option<bool>,
     window: Option<vixeeny_platform::WindowId>,
+    park: Option<PathBuf>,
 }
 
 fn drain_controls(ctl: &Receiver<Ctl>) -> DrainedCtl {
@@ -163,6 +167,7 @@ fn drain_controls(ctl: &Receiver<Ctl>) -> DrainedCtl {
             Ok(Ctl::Save(edit)) => out.save = Some(out.save.unwrap_or(false) | edit),
             Ok(Ctl::Screen(screen)) => out.screen = Some(screen),
             Ok(Ctl::Window(window)) => out.window = Some(window),
+            Ok(Ctl::Park(path)) => out.park = Some(path),
             Ok(Ctl::TogglePause) => out.toggle_pause = !out.toggle_pause,
             Ok(Ctl::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 out.stop = true;
@@ -228,6 +233,12 @@ impl Handle {
     /// Replay only: films the game's new window, in place of the one it closed or hid.
     pub fn film_window(&self, window: vixeeny_platform::WindowId) {
         self.ctl.send(Ctl::Window(window));
+    }
+
+    /// Replay only: flushes the current ring buffer to a temporary disk file before stopping (so RAM is freed while
+    /// preserving the pre-close footage for up to 5 minutes).
+    pub fn park_to(&self, path: PathBuf) {
+        self.ctl.send(Ctl::Park(path));
     }
 
     /// Ends the session on a thread of its own, so the caller goes on at once: the encoder's last frames, a save asked
@@ -775,12 +786,15 @@ fn plan(
             if part == 0 {
                 return first.clone();
             }
-            let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+            let raw_stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+            let suffix_part = format!("_part{}", part + 1);
+            let max_base = vixeeny_common::naming::MAX_NAME_CHARS.saturating_sub(suffix_part.len() + 6);
+            let stem: String = raw_stem.chars().take(max_base).collect();
             // A file of that name already there is not written over.
             (1u32..)
                 .map(|n| {
-                    let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
-                    first.with_file_name(format!("{stem}_part{}{suffix}.{extension}", part + 1))
+                    let dup = if n == 1 { String::new() } else { format!(" ({n})") };
+                    first.with_file_name(format!("{stem}{suffix_part}{dup}.{extension}"))
                 })
                 .find(|path| !path.exists())
                 .unwrap_or_default()
@@ -865,7 +879,11 @@ fn output_file(
     };
     let vars = vixeeny_common::naming::Vars {
         app: crate::still::app_name(action, &snapshot, &destination, &vixeeny_platform::exe_metadata),
-        title: String::new(),
+        title: game
+            .or(filmed)
+            .map(|w| vixeeny_common::naming::sanitize(&w.title))
+            .filter(|t| t != "Vixeeny")
+            .unwrap_or_default(),
         date: now.date(),
         time: now.time(),
         millis: now.millisecond,
@@ -1422,6 +1440,23 @@ fn record_loop(
                 save_at = Some((std::time::Instant::now() + after, edit));
             }
         }
+        if let Some(park_path) = drained.park
+            && let Ok(take) = recorder.take_replay()
+        {
+            let saving = Saving::start();
+            let _ = std::thread::Builder::new().name("replay-park".into()).spawn(move || {
+                if let Ok(Ok(take)) = take.recv() {
+                    if let Some(parent) = park_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = take.write(&park_path) {
+                        tracing::warn!("cannot park replay to disk: {e:#}");
+                        let _ = std::fs::remove_file(&park_path);
+                    }
+                }
+                drop(saving);
+            });
+        }
         if drained.stop {
             // The game closed while a save waited: what there is is saved now.
             if let Some((_, edit)) = save_at.take()
@@ -1766,6 +1801,7 @@ mod tests {
                 toggle_pause: false,
                 screen: Some(false),
                 window: Some(vixeeny_platform::WindowId(2)),
+                park: None,
             }
         );
     }

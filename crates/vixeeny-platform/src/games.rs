@@ -68,16 +68,21 @@ pub struct Lists<'a> {
     pub never: &'a [String],
 }
 
-/// Whether `exe` (the executable's file name, lower case) is a game, from the `facts` and the user's lists.
+/// Whether `exe` (the executable's file name, lower case) is a game, from the `facts` and the user's lists. Full-screen
+/// games match exclusive D3D, installed games, or anti-cheat protected processes; windowed games match explicit
+/// `always` entries or known installed games (never arbitrary protected/elevated apps).
 pub fn is_game(exe: &str, facts: Facts, lists: Lists<'_>) -> bool {
     let listed = |list: &[String]| list.iter().any(|e| e.eq_ignore_ascii_case(exe));
-    if !facts.full_screen || listed(lists.never) {
+    if listed(lists.never) {
         return false;
     }
     if listed(lists.always) {
         return true;
     }
-    !LAUNCHERS.contains(&exe) && (facts.exclusive || facts.installed_game || facts.protected)
+    if LAUNCHERS.contains(&exe) {
+        return false;
+    }
+    if facts.full_screen { facts.exclusive || facts.installed_game || facts.protected } else { facts.installed_game }
 }
 
 /// Whether `exe` (the executable's file name, lower case) is a launcher, not a game.
@@ -218,15 +223,19 @@ impl Detector {
         if is_ours(&window) {
             return None;
         }
-        // Check full-screen before `process_name` (`CreateToolhelp32Snapshot`) so elevated non-fullscreen windows never
-        // trigger a system-wide process walk.
+        // Ignore tiny popups/splash windows in windowed mode; full-screen always qualifies.
         let monitors = crate::monitor_layout().ok()?;
         let full_screen = is_full_screen(&window, &monitors);
-        if !full_screen {
+        if !full_screen && (window.rect.width < 320 || window.rect.height < 240) {
             return None;
         }
         let protected = window.exe_path.is_none();
         if protected {
+            // Skip system-wide process walk for elevated non-fullscreen apps (they are never treated as games without
+            // full-screen + anti-cheat).
+            if !full_screen {
+                return None;
+            }
             window.exe_path = Some(crate::process_name(window.pid)?);
         }
         let path = window.exe_path.clone()?;
@@ -259,7 +268,19 @@ impl Detector {
 /// The name a game is shown by: as its executable describes itself, else the title of its window, else its file name.
 /// An engine's own name, left in the description by the game, says nothing of it.
 pub fn display_name(path: &str, title: &str) -> String {
-    const ENGINES: &[&str] = &["ue4", "ue5", "unrealgame", "unreal engine", "unity"];
+    const ENGINES: &[&str] = &[
+        "ue4",
+        "ue5",
+        "ue4game",
+        "ue5game",
+        "unrealgame",
+        "unreal engine",
+        "unrealengine",
+        "bootstrappackagedgame",
+        "unity",
+        "godot",
+        "godot engine",
+    ];
     let meta = crate::exe_metadata(path);
     [meta.product_name, meta.file_description, Some(title.to_owned())]
         .into_iter()
@@ -600,11 +621,14 @@ mod tests {
         // Installed by a launcher, known to Windows, or exclusive full screen.
         assert!(is_game("hades.exe", facts(true, false, true), NONE));
         assert!(is_game("old.exe", facts(true, true, false), NONE));
-        // A game in a window is not recorded.
-        assert!(!is_game("hades.exe", facts(false, true, true), NONE));
-        // An anti-cheat hides where it is installed: that is a sign too.
+        // A known installed game in a window is also detected; a random windowed app is not.
+        assert!(is_game("hades.exe", facts(false, false, true), NONE));
+        assert!(!is_game("vlc.exe", facts(false, false, false), NONE));
+        // An anti-cheat hides where it is installed: that is a sign in full screen, not for elevated windowed apps.
         let protected = Facts { protected: true, ..facts(true, false, false) };
         assert!(is_game("client-win64-shipping.exe", protected, NONE));
+        let protected_windowed = Facts { protected: true, ..facts(false, false, false) };
+        assert!(!is_game("taskmgr.exe", protected_windowed, NONE));
     }
 
     #[test]
@@ -619,8 +643,8 @@ mod tests {
         let lists = Lists { always: &always, never: &never };
         assert!(is_game("indie.exe", facts(true, false, false), lists));
         assert!(!is_game("hades.exe", facts(true, true, true), lists));
-        // Still in full screen only.
-        assert!(!is_game("indie.exe", facts(false, false, false), lists));
+        // Always works in windowed mode too.
+        assert!(is_game("indie.exe", facts(false, false, false), lists));
         // A list written by hand, in any case.
         let (always, never) = (["Indie.EXE".to_owned()], ["HADES.exe".to_owned()]);
         let lists = Lists { always: &always, never: &never };

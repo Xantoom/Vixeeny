@@ -79,7 +79,19 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
 
 /// A game engine's own name, left in the version resource by the game (Unreal's `UE4`): it says nothing of the game.
 fn not_an_engine(s: Option<&str>) -> Option<&str> {
-    const ENGINES: &[&str] = &["ue4", "ue5", "unrealgame", "unreal engine", "unity"];
+    const ENGINES: &[&str] = &[
+        "ue4",
+        "ue5",
+        "ue4game",
+        "ue5game",
+        "unrealgame",
+        "unreal engine",
+        "unrealengine",
+        "bootstrappackagedgame",
+        "unity",
+        "godot",
+        "godot engine",
+    ];
     non_empty(s).filter(|s| !ENGINES.contains(&s.to_lowercase().as_str()))
 }
 

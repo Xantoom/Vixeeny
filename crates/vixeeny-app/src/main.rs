@@ -588,6 +588,23 @@ fn overlay(config: &Config, recording: &Recording) -> Option<ActionId> {
     outcome.action
 }
 
+/// How long a closed/crashed game's replay buffer is kept on disk (zero RAM) while waiting for the same game to reopen.
+const PARK_DURATION: Duration = Duration::from_secs(5 * 60);
+
+/// A replay buffer spilled to disk when its game closed or crashed, kept for up to [`PARK_DURATION`] in case the same
+/// game reopens (deleted immediately if a different game launches or the deadline expires).
+struct ParkedReplay {
+    exe: String,
+    path: std::path::PathBuf,
+    expires_at: std::time::Instant,
+}
+
+impl Drop for ParkedReplay {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// The recording started by `RecordToggle`, if any.
 #[derive(Default)]
 struct Recording {
@@ -596,6 +613,8 @@ struct Recording {
     replay: Option<record::Handle>,
     /// The game (its process, executable and window) the replay was started for: the replay stops when it closes.
     replay_game: Option<(u32, String, vixeeny_platform::WindowId)>,
+    /// Replay buffer spilled to disk when the last game closed/crashed, kept up to 5 min for the same game.
+    parked: Option<ParkedReplay>,
     /// Watches the replay's game for its own windows over it (an in-game web page), and whether the replay films the
     /// screen for one now.
     pages: Option<(vixeeny_platform::GameWindows, bool)>,
@@ -629,10 +648,24 @@ impl Recording {
         (self.handle.is_some(), self.replay.is_some())
     }
 
+    /// Deletes an expired parked replay file if its 5-minute window has elapsed.
+    fn expire_parked(&mut self) {
+        if self.parked.as_ref().is_some_and(|p| std::time::Instant::now() >= p.expires_at) {
+            tracing::info!("parked replay expired after 5 minutes: deleting temporary file");
+            self.parked = None;
+        }
+    }
+
+    /// Remaining wait before a parked replay expires, if any.
+    fn parked_timeout(&self) -> Option<Duration> {
+        self.parked.as_ref().map(|p| p.expires_at.saturating_duration_since(std::time::Instant::now()))
+    }
+
     /// Called when the daemon saw a game come to the foreground, when the replay settings changed, and when the
     /// replay's game closed. With the replay on: starts it for the game in front, stops it when that game closes (or
     /// the replay was turned off). Tells about each game in a notification, the replay on or off.
     fn watch(&mut self, config: &Config) {
+        self.expire_parked();
         // The capture ended by itself (it failed): the replay starts again with the game in front.
         if self.replay.as_ref().is_some_and(record::Handle::finished) {
             tracing::info!("the replay's capture ended");
@@ -646,10 +679,34 @@ impl Recording {
         }
         if let Some((pid, exe, window)) = &self.replay_game {
             let never = config.replay.never.iter().any(|e| e.eq_ignore_ascii_case(exe));
-            let (pid, window) = (*pid, *window);
+            let (pid, exe, window) = (*pid, exe.clone(), *window);
             let closed = !vixeeny_platform::process_alive(pid);
             if !config.replay.enabled || never || closed {
-                tracing::info!("the game closed (or the replay was turned off): replay stopped");
+                // When the game closed or crashed with replay still enabled, spill the buffer to disk for up to 5 min
+                // (zero RAM held) so reopening the same game preserves pre-crash footage.
+                if closed
+                    && config.replay.enabled
+                    && !never
+                    && let Some(replay) = &self.replay
+                    && let Some(cache) = vixeeny_common::paths::cache_dir()
+                {
+                    let ext = match config.replay_video().container.as_str() {
+                        "mkv" => "mkv",
+                        "webm" => "webm",
+                        _ => "mp4",
+                    };
+                    let park_path = cache.join("parked-replay").join(format!("parked-{pid}.{ext}"));
+                    replay.park_to(park_path.clone());
+                    self.parked = Some(ParkedReplay {
+                        exe,
+                        path: park_path,
+                        expires_at: std::time::Instant::now() + PARK_DURATION,
+                    });
+                    tracing::info!("game closed: replay buffer parked on disk for up to 5 minutes");
+                } else {
+                    tracing::info!("the game closed (or the replay was turned off): replay stopped");
+                    self.parked = None;
+                }
                 if never {
                     self.declined = Some(pid);
                 }
@@ -661,27 +718,31 @@ impl Recording {
                     return;
                 }
             } else {
-                if vixeeny_platform::window_shown(window) {
+                let follow_focus = config.replay.multi_game == "follow_focus";
+                if !follow_focus && vixeeny_platform::window_shown(window) {
                     return;
                 }
                 match self.games.game_in_front(game_lists(config)) {
                     None => return,
-                    // The game made a new window in place of its last one.
+                    // The same game (or its companion window) is in front.
                     Some(game) if game.pid == pid => {
-                        self.film_window(&game);
+                        if !vixeeny_platform::window_shown(window) {
+                            self.film_window(&game);
+                        }
                         return;
                     }
-                    // A launcher that started the game and hid its window, still running: the replay goes to the game
-                    // in front.
+                    // Another game is in front: switch when `follow_focus` is enabled or the old window vanished.
                     Some(_) => {}
                 }
-                tracing::info!("the replay's window went, another game is in front: the replay moves to it");
+                tracing::info!("another game is in front: moving replay to it");
+                self.parked = None;
                 self.replay_game = None;
                 self.stop_replay();
             }
         }
         // Turned off in the settings: the buffer goes, its memory or files with it.
         if !config.replay.enabled {
+            self.parked = None;
             self.stop_replay();
         }
         let Some(game) = self.games.game_in_front(game_lists(config)) else {
@@ -692,6 +753,14 @@ impl Recording {
                 announce(config, false, &game);
             }
             return;
+        }
+        // Discard any parked replay from a different game as soon as another game launches.
+        if let Some(parked) = &self.parked
+            && let Some(new_exe) = game.exe_path.as_deref().and_then(vixeeny_platform::games::exe_name)
+            && !new_exe.eq_ignore_ascii_case(&parked.exe)
+        {
+            tracing::info!("switched to a different game ({new_exe}): discarding parked replay of {}", parked.exe);
+            self.parked = None;
         }
         let declined = self.declined.is_some_and(|pid| vixeeny_platform::games::part_of_game(game.pid, pid));
         if self.replay.is_some() || declined {
@@ -911,7 +980,15 @@ impl Recording {
 /// The notification that a game started, the replay running with it or not.
 fn announce(config: &Config, on: bool, game: &vixeeny_platform::WindowInfo) {
     if let Some(exe) = &game.exe_path {
-        let name = vixeeny_platform::games::display_name(exe, &game.title);
+        let meta = vixeeny_platform::exe_metadata(exe);
+        let info = vixeeny_common::naming::AppInfo {
+            exe_path: Some(exe),
+            product_name: meta.product_name.as_deref(),
+            file_description: meta.file_description.as_deref(),
+            window_title: Some(&game.title),
+        };
+        let name = vixeeny_common::naming::resolve_app_name(&info, &config.paths.app_names)
+            .unwrap_or_else(|| vixeeny_platform::games::display_name(exe, &game.title));
         toast::notify(config, &toast::Toast::Replay(on, exe.into(), name));
     }
 }
@@ -1069,12 +1146,19 @@ fn run() -> anyhow::Result<()> {
     let mut idle_from = std::time::Instant::now();
     loop {
         // While recording, or while the replay runs with a game, the app stays: it sleeps until it is told something
-        // (the daemon, the recording, Windows). Otherwise it ends once idle for a while; the daemon, which watches for
-        // games, starts it again with one.
+        // (the daemon, the recording, Windows). While a closed game's replay is parked on disk (up to 5 min), wait for
+        // its expiry so the temporary file is cleaned up without polling.
+        recording.expire_parked();
         let busy = recording.handle.is_some() || recording.replay.is_some() || record::saving();
         let woken = if busy {
             idle_from = std::time::Instant::now();
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            match recording.parked_timeout() {
+                Some(wait) => rx.recv_timeout(wait),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            }
+        } else if let Some(wait) = recording.parked_timeout() {
+            idle_from = std::time::Instant::now();
+            rx.recv_timeout(wait)
         } else {
             rx.recv_timeout(idle.saturating_sub(idle_from.elapsed()))
         };
@@ -1105,8 +1189,13 @@ fn run() -> anyhow::Result<()> {
             Ok(Wake::Daemon(DaemonToApp::Shutdown)) | Err(RecvTimeoutError::Disconnected) => {
                 return Ok(());
             }
-            // Idle for long enough: the memory goes back to the system.
+            // Idle for long enough (or a parked replay expired): clean up parked file first; stay if still busy.
             Err(RecvTimeoutError::Timeout) => {
+                if recording.parked.is_some() {
+                    recording.expire_parked();
+                    idle_from = std::time::Instant::now();
+                    continue;
+                }
                 ipc::write_msg(&mut send, &AppToDaemon::Idle)?;
                 // An action the daemon sent before it read `Idle` (a shortcut pressed then, the screens frozen for it)
                 // is still this process's to run. It says first that it stays: the shortcuts pressed while the action

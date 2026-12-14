@@ -454,6 +454,9 @@ Please send the contents of the \"logs\" and \"crashes\" folders to Xantoom so t
 Merci d’envoyer le contenu des dossiers « logs » et « crashes » à Xantoom pour corriger le problème.";
     CrashDialogOpenData => "Open data folder", "Ouvrir le dossier des données";
     CrashDialogClose => "Close", "Fermer";
+    SetReplayMultiGame => "When several games are open", "Quand plusieurs jeux sont ouverts";
+    OptMultiGameKeepFirst => "Stay on the first game", "Rester sur le premier jeu";
+    OptMultiGameFollowFocus => "Follow the focused game", "Suivre le jeu actif";
 }
 
 impl Lang {

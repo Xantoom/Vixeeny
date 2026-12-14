@@ -1124,6 +1124,14 @@ pub struct Replay {
     pub always: Vec<String>,
     /// Programs that are never games, whatever the signs (executable names, lower case).
     pub never: Vec<String>,
+    /// Behavior when several games are open at once: `keep_first` (stay on the first game until it closes) or
+    /// `follow_focus` (switch the replay to whichever game takes focus).
+    #[serde(default = "default_multi_game")]
+    pub multi_game: String,
+}
+
+fn default_multi_game() -> String {
+    "keep_first".into()
 }
 
 impl Default for Replay {
@@ -1139,6 +1147,7 @@ impl Default for Replay {
             video: Video::replay(),
             always: Vec::new(),
             never: Vec::new(),
+            multi_game: default_multi_game(),
         }
     }
 }

@@ -751,9 +751,7 @@ pub fn on_foreground_change(changed: impl Fn(WindowId) + Send + 'static) -> bool
         WATCH.with(|w| {
             if let Some(watch) = &mut *w.borrow_mut() {
                 follow(watch, hwnd);
-                if watch.front.1 {
-                    (watch.changed)(WindowId(hwnd.0 as usize as u64));
-                }
+                (watch.changed)(WindowId(hwnd.0 as usize as u64));
             }
         });
     }

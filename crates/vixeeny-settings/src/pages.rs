@@ -1617,6 +1617,13 @@ pub fn replay(env: &Env, config: &Config) -> Vec<Row> {
     );
     storage.detail = replay_estimate(env, config).unwrap_or_default();
     rows.push(storage);
+    rows.push(choice(
+        "replay_multi_game",
+        t(Key::SetReplayMultiGame),
+        vec![opt("keep_first", t(Key::OptMultiGameKeepFirst)), opt("follow_focus", t(Key::OptMultiGameFollowFocus))],
+        |c| c.replay.multi_game.clone(),
+        |c, v| c.replay.multi_game = v,
+    ));
     // A notification while it runs.
     rows.extend(disk_alert_rows(
         env,
