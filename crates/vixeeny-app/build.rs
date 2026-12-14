@@ -3,12 +3,11 @@
 //! Manager and the taskbar show.
 
 /// System libraries most processes of the app never call (a notification, the widget, the settings): loaded the first
-/// time they are, not at every start. The shader compiler (4 MB) for HDR and GPU conversions, Direct3D 12 and the
-/// device setup for the hardware report, the network and TLS for the updates, UI Automation for the settings' screen
-/// readers, the audio devices for recordings. `dbghelp` stays loaded: it writes the minidump of a crash.
-const DELAYED: [&str; 11] = [
+/// time they are, not at every start. The shader compiler (4 MB) for HDR and GPU conversions, the device setup for the
+/// hardware report, the network and TLS for the updates, UI Automation for the settings' screen readers, the audio
+/// devices for recordings. `dbghelp` stays loaded: it writes the minidump of a crash.
+const DELAYED: [&str; 10] = [
     "d3dcompiler_47.dll",
-    "d3d12.dll",
     "setupapi.dll",
     "ws2_32.dll",
     "crypt32.dll",

@@ -1314,7 +1314,17 @@ impl Config {
                 if !matches!(parsed, Ok((_, false))) {
                     let _ = std::fs::write(path.with_extension("toml.bak"), &text);
                 }
-                parsed.map(|(config, _)| config)
+                match parsed {
+                    Ok((config, true)) => {
+                        tracing::warn!(
+                            "some settings in {} were invalid and reset to defaults (backup saved to .toml.bak)",
+                            path.display()
+                        );
+                        Ok(config)
+                    }
+                    Ok((config, false)) => Ok(config),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(ConfigError::Io { path: path.display().to_string(), source }),
@@ -1323,7 +1333,14 @@ impl Config {
 
     /// The user's settings file as it is now; `None` when there is no settings folder or the file cannot be read.
     pub fn read_current() -> Option<Self> {
-        crate::paths::config_file().and_then(|path| Self::load(&path).ok())
+        let path = crate::paths::config_file()?;
+        match Self::load(&path) {
+            Ok(config) => Some(config),
+            Err(e) => {
+                tracing::warn!("cannot read settings from {}, using defaults: {e}", path.display());
+                None
+            }
+        }
     }
 
     /// The user's settings, or the defaults when they cannot be read.

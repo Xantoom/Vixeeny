@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, HMODULE};
 use windows::Win32::Storage::FileSystem::{
-    CREATE_ALWAYS, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, WriteFile,
+    CREATE_ALWAYS, CreateDirectoryW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_ALWAYS, WriteFile,
 };
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpNormal,
@@ -39,24 +40,45 @@ const MAX_DIR: usize = 400;
 struct Target {
     /// The crashes folder, UTF-16, without its terminating zero.
     dir: Vec<u16>,
-    /// `vixeeny-app (settings)`: the executable and what the process does.
+    /// The logs folder, UTF-16, without its terminating zero (empty when not logging).
+    log_dir: Vec<u16>,
+    /// Executable log prefix (`vixeeny-app`, `vixeeny-daemon`).
+    exe: String,
+    /// `vixeeny-app-settings`: the executable and what the process does.
     program: String,
+    /// Local UTC offset formatted as `+01:00` / `-05:00`, captured at init so the crash filter never calls into the OS
+    /// timezone layer.
+    offset: [u8; 6],
 }
 
 static TARGET: OnceLock<Target> = OnceLock::new();
 /// A crash while writing the files of the first one is left to Windows.
 static CRASHING: AtomicBool = AtomicBool::new(false);
 
+/// Formats a signed UTC offset in minutes as `+HH:MM` or `-HH:MM`.
+fn format_offset(minutes: i16) -> [u8; 6] {
+    let sign = if minutes < 0 { b'-' } else { b'+' };
+    let abs = minutes.unsigned_abs();
+    let (h, m) = ((abs / 60).min(99), abs % 60);
+    [sign, b'0' + (h / 10) as u8, b'0' + (h % 10) as u8, b':', b'0' + (m / 10) as u8, b'0' + (m % 10) as u8]
+}
+
 /// Installs the filter for this process: its crashes go to `dir`, under `exe` and `program` (`vixeeny-app`,
-/// `settings`). Nothing is created until a crash happens.
-pub fn catch(dir: &Path, exe: &str, program: &str) {
+/// `settings`), and a one-line summary is appended to the day's log in `log_dir` when given. Nothing is created until a
+/// crash happens.
+pub fn catch(dir: &Path, log_dir: Option<&Path>, exe: &str, program: &str) {
     use std::os::windows::ffi::OsStrExt;
     let dir: Vec<u16> = dir.as_os_str().encode_wide().collect();
     if dir.len() > MAX_DIR {
         return;
     }
+    let log_dir: Vec<u16> = log_dir
+        .map(|d| d.as_os_str().encode_wide().collect::<Vec<u16>>())
+        .filter(|d| d.len() <= MAX_DIR)
+        .unwrap_or_default();
     let program = if exe.ends_with(program) { exe.to_owned() } else { format!("{exe}-{program}") };
-    if TARGET.set(Target { dir, program }).is_ok() {
+    let offset = format_offset(crate::utc_offset_minutes());
+    if TARGET.set(Target { dir, log_dir, exe: exe.to_owned(), program, offset }).is_ok() {
         // SAFETY: the filters only read `TARGET`, set above for the life of the process.
         unsafe {
             SetUnhandledExceptionFilter(Some(filter));
@@ -198,6 +220,26 @@ unsafe fn create(path: PCWSTR) -> Option<HANDLE> {
         .ok()
 }
 
+/// Opens an existing file for appending (or creates it), sharing read and write with the running logger.
+///
+/// # Safety
+/// `path` is a valid zero-terminated string.
+unsafe fn open_append(path: PCWSTR) -> Option<HANDLE> {
+    // SAFETY: per the caller; no security attributes or template.
+    unsafe {
+        CreateFileW(
+            path,
+            FILE_APPEND_DATA.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .ok()
+}
+
 /// The module `address` is in, and the address's offset from its start, into `name`.
 fn module_of(address: usize, name: &mut Text<128>) -> usize {
     let mut module = HMODULE::default();
@@ -306,6 +348,34 @@ unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
             );
             let _ = CloseHandle(file);
         }
+        // Mirror a one-line summary into the day's log so a crash is never invisible in `logs/`.
+        if !target.log_dir.is_empty() {
+            let mut log_stem = Text::<128>::new();
+            let _ = write!(log_stem, "{}.{:04}-{:02}-{:02}", target.exe, t.wYear, t.wMonth, t.wDay);
+            let mut log_line = Text::<512>::new();
+            let offset_str = std::str::from_utf8(&target.offset).unwrap_or("+00:00");
+            let _ = writeln!(
+                log_line,
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {offset_str}  ERROR crash: Vixeeny {} ({}) crashed: \
+                 exception 0x{code:08x} ({}) at {}+0x{offset:x} (crashes\\{}.txt)",
+                t.wYear,
+                t.wMonth,
+                t.wDay,
+                t.wHour,
+                t.wMinute,
+                t.wSecond,
+                t.wMilliseconds,
+                env!("CARGO_PKG_VERSION"),
+                target.program,
+                describe_exit(code).unwrap_or("exception"),
+                std::str::from_utf8(module.as_bytes()).unwrap_or("?"),
+                std::str::from_utf8(stem.as_bytes()).unwrap_or("?"),
+            );
+            if let Some(file) = open_append(file_path(&mut path, &target.log_dir, log_stem.as_bytes(), "log")) {
+                let _ = WriteFile(file, Some(log_line.as_bytes()), None, None);
+                let _ = CloseHandle(file);
+            }
+        }
     }
     CONTINUE_SEARCH
 }
@@ -319,7 +389,7 @@ mod tests {
 
     /// Runs `test` again in a child process with [`CRASH_INTO`] set: its exit code, the note it left and the size of
     /// its minidump (checked to be one).
-    fn crash_in_child(test: &str) -> (u32, String, u64) {
+    fn crash_in_child(test: &str) -> (u32, String, u64, String) {
         let dir = std::env::temp_dir().join(format!("vixeeny-crash-test-{}-{test}", std::process::id()));
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("crash::tests::{test}")])
@@ -339,19 +409,26 @@ mod tests {
         let size = std::fs::metadata(&dump).unwrap().len();
         // "MDMP".
         assert_eq!(&std::fs::read(&dump).unwrap()[..4], b"MDMP");
+        let log = files
+            .iter()
+            .find(|n| n.starts_with("vixeeny-test.") && n.ends_with(".log"))
+            .and_then(|n| std::fs::read_to_string(dir.join(n)).ok())
+            .unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
-        (code, text, size)
+        (code, text, size, log)
     }
 
     #[test]
     fn a_crash_leaves_a_note_and_a_minidump() {
         if let Some(dir) = std::env::var_os(CRASH_INTO) {
-            catch(Path::new(&dir), "vixeeny-test", "crash");
+            let dir = Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir);
+            catch(dir, Some(dir), "vixeeny-test", "crash");
             // SAFETY: none: the point is the access violation.
             unsafe { std::ptr::null_mut::<u8>().add(16).write_volatile(1) };
             return;
         }
-        let (code, text, size) = crash_in_child("a_crash_leaves_a_note_and_a_minidump");
+        let (code, text, size, log) = crash_in_child("a_crash_leaves_a_note_and_a_minidump");
         assert_eq!(code, 0xc000_0005);
         assert_eq!(describe_exit(code), Some("access violation"));
         assert!(text.contains("exception 0xc0000005 (access violation) at "), "{text}");
@@ -359,6 +436,10 @@ mod tests {
         assert!(text.contains("while writing 0x10"), "{text}");
         // A dump worth reading.
         assert!(size > 10_000, "{size}");
+        // The day's log also records the crash with the same timestamp format `report::problems` parses.
+        assert!(log.contains("  ERROR crash: Vixeeny "), "{log}");
+        assert!(log.contains("exception 0xc0000005 (access violation) at "), "{log}");
+        assert!(log.contains("_vixeeny-test-crash.txt)"), "{log}");
     }
 
     /// Windows ends a process whose heap is corrupted without asking the last-chance filter: the note is written all
@@ -367,7 +448,7 @@ mod tests {
     fn a_corrupted_heap_leaves_a_note_and_a_minidump() {
         if let Some(dir) = std::env::var_os(CRASH_INTO) {
             use windows::Win32::System::Memory::{HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree};
-            catch(Path::new(&dir), "vixeeny-test", "crash");
+            catch(Path::new(&dir), None, "vixeeny-test", "crash");
             // SAFETY: none: the point is the block freed twice.
             unsafe {
                 let heap = HeapCreate(HEAP_FLAGS(0), 0, 0).unwrap();
@@ -377,7 +458,7 @@ mod tests {
             }
             return;
         }
-        let (code, text, _) = crash_in_child("a_corrupted_heap_leaves_a_note_and_a_minidump");
+        let (code, text, _, _) = crash_in_child("a_corrupted_heap_leaves_a_note_and_a_minidump");
         assert_eq!(code, 0xc000_0374);
         assert!(text.contains("exception 0xc0000374 (heap corruption) at "), "{text}");
         // The stack goes down to the block freed twice.

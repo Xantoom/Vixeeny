@@ -7,13 +7,10 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE, D3D12CreateDevice, ID3D12Device,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FreeLibrary, LUID};
+use windows::Win32::Graphics::DXCore::{IDXCoreAdapter, IDXCoreAdapterFactory, IsIntegrated};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW,
@@ -25,13 +22,14 @@ use windows::Win32::System::Ioctl::{
     PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
     StorageDeviceProperty,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, GetPhysicallyInstalledSystemMemory, GetSystemFirmwareTable, GlobalMemoryStatusEx,
     MEMORYSTATUSEX, RSMB, RelationProcessorCore,
 };
 use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, s, w};
 
 use vixeeny_common::machine::{Cpu, Disk, Gpu, Machine, Module, Screen};
 
@@ -241,6 +239,7 @@ fn gpus() -> Vec<Gpu> {
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return Vec::new();
     };
+    let dxcore = DxCore::load();
     let mut out = Vec::new();
     let mut seen = Vec::new();
     let mut index = 0;
@@ -255,7 +254,8 @@ fn gpus() -> Vec<Gpu> {
             continue;
         }
         let len = desc.Description.iter().position(|c| *c == 0).unwrap_or(desc.Description.len());
-        let integrated = shares_memory(&adapter).unwrap_or(false);
+        let integrated =
+            dxcore.as_ref().and_then(|d| d.is_integrated(&desc.AdapterLuid)).unwrap_or(desc.DedicatedVideoMemory == 0);
         out.push(Gpu {
             name: String::from_utf16_lossy(&desc.Description[..len]),
             integrated,
@@ -279,22 +279,57 @@ pub(crate) fn first_sight(seen: &mut Vec<(u32, u32, u32, u32, usize)>, desc: &DX
     true
 }
 
-/// Whether the adapter works in the system memory (Direct3D 12 calls it UMA): the graphics of the processor.
-fn shares_memory(adapter: &IDXGIAdapter1) -> Option<bool> {
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: `adapter` is valid; the device is released when dropped.
-    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &raw mut device) }.ok()?;
-    let mut data = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-    // SAFETY: `data` is the structure this feature fills, with its size.
-    unsafe {
-        device?.CheckFeatureSupport(
-            D3D12_FEATURE_ARCHITECTURE,
-            (&raw mut data).cast(),
-            size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() as u32,
-        )
+/// Loaded DLL handle released when dropped; kept as the last field of [`DxCore`] so COM interfaces release before it.
+struct LoadedDll(windows::Win32::Foundation::HMODULE);
+
+impl Drop for LoadedDll {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `LoadLibraryW` and every COM interface backed by it has been dropped.
+        let _ = unsafe { FreeLibrary(self.0) };
     }
-    .ok()?;
-    Some(data.UMA.as_bool())
+}
+
+/// Queries adapter topology through DXCore (Windows 10 1903+), which reads WDDM metadata without creating a Direct3D
+/// device or loading any GPU user-mode driver. Loaded dynamically so older Windows 10 builds degrade cleanly.
+struct DxCore {
+    // Dropped before `_module` is freed (field drop order).
+    factory: IDXCoreAdapterFactory,
+    _module: LoadedDll,
+}
+
+impl DxCore {
+    fn load() -> Option<Self> {
+        type CreateFactory = unsafe extern "system" fn(*const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+        // SAFETY: `dxcore.dll` is a Windows system library; freed when `module` drops.
+        let module = LoadedDll(unsafe { LoadLibraryW(w!("dxcore.dll")) }.ok()?);
+        // SAFETY: `module.0` is valid; symbol name is NUL-terminated ASCII.
+        let proc = unsafe { GetProcAddress(module.0, s!("DXCoreCreateAdapterFactory")) }?;
+        // SAFETY: `DXCoreCreateAdapterFactory` has the exact `CreateFactory` signature in `dxcore.h`.
+        let create: CreateFactory = unsafe { std::mem::transmute(proc) };
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: valid IID and out-pointer.
+        let hr = unsafe { create(&IDXCoreAdapterFactory::IID, &raw mut raw) };
+        if hr.is_err() || raw.is_null() {
+            return None;
+        }
+        // SAFETY: `create` succeeded and returned an owned `IDXCoreAdapterFactory` COM pointer.
+        let factory = unsafe { IDXCoreAdapterFactory::from_raw(raw) };
+        Some(Self { factory, _module: module })
+    }
+
+    /// Whether the adapter identified by `luid` is integrated (UMA), without loading a Direct3D driver.
+    fn is_integrated(&self, luid: &LUID) -> Option<bool> {
+        // SAFETY: `luid` is a valid adapter LUID from DXGI.
+        let adapter: IDXCoreAdapter = unsafe { self.factory.GetAdapterByLuid(luid) }.ok()?;
+        // SAFETY: `adapter` is valid.
+        if !unsafe { adapter.IsPropertySupported(IsIntegrated) } {
+            return None;
+        }
+        let mut integrated = false;
+        // SAFETY: `IsIntegrated` writes a single `bool` (1 byte) per Microsoft Learn's `DXCoreAdapterProperty` docs.
+        unsafe { adapter.GetProperty(IsIntegrated, size_of::<bool>(), (&raw mut integrated).cast()) }.ok()?;
+        Some(integrated)
+    }
 }
 
 /// `(free, total)` bytes of the disk that holds `dir` (or the nearest folder above it that exists), as this user may

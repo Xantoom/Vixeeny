@@ -874,10 +874,9 @@ fn desktop_zone(origin: (i32, i32), zone: Rect) -> vixeeny_platform::PhysicalRec
 /// Opens the editor on a picture already saved (`--edit <file>`), in a process of its own.
 pub fn open_editor(path: &std::path::Path) {
     vixeeny_platform::allow_foreground_handoff();
-    let spawned =
-        std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--edit").arg(path).spawn());
-    if let Err(e) = spawned {
-        tracing::error!("cannot start the editor: {e}");
+    match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--edit").arg(path).spawn()) {
+        Ok(child) => crate::watch_child(child, "edit"),
+        Err(e) => tracing::error!("cannot start the editor: {e}"),
     }
 }
 

@@ -28,7 +28,8 @@ pub fn spawn(updates: bool) -> anyhow::Result<()> {
     if updates {
         command.arg("--updates");
     }
-    command.spawn().context("cannot start the settings window")?;
+    let child = command.spawn().context("cannot start the settings window")?;
+    crate::watch_child(child, "settings");
     Ok(())
 }
 

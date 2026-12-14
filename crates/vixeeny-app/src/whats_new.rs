@@ -25,10 +25,9 @@ pub fn on_start(config: &Config) {
     }
     if arrived && config.general.whats_new {
         tracing::info!("updated to {CURRENT}: what's new");
-        if let Err(e) =
-            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--whats-new").spawn())
-        {
-            tracing::warn!("cannot show what's new: {e}");
+        match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--whats-new").spawn()) {
+            Ok(child) => crate::watch_child(child, "whats-new"),
+            Err(e) => tracing::warn!("cannot show what's new: {e}"),
         }
     }
 }

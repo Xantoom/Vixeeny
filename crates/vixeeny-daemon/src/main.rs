@@ -16,7 +16,7 @@ fn main() {
         &vixeeny_platform::os_version(),
     );
     if let Some(dir) = vixeeny_common::paths::crash_dir() {
-        vixeeny_platform::crash::catch(&dir, "vixeeny-daemon", "daemon");
+        vixeeny_platform::crash::catch(&dir, vixeeny_common::paths::log_dir().as_deref(), "vixeeny-daemon", "daemon");
         vixeeny_platform::crash::prune(&dir);
     }
     if let Err(e) = real_main() {

@@ -47,13 +47,29 @@ fn main() {
         &vixeeny_platform::os_version(),
     );
     if let Some(dir) = vixeeny_common::paths::crash_dir() {
-        vixeeny_platform::crash::catch(&dir, "vixeeny-app", &program);
+        vixeeny_platform::crash::catch(&dir, vixeeny_common::paths::log_dir().as_deref(), "vixeeny-app", &program);
     }
     if let Err(e) = run() {
         tracing::error!("fatal: {e:#}");
         eprintln!("vixeeny-app: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// Watches a spawned helper process on a tiny detached thread and logs if it crashes or exits with an error code.
+/// Catches fast-fail (`0xc0000409`) and DLL-load faults that never reach the child's own exception filter.
+pub(crate) fn watch_child(mut child: std::process::Child, name: &'static str) {
+    let _ = std::thread::Builder::new().name(format!("{name}-wait")).stack_size(64 * 1024).spawn(move || {
+        let Ok(status) = child.wait() else {
+            return;
+        };
+        if let Some(code) = status.code().filter(|c| *c != 0).map(|c| c as u32) {
+            match vixeeny_platform::crash::describe_exit(code) {
+                Some(what) => tracing::error!("{name} crashed: exception 0x{code:08x} ({what})"),
+                None => tracing::warn!("{name} exited with code {code}"),
+            }
+        }
+    });
 }
 
 /// Whether the windows are dark: the setting, or the OS's own for `system`.
