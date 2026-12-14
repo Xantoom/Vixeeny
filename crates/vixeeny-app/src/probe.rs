@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use vixeeny_encode::probe::{Adapter, ProbeResult, cached_or_probe, run_child, vendor_from_pci};
+use vixeeny_encode::probe::{Adapter, ProbeResult, ProbeScope, cached_or_probe, run_isolated, vendor_from_pci};
 use vixeeny_encode::registry::Registry;
 
 /// How long the child may take before it is killed (the target is under 5 s).
@@ -37,12 +37,20 @@ pub fn adapters() -> Vec<Adapter> {
         .collect()
 }
 
-/// The child process: probes and prints the result on stdout.
-pub fn child() -> anyhow::Result<()> {
+/// The child process: probes (all GPUs, one `--adapter N`, or `--software-only`) and prints the result on stdout.
+pub fn child(args: &[String]) -> anyhow::Result<()> {
     use vixeeny_encode::ffmpeg_probe::FfmpegProber;
+    let scope = match args {
+        [flag] if flag == "--software-only" => ProbeScope::SoftwareOnly,
+        [flag, idx] if flag == "--adapter" => {
+            let n = idx.parse::<usize>().context("invalid --adapter index")?;
+            ProbeScope::Adapter(n)
+        }
+        _ => ProbeScope::All,
+    };
     let registry = Registry::builtin()?;
     let prober = FfmpegProber::new(adapters());
-    let result = vixeeny_encode::probe::probe(&registry, &prober, &vixeeny_encode::probe::identity());
+    let result = vixeeny_encode::probe::probe_scope(&registry, &prober, &vixeeny_encode::probe::identity(), scope);
     print!("{}", vixeeny_encode::probe::to_toml(&result)?);
     Ok(())
 }
@@ -64,7 +72,7 @@ pub fn current(force: bool) -> anyhow::Result<ProbeResult> {
         let _ = std::fs::remove_file(&path);
     }
     let exe = std::env::current_exe()?;
-    Ok(cached_or_probe(&path, &adapters, &identity, || run_child(&exe, TIMEOUT))?)
+    Ok(cached_or_probe(&path, &adapters, &identity, || run_isolated(&exe, &adapters, &identity, TIMEOUT))?)
 }
 
 /// The probe result if the cache already holds it (no process is started).

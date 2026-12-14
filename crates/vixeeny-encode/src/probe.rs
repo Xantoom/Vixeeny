@@ -244,15 +244,38 @@ pub fn identity() -> String {
 /// The way the probe works: bumped when a change of it must run it again everywhere.
 pub const PROBE_REVISION: u32 = 6;
 
+/// Which subset of encoders [`probe_scope`] inspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeScope {
+    /// Every hardware GPU and every built-in software encoder (the fast single-process path).
+    All,
+    /// Only the single hardware adapter at this index in `Prober::adapters()`, never touching any other GPU driver.
+    Adapter(usize),
+    /// Only software encoders, never loading any GPU driver.
+    SoftwareOnly,
+}
+
 /// Probes every encoder. `version` is what the answer depends on besides the machine (see [`identity`]), part of the
 /// cache key.
 pub fn probe(registry: &Registry, prober: &dyn Prober, version: &str) -> ProbeResult {
+    probe_scope(registry, prober, version, ProbeScope::All)
+}
+
+/// Probes the encoders selected by `scope`. Used by `--probe` both for the single-process fast path (`All`) and for
+/// crash-isolated per-GPU fallback (`Adapter(i)` + `SoftwareOnly`).
+pub fn probe_scope(registry: &Registry, prober: &dyn Prober, version: &str, scope: ProbeScope) -> ProbeResult {
     let adapters = prober.adapters();
     // One question per GPU, whatever the number of its encoders.
     let described: Vec<Result<Vec<DriverCaps>, crate::driver_caps::CapsError>> = adapters
         .iter()
-        .map(|a| {
-            if a.software || a.vendor == Vendor::None {
+        .enumerate()
+        .map(|(i, a)| {
+            let ask = match scope {
+                ProbeScope::All => true,
+                ProbeScope::Adapter(target) => i == target,
+                ProbeScope::SoftwareOnly => false,
+            };
+            if !ask || a.software || a.vendor == Vendor::None {
                 Ok(Vec::new())
             } else {
                 prober.driver_caps(a).inspect_err(|e| {
@@ -266,7 +289,28 @@ pub fn probe(registry: &Registry, prober: &dyn Prober, version: &str) -> ProbeRe
         if !prober.built_in(encoder) {
             continue;
         }
-        for adapter in candidate_adapters(encoder, &adapters) {
+        let candidates: Vec<Option<&Adapter>> = match scope {
+            ProbeScope::All => candidate_adapters(encoder, &adapters),
+            ProbeScope::SoftwareOnly => {
+                if encoder.vendor == Vendor::None {
+                    vec![None]
+                } else {
+                    Vec::new()
+                }
+            }
+            ProbeScope::Adapter(target) => {
+                if encoder.vendor == Vendor::None {
+                    Vec::new()
+                } else {
+                    adapters
+                        .get(target)
+                        .filter(|a| !a.software && a.vendor == encoder.vendor)
+                        .map(|a| vec![Some(a)])
+                        .unwrap_or_default()
+                }
+            }
+        };
+        for adapter in candidates {
             let formats = match adapter {
                 None => declared_formats(encoder),
                 Some(a) => match adapters.iter().position(|b| b == a).map(|i| &described[i]) {
@@ -288,6 +332,15 @@ pub fn probe(registry: &Registry, prober: &dyn Prober, version: &str) -> ProbeRe
                 });
             }
         }
+    }
+    ProbeResult { key: cache_key(&adapters, version), adapters, encoders }
+}
+
+/// Combines per-adapter and software-only [`ProbeResult`] parts into one complete result for `adapters`.
+pub fn merge_results(adapters: Vec<Adapter>, version: &str, parts: Vec<ProbeResult>) -> ProbeResult {
+    let mut encoders = Vec::new();
+    for part in parts {
+        encoders.extend(part.encoders);
     }
     ProbeResult { key: cache_key(&adapters, version), adapters, encoders }
 }
@@ -327,12 +380,13 @@ pub fn from_toml(text: &str) -> Result<ProbeResult, ProbeError> {
 
 /// Runs `<exe> --probe` and reads its output; the child is killed after `timeout`.
 pub fn run_child(exe: &Path, timeout: Duration) -> Result<ProbeResult, ProbeError> {
-    let mut child = Command::new(exe)
-        .arg("--probe")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(ProbeError::Spawn)?;
+    run_child_args(exe, &["--probe"], timeout)
+}
+
+/// Runs `<exe>` with `args` and reads a TOML [`ProbeResult`] from stdout; the child is killed after `timeout`.
+fn run_child_args(exe: &Path, args: &[&str], timeout: Duration) -> Result<ProbeResult, ProbeError> {
+    let mut child =
+        Command::new(exe).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(ProbeError::Spawn)?;
     let mut stdout = child.stdout.take().ok_or_else(|| ProbeError::Failed("no stdout".into()))?;
     // The output ends when the child does: its reader wakes this thread then.
     let (tx, rx) = std::sync::mpsc::channel();
@@ -351,6 +405,63 @@ pub fn run_child(exe: &Path, timeout: Duration) -> Result<ProbeResult, ProbeErro
         return Err(ProbeError::Failed(status.to_string()));
     }
     from_toml(&text)
+}
+
+/// Runs the fast single-process probe first; if a broken GPU driver crashes or hangs it, falls back to probing each
+/// hardware GPU in its own isolated child process (plus a driver-free software-only probe) so one faulty GPU/iGPU never
+/// hides the healthy GPUs or software encoders.
+pub fn run_isolated(
+    exe: &Path,
+    adapters: &[Adapter],
+    version: &str,
+    timeout: Duration,
+) -> Result<ProbeResult, ProbeError> {
+    match run_child(exe, timeout) {
+        Ok(result) => Ok(result),
+        Err(ProbeError::Spawn(e)) => Err(ProbeError::Spawn(e)),
+        Err(first_err) => {
+            tracing::warn!("hardware probe failed ({first_err}); isolating each GPU in its own process");
+            let mut parts: Vec<ProbeResult> = std::thread::scope(|scope| {
+                let hw_handles: Vec<_> = adapters
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| !a.software && a.vendor != Vendor::None)
+                    .map(|(i, a)| {
+                        scope.spawn(move || {
+                            let idx = i.to_string();
+                            match run_child_args(exe, &["--probe", "--adapter", &idx], timeout) {
+                                Ok(part) => Some(part),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "{}: hardware encoder probe failed ({e}); skipping this GPU",
+                                        a.name
+                                    );
+                                    None
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                let sw_handle = scope.spawn(|| run_child_args(exe, &["--probe", "--software-only"], timeout));
+                let mut out = Vec::new();
+                for h in hw_handles {
+                    if let Ok(Some(part)) = h.join() {
+                        out.push(part);
+                    }
+                }
+                if let Ok(Ok(sw)) = sw_handle.join() {
+                    out.push(sw);
+                }
+                out
+            });
+            if parts.is_empty() {
+                return Err(first_err);
+            }
+            // Keep deterministic ordering across parallel child runs (registry order within each part, adapters first).
+            parts.shrink_to_fit();
+            Ok(merge_results(adapters.to_vec(), version, parts))
+        }
+    }
 }
 
 /// The cached result, when it was made for exactly `key`.

@@ -848,8 +848,8 @@ fn run() -> anyhow::Result<()> {
     let mut config = Config::current();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        // The probe child: prints TOML on stdout (see `vixeeny_encode::probe::run_child`).
-        Some("--probe") => return probe::child(),
+        // The probe child: prints TOML on stdout (see `vixeeny_encode::probe::run_isolated`).
+        Some("--probe") => return probe::child(&args[1..]),
         // Ahead of time, nobody waiting: it gives way to everything else.
         Some("--warm-probe") => {
             vixeeny_platform::run_in_background();

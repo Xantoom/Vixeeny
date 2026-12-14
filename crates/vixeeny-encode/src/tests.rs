@@ -581,6 +581,120 @@ fn a_probe_that_hangs_or_crashes_is_contained() {
 }
 
 #[test]
+fn per_adapter_isolation_covers_all_vendors_and_igpus() {
+    use crate::probe::{ProbeScope, merge_results, probe_scope};
+    let r = registry();
+    // Mix of NVIDIA dGPU + iGPU, AMD dGPU + iGPU, Intel dGPU + iGPU, an unknown vendor GPU and a software renderer.
+    let adapters = vec![
+        gpu(0, "RTX 4070 Ti", 0x10de, "570"),
+        gpu(1, "NVIDIA Integrated", 0x10de, "570"),
+        gpu(0, "RX 7900 XTX", 0x1002, "25.1"),
+        gpu(1, "AMD Radeon(TM) Graphics", 0x1002, "25.1"),
+        gpu(0, "Intel Arc B580", 0x8086, "32.0"),
+        gpu(1, "Intel UHD Graphics", 0x8086, "32.0"),
+        gpu(0, "Qualcomm Adreno", 0x5143, "1.0"),
+        gpu(0, "Microsoft Basic Render Driver", 0x1414, "10.0"),
+    ];
+    struct CountingProber {
+        adapters: Vec<Adapter>,
+        queried: RefCell<Vec<String>>,
+    }
+    impl Prober for CountingProber {
+        fn adapters(&self) -> Vec<Adapter> {
+            self.adapters.clone()
+        }
+        fn built_in(&self, _: &crate::registry::Encoder) -> bool {
+            true
+        }
+        fn driver_caps(&self, a: &Adapter) -> Result<Vec<DriverCaps>, crate::driver_caps::CapsError> {
+            self.queried.borrow_mut().push(a.name.clone());
+            Ok(vec![DriverCaps {
+                family: Family::H264,
+                ten_bit: false,
+                chroma: vec![Chroma::C420],
+                max: (3840, 2160),
+                tools: None,
+            }])
+        }
+    }
+    // SoftwareOnly never touches any GPU driver.
+    let sw_prober = CountingProber { adapters: adapters.clone(), queried: RefCell::new(Vec::new()) };
+    let sw = probe_scope(&r, &sw_prober, "v1", ProbeScope::SoftwareOnly);
+    assert!(sw_prober.queried.borrow().is_empty());
+    assert!(sw.is_available("libx264"));
+    assert!(!sw.is_available("nvenc_h264"));
+
+    // Probing adapter 0 (RTX 4070 Ti) only queries adapter 0; a broken AMD iGPU at index 3 is never touched.
+    let nv_prober = CountingProber { adapters: adapters.clone(), queried: RefCell::new(Vec::new()) };
+    let nv = probe_scope(&r, &nv_prober, "v1", ProbeScope::Adapter(0));
+    assert_eq!(*nv_prober.queried.borrow(), vec!["RTX 4070 Ti"]);
+    assert!(nv.is_available("nvenc_h264"));
+    assert!(!nv.is_available("amf_h264"));
+    assert!(!nv.is_available("libx264"));
+
+    // Unknown vendor (index 6) and software renderer (index 7) never invoke driver_caps.
+    for idx in [6, 7] {
+        let p = CountingProber { adapters: adapters.clone(), queried: RefCell::new(Vec::new()) };
+        let res = probe_scope(&r, &p, "v1", ProbeScope::Adapter(idx));
+        assert!(p.queried.borrow().is_empty(), "adapter {idx} must not query driver_caps");
+        assert!(res.encoders.is_empty());
+    }
+
+    // Merging surviving hardware parts + software keeps healthy GPUs and software encoders.
+    let intel_prober = CountingProber { adapters: adapters.clone(), queried: RefCell::new(Vec::new()) };
+    let intel = probe_scope(&r, &intel_prober, "v1", ProbeScope::Adapter(5));
+    let merged = merge_results(adapters.clone(), "v1", vec![nv, intel, sw]);
+    assert_eq!(merged.key, crate::probe::cache_key(&adapters, "v1"));
+    assert!(merged.is_available("nvenc_h264"));
+    assert!(merged.is_available("qsv_h264"));
+    assert!(merged.is_available("libx264"));
+    assert!(!merged.is_available("amf_h264"));
+}
+
+#[test]
+fn run_isolated_falls_back_per_adapter_when_combined_probe_crashes() {
+    use crate::probe::run_isolated;
+    let dir = scratch("isolated");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Combined `--probe` and `--adapter 1` (broken AMD iGPU) crash; `--adapter 0` (NVIDIA) and `--software-only` pass.
+    let script = dir.join("probe.cmd");
+    std::fs::write(
+        &script,
+        concat!(
+            "@echo off\r\n",
+            "if \"%2\"==\"--software-only\" (\r\n",
+            "  echo key = \"sw\"\r\n",
+            "  echo [[encoders]]\r\n",
+            "  echo id = \"libx264\"\r\n",
+            "  echo formats = [{ depth = 8, chroma = \"420\", uhd = true, hdr = false }]\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "if \"%2\"==\"--adapter\" if \"%3\"==\"0\" (\r\n",
+            "  echo key = \"nv\"\r\n",
+            "  echo [[encoders]]\r\n",
+            "  echo id = \"nvenc_h264\"\r\n",
+            "  echo adapter = 0\r\n",
+            "  echo formats = [{ depth = 8, chroma = \"420\", uhd = true, hdr = false }]\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "exit /b 3\r\n",
+        ),
+    )
+    .unwrap();
+    let adapters = vec![
+        gpu(0, "RTX 4070 Ti", 0x10de, "570"),
+        gpu(0, "AMD Radeon(TM) Graphics", 0x1002, "25.1"),
+        gpu(0, "Other GPU", 0x5143, "1.0"),
+    ];
+    let merged = run_isolated(&script, &adapters, "v1", std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(merged.key, crate::probe::cache_key(&adapters, "v1"));
+    assert!(merged.is_available("nvenc_h264"), "healthy NVIDIA GPU must survive broken AMD iGPU");
+    assert!(merged.is_available("libx264"), "software encoders must survive");
+    assert!(!merged.is_available("amf_h264"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn variable_frame_rate_needs_matroska_or_webm() {
     let registry = Registry::builtin().unwrap();
     let ctx = Context { registry: &registry, source: (1920, 1080), probe: None };
@@ -666,8 +780,8 @@ fn simple_presets_follow_the_resolution_and_frame_rate() {
     assert_eq!(opts((1920, 1080), 60)["cq"], "24");
     assert_eq!(opts((3840, 2160), 60)["cq"], "26");
     assert_eq!(opts((3840, 2160), 120)["preset"], "p1");
-    // The performance preset starts faster (for replays running during games) and never slows down past its baseline;
-    // a software encoder keeps its own too.
+    // The performance preset starts faster (for replays running during games) and never slows down past its baseline; a
+    // software encoder keeps its own too.
     let speed =
         |e: &crate::registry::Encoder, preset| e.preset_options(preset, (1920, 1080), 60, None)["preset"].clone();
     assert_eq!((speed(av1, PresetName::Balanced).as_str(), speed(av1, PresetName::Performance).as_str()), ("p5", "p3"));
