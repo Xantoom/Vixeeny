@@ -322,14 +322,26 @@ fn megabytes(bytes: u64) -> String {
 
 /// Downloads with the progress on the card; the card then offers to restart.
 fn download_update(handle: PanelHandle, lang: Lang) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+    if DOWNLOADING.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let state = update_state();
     let current = env!("CARGO_PKG_VERSION");
-    let version = state.newer_than(current).map(|r| r.version.clone()).unwrap_or_default();
+    let release = state.newer_than(current);
+    let version = release.map(|r| r.version.clone()).unwrap_or_default();
+    let initial_detail = release
+        .and_then(|r| r.files("windows-x64"))
+        .filter(|f| f.archive.size > 0)
+        .map(|f| format!("{} / {}", megabytes(0), megabytes(f.archive.size)))
+        .unwrap_or_default();
     let (notes_title, notes) = update_notes(&state, current, lang);
     let title = tr(Key::UpdateDownloading, lang).replace("{version}", &version);
     handle.set_update(UpdateView {
         stage: UpdateStage::Downloading,
         title: title.clone(),
+        detail: initial_detail,
         notes_title: notes_title.clone(),
         notes: notes.clone(),
         ..UpdateView::default()
@@ -351,6 +363,7 @@ fn download_update(handle: PanelHandle, lang: Lang) {
                 });
             }
         });
+        DOWNLOADING.store(false, Ordering::Release);
         if let Err(e) = &result {
             tracing::error!("update download: {e:#}");
             if let Some(path) = vixeeny_updater::state::file() {

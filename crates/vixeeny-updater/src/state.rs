@@ -77,6 +77,10 @@ pub struct State {
     /// The version that ran last: another one now means Vixeeny was updated.
     #[serde(default)]
     pub last_run: Option<String>,
+    /// Last `ETag` from GitHub's latest-release API so repeat checks return `304 Not Modified` instantly without
+    /// counting against the API rate limit.
+    #[serde(default)]
+    pub etag: Option<String>,
 }
 
 impl State {
@@ -172,6 +176,7 @@ mod tests {
             print_screen_taken: true,
             print_screen_was_on: true,
             last_run: Some("0.9.0".into()),
+            etag: Some("\"abc\"".into()),
         };
         state.save(&path).unwrap();
         assert_eq!(State::load(&path), state);

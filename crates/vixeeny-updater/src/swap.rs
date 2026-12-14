@@ -72,7 +72,7 @@ pub fn extract(zip: impl io::Read + io::Seek, dest: &Path) -> io::Result<()> {
         let file = std::fs::File::create(&out)?;
         let mut writer = io::BufWriter::with_capacity(256 * 1024, file);
         io::copy(&mut entry, &mut writer)?;
-        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        io::Write::flush(&mut writer)?;
     }
     Ok(())
 }

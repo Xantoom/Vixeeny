@@ -34,7 +34,13 @@ const START_TIMEOUT: Duration = Duration::from_secs(180);
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 fn agent() -> ureq::Agent {
-    build_agent(None)
+    static SHARED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| build_agent(None)).clone()
+}
+
+fn download_agent() -> ureq::Agent {
+    static SHARED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| build_agent(Some(Duration::from_secs(60)))).clone()
 }
 
 fn build_agent(recv_body: Option<Duration>) -> ureq::Agent {
@@ -207,8 +213,10 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     total.parse().ok()
 }
 
-/// Downloads `url` into `path` with concurrent HTTP `Range` workers. Returns `Ok(false)` when the server does not
-/// advertise range support or the file is small, so the caller can fall back to [`fetch`].
+/// Downloads `url` into `path` with concurrent HTTP `Range` workers. Streams chunk 0 directly from the first request
+/// (avoiding a wasted `bytes=0-0` probe round-trip) while spawning workers `1..N` against the resolved CDN URL on the
+/// shared HTTP/TLS pool. Returns `Ok(false)` when the server does not advertise range support or the file is small, so
+/// the caller can fall back to [`fetch`].
 fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<bool> {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -218,13 +226,14 @@ fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u
     const CHUNK_SIZE: u64 = 4 << 20;
     const WORKERS: usize = 6;
 
-    let probe_agent = build_agent(Some(Duration::from_secs(60)));
-    let probe = probe_agent.get(url).header("Range", "bytes=0-0").call()?;
-    if probe.status().as_u16() != 206 {
+    let pool = download_agent();
+    let first_range = format!("bytes=0-{}", CHUNK_SIZE - 1);
+    let first_resp = pool.get(url).header("Range", &first_range).call()?;
+    if first_resp.status().as_u16() != 206 {
         return Ok(false);
     }
     let Some(total) =
-        probe.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range_total)
+        first_resp.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range_total)
     else {
         return Ok(false);
     };
@@ -232,8 +241,7 @@ fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u
     if total < PARALLEL_MIN {
         return Ok(false);
     }
-    let direct_url = probe.get_uri().to_string();
-    drop(probe);
+    let direct_url = first_resp.get_uri().to_string();
 
     let tmp = path.with_extension("parallel");
     let pre = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
@@ -248,74 +256,65 @@ fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u
         off = end + 1;
     }
 
-    let next_chunk = AtomicUsize::new(0);
+    // Chunk 0 is already open in `first_resp`: workers start at chunk 1.
+    let next_chunk = AtomicUsize::new(1);
     let failed = AtomicBool::new(false);
-    let worker_count = WORKERS.min(chunks.len());
+    let extra_workers = WORKERS.saturating_sub(1).min(chunks.len().saturating_sub(1));
     let (tx, rx) = std::sync::mpsc::channel::<u64>();
 
     let result: anyhow::Result<()> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        let mut handles = Vec::with_capacity(extra_workers + 1);
+        // Worker 0 streams the already-open `first_resp` immediately, then joins the remaining chunk queue.
+        {
             let tx = tx.clone();
             let direct_url = &direct_url;
             let tmp = &tmp;
             let chunks = &chunks;
             let next_chunk = &next_chunk;
             let failed = &failed;
+            let pool = pool.clone();
             handles.push(s.spawn(move || -> anyhow::Result<()> {
-                let agent = build_agent(Some(Duration::from_secs(60)));
                 let mut buf = vec![0u8; 256 * 1024];
                 let file = std::fs::OpenOptions::new().write(true).open(tmp)?;
                 let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-                while !failed.load(Ordering::Acquire) {
-                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(start, end)) = chunks.get(idx) else {
-                        break;
-                    };
-                    let mut attempts = 0u8;
-                    loop {
-                        attempts += 1;
-                        let range = format!("bytes={start}-{end}");
-                        let resp = agent.get(direct_url).header("Range", &range).call();
-                        let res = resp.map_err(anyhow::Error::from).and_then(|r| {
-                            anyhow::ensure!(r.status().as_u16() == 206, "unexpected status {}", r.status());
-                            writer.flush()?;
-                            writer.get_mut().seek(SeekFrom::Start(start))?;
-                            let mut reader = r.into_body().into_reader();
-                            let expected_len = end - start + 1;
-                            let mut got = 0u64;
-                            loop {
-                                if failed.load(Ordering::Acquire) {
-                                    return Ok(());
-                                }
-                                let n = reader.read(&mut buf)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                let next_got = got + n as u64;
-                                anyhow::ensure!(
-                                    next_got <= expected_len,
-                                    "oversized range chunk ({next_got}/{expected_len})"
-                                );
-                                writer.write_all(&buf[..n])?;
-                                got = next_got;
-                                let _ = tx.send(n as u64);
-                            }
-                            anyhow::ensure!(got == expected_len, "short range read ({got}/{expected_len})");
-                            Ok(())
-                        });
-                        match res {
-                            Ok(()) => break,
-                            Err(e) if attempts < 2 && !failed.load(Ordering::Acquire) => {
-                                log(&format!("retrying chunk {idx}: {e}"));
-                            }
-                            Err(e) => {
-                                failed.store(true, Ordering::Release);
-                                return Err(e);
-                            }
-                        }
+                // Stream chunk 0 from `first_resp`.
+                let expected_len = chunks[0].1 - chunks[0].0 + 1;
+                let mut reader = first_resp.into_body().into_reader();
+                let mut got = 0u64;
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        return Ok(());
                     }
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let next_got = got + n as u64;
+                    anyhow::ensure!(next_got <= expected_len, "oversized range chunk ({next_got}/{expected_len})");
+                    writer.write_all(&buf[..n])?;
+                    got = next_got;
+                    let _ = tx.send(n as u64);
                 }
+                anyhow::ensure!(got == expected_len, "short range read ({got}/{expected_len})");
+                // Continue helping with any remaining chunks.
+                download_chunks(&pool, direct_url, &mut writer, &mut buf, chunks, next_chunk, failed, &tx)?;
+                writer.flush()?;
+                Ok(())
+            }));
+        }
+        for _ in 0..extra_workers {
+            let tx = tx.clone();
+            let direct_url = &direct_url;
+            let tmp = &tmp;
+            let chunks = &chunks;
+            let next_chunk = &next_chunk;
+            let failed = &failed;
+            let pool = pool.clone();
+            handles.push(s.spawn(move || -> anyhow::Result<()> {
+                let mut buf = vec![0u8; 256 * 1024];
+                let file = std::fs::OpenOptions::new().write(true).open(tmp)?;
+                let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+                download_chunks(&pool, direct_url, &mut writer, &mut buf, chunks, next_chunk, failed, &tx)?;
                 writer.flush()?;
                 Ok(())
             }));
@@ -339,6 +338,68 @@ fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u
     let _ = std::fs::remove_file(path);
     std::fs::rename(&tmp, path)?;
     Ok(true)
+}
+
+#[allow(clippy::too_many_arguments, reason = "internal worker helper sharing scoped references")]
+fn download_chunks(
+    agent: &ureq::Agent,
+    direct_url: &str,
+    writer: &mut std::io::BufWriter<std::fs::File>,
+    buf: &mut [u8],
+    chunks: &[(u64, u64)],
+    next_chunk: &std::sync::atomic::AtomicUsize,
+    failed: &std::sync::atomic::AtomicBool,
+    tx: &std::sync::mpsc::Sender<u64>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    while !failed.load(Ordering::Acquire) {
+        let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+        let Some(&(start, end)) = chunks.get(idx) else {
+            break;
+        };
+        let mut attempts = 0u8;
+        loop {
+            attempts += 1;
+            let range = format!("bytes={start}-{end}");
+            let resp = agent.get(direct_url).header("Range", &range).call();
+            let res = resp.map_err(anyhow::Error::from).and_then(|r| {
+                anyhow::ensure!(r.status().as_u16() == 206, "unexpected status {}", r.status());
+                writer.flush()?;
+                writer.get_mut().seek(SeekFrom::Start(start))?;
+                let mut reader = r.into_body().into_reader();
+                let expected_len = end - start + 1;
+                let mut got = 0u64;
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let n = reader.read(buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let next_got = got + n as u64;
+                    anyhow::ensure!(next_got <= expected_len, "oversized range chunk ({next_got}/{expected_len})");
+                    writer.write_all(&buf[..n])?;
+                    got = next_got;
+                    let _ = tx.send(n as u64);
+                }
+                anyhow::ensure!(got == expected_len, "short range read ({got}/{expected_len})");
+                Ok(())
+            });
+            match res {
+                Ok(()) => break,
+                Err(e) if attempts < 2 && !failed.load(Ordering::Acquire) => {
+                    log(&format!("retrying chunk {idx}: {e}"));
+                }
+                Err(e) => {
+                    failed.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Downloads a small file (at most `limit` bytes) into memory.
@@ -373,14 +434,51 @@ pub fn due() -> bool {
     State::load(&path).due(now())
 }
 
+/// Result of checking GitHub's latest-release API with `If-None-Match`.
+enum ApiCheck {
+    /// `304 Not Modified`: nothing changed since `etag` (zero rate-limit cost).
+    Unchanged,
+    /// A published release (or `None` on 404) with its new `ETag`.
+    Fresh { release: Option<Release>, etag: Option<String> },
+}
+
+/// Queries GitHub's REST API directly (0 redirects, 1 host) using `If-None-Match` when an `etag` is cached.
+fn check_api(agent: &ureq::Agent, etag: Option<&str>) -> anyhow::Result<ApiCheck> {
+    let mut req = agent.get(&check_url(REPOSITORY)).header("Accept", "application/vnd.github+json");
+    if let Some(tag) = etag {
+        req = req.header("If-None-Match", tag);
+    }
+    match req.call() {
+        Ok(resp) if resp.status().as_u16() == 304 => Ok(ApiCheck::Unchanged),
+        Ok(resp) => {
+            let new_etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let mut body = Vec::new();
+            let mut reader = resp.into_body().into_reader().take((4 << 20) + 1);
+            reader.read_to_end(&mut body)?;
+            anyhow::ensure!(body.len() <= (4 << 20), "API response too large");
+            let release = Release::parse(std::str::from_utf8(&body)?)?;
+            Ok(ApiCheck::Fresh { release, etag: new_etag })
+        }
+        Err(ureq::Error::StatusCode(404)) => Ok(ApiCheck::Fresh { release: None, etag: None }),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Fetches the localized manifest (`latest.json`) for a specific `version` (1 redirect instead of 2) or `latest`.
+fn fetch_manifest(agent: &ureq::Agent, version: Option<&str>) -> anyhow::Result<Release> {
+    let url = match version {
+        Some(v) => format!("{REPOSITORY}/releases/download/v{v}/{}", crate::release::MANIFEST_NAME),
+        None => manifest_url(REPOSITORY),
+    };
+    let json = get(agent, &url, 1 << 20)?;
+    let manifest: Manifest = serde_json::from_slice(&json)?;
+    Ok(manifest.release(REPOSITORY))
+}
+
 /// The latest release: from its manifest (GitHub's download servers), else from GitHub's API (a release without a
 /// manifest, or the servers out of reach). `None` when nothing is published yet.
 fn latest(agent: &ureq::Agent) -> anyhow::Result<Option<Release>> {
-    let manifest = get(agent, &manifest_url(REPOSITORY), 1 << 20).and_then(|json| {
-        let manifest: Manifest = serde_json::from_slice(&json)?;
-        Ok(manifest.release(REPOSITORY))
-    });
-    match manifest {
+    match fetch_manifest(agent, None) {
         Ok(release) => return Ok(Some(release)),
         Err(e) => log(&format!("no manifest ({e:#}): asking the API")),
     }
@@ -395,8 +493,37 @@ fn latest(agent: &ureq::Agent) -> anyhow::Result<Option<Release>> {
 /// Asks GitHub for the latest release and records the answer. `Some` when it is newer than this version.
 pub fn check() -> anyhow::Result<Option<Release>> {
     let path = state_path()?;
-    let release = latest(&agent())?;
     let mut state = State::load(&path);
+    let pool = agent();
+    // Fast path: 0-redirect GitHub API with ETag (`304 Not Modified` costs no rate limit and avoids 2 redirects).
+    let release = match check_api(&pool, state.etag.as_deref()) {
+        Ok(ApiCheck::Unchanged) => {
+            state.checked_at = now();
+            // Keep previously cached `available` if still newer than CURRENT.
+            state.available = state.available.filter(|r| is_newer(CURRENT, &r.version));
+            state.save(&path)?;
+            return Ok(state.available);
+        }
+        Ok(ApiCheck::Fresh { release: Some(api_rel), etag }) => {
+            state.etag = etag;
+            // Fetch `latest.json` (1 redirect) only when this version is newer and not already cached with full notes.
+            let already_have = state.available.as_ref().is_some_and(|r| r.version == api_rel.version)
+                || state.installed.as_ref().is_some_and(|r| r.version == api_rel.version);
+            if !already_have && is_newer(CURRENT, &api_rel.version) {
+                Some(fetch_manifest(&pool, Some(&api_rel.version)).unwrap_or(api_rel))
+            } else {
+                Some(api_rel)
+            }
+        }
+        Ok(ApiCheck::Fresh { release: None, etag }) => {
+            state.etag = etag;
+            None
+        }
+        Err(e) => {
+            log(&format!("API check failed ({e:#}): falling back to manifest"));
+            latest(&pool)?
+        }
+    };
     state.checked_at = now();
     // The release of the version running: kept for what changed in it.
     let running = |r: &Release| r.version == CURRENT;
