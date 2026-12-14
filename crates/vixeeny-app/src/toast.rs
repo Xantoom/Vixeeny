@@ -567,10 +567,12 @@ fn act(event: Option<ToastEvent>, toast: &Toast) {
             let _ = vixeeny_platform::open_path("ms-settings:regionlanguage");
         }
         (Some(_), Toast::Failed(Failed::Crash, _)) => {
-            let config = Config::current();
-            if let Err(e) = crate::report::create(&config) {
-                tracing::error!("report: {e:#}");
-            }
+            std::thread::spawn(|| {
+                let config = Config::current();
+                if let Err(e) = crate::report::create(&config) {
+                    tracing::error!("report: {e:#}");
+                }
+            });
         }
         (Some(_), Toast::Failed(..)) => crate::open_settings(),
         (Some(_), Toast::Replay(..)) | (_, Toast::Sample(_)) => {}

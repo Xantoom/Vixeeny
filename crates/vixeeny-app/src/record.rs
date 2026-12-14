@@ -1290,9 +1290,17 @@ fn save_replay(recorder: &Recorder, namer: &Arc<Mutex<SaveNamer>>, notice: &Conf
     let spawned = std::thread::Builder::new().name("replay-save".into()).spawn(move || {
         let written = (|| -> anyhow::Result<(PathBuf, f64)> {
             let take = take.recv().map_err(|_| anyhow::anyhow!("the recording stopped"))??;
-            // Two saves never take one name: each names its file and writes it before the next.
-            let mut namer = namer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path = namer()?;
+            // Reserve the destination path under the lock, then release it before the slow remux so concurrent saves
+            // never collide and never wait on each other's disk I/O.
+            let path = {
+                let mut namer = namer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let path = namer()?;
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::OpenOptions::new().create_new(true).write(true).open(&path);
+                path
+            };
             take.write(&path)?;
             Ok((path, take.seconds()))
         })();

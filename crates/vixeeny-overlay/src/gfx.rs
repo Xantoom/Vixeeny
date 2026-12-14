@@ -94,8 +94,10 @@ pub struct Gfx {
     pub dc: ID2D1DeviceContext,
     pub dcomp: IDCompositionDesktopDevice,
     dwrite: IDWriteFactory,
-    inter: Option<IDWriteFontCollection>,
-    inter_loader: Option<windows::Win32::Graphics::DirectWrite::IDWriteInMemoryFontFileLoader>,
+    /// Lazily loaded only when `Font::Inter` is first drawn (the annotation editor); skipped by settings/toasts/widget.
+    inter: RefCell<
+        Option<Option<(IDWriteFontCollection, windows::Win32::Graphics::DirectWrite::IDWriteInMemoryFontFileLoader)>>,
+    >,
     icons: RefCell<HashMap<usize, Option<ID2D1PathGeometry>>>,
     formats: RefCell<HashMap<FormatKey, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>>,
 }
@@ -139,7 +141,7 @@ fn inter_collection(
 
 impl Drop for Gfx {
     fn drop(&mut self) {
-        if let Some(loader) = self.inter_loader.take() {
+        if let Some(Some((_, loader))) = self.inter.get_mut().take() {
             // SAFETY: registered on this factory in `inter_collection`.
             let _ = unsafe { self.dwrite.UnregisterFontFileLoader(&loader) };
         }
@@ -238,15 +240,10 @@ impl Gfx {
         }
     }
 
-    /// [`release`](Self::release), and the system's memory of the process too. For a process that waits.
+    /// [`release`](Self::release) for a helper process that waits (keeps CPU code pages hot to avoid page-fault spikes
+    /// on the next notification).
     pub fn trim(&self) {
         self.release();
-        // SAFETY: plain calls on this process.
-        unsafe {
-            let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
-                windows::Win32::System::Threading::GetCurrentProcess(),
-            );
-        }
     }
 
     fn alive(&self) -> bool {
@@ -265,13 +262,6 @@ impl Gfx {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             (factory, d2d, dc, dcomp, dwrite)
         };
-        let (inter, inter_loader) = match inter_collection(&dwrite) {
-            Ok((c, l)) => (Some(c), Some(l)),
-            Err(e) => {
-                tracing::warn!("the Inter font is not available: {e}");
-                (None, None)
-            }
-        };
         Ok(Self {
             d3d,
             factory,
@@ -279,8 +269,7 @@ impl Gfx {
             dc,
             dcomp,
             dwrite,
-            inter,
-            inter_loader,
+            inter: RefCell::new(None),
             icons: RefCell::default(),
             formats: RefCell::default(),
         })
@@ -431,9 +420,22 @@ impl Gfx {
         if let Some(cached) = self.formats.borrow().get(&key) {
             return Ok(cached.clone());
         }
-        let (family, collection) = match (font, &self.inter) {
-            (Font::Inter, Some(c)) => (INTER_FAMILY, Some(c)),
-            _ => (UI_FONT, None),
+        let inter_col = if font == Font::Inter {
+            let mut slot = self.inter.borrow_mut();
+            let loaded = slot.get_or_insert_with(|| match inter_collection(&self.dwrite) {
+                Ok(pair) => Some(pair),
+                Err(e) => {
+                    tracing::warn!("the Inter font is not available: {e}");
+                    None
+                }
+            });
+            loaded.as_ref().map(|(c, _)| c.clone())
+        } else {
+            None
+        };
+        let (family, collection) = match inter_col.as_ref() {
+            Some(c) => (INTER_FAMILY, Some(c)),
+            None => (UI_FONT, None),
         };
         // SAFETY: plain creation and configuration calls; the strings outlive the call.
         let fmt = unsafe {

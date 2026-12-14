@@ -393,12 +393,29 @@ fn window_backdrop(image: &Image) -> Option<vixeeny_image::backdrop::Backdrop> {
 /// The desktop's wallpaper as a background; the window itself, blurred, when its picture cannot be read (a format not
 /// read here, a file gone).
 fn wallpaper() -> vixeeny_image::backdrop::Backdrop {
+    use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
     use vixeeny_image::backdrop::{Backdrop, Picture};
+    type Cached = (std::path::PathBuf, Option<(SystemTime, u64)>, Arc<Picture>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     match vixeeny_platform::wallpaper() {
-        vixeeny_platform::Wallpaper::Picture(path) => std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| Picture::read(&bytes))
-            .map_or(Backdrop::Blur, |p| Backdrop::Picture(std::sync::Arc::new(p))),
+        vixeeny_platform::Wallpaper::Picture(path) => {
+            let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+            if let Ok(guard) = CACHE.lock()
+                && let Some((cached_path, cached_stamp, pic)) = guard.as_ref()
+                && *cached_path == path
+                && *cached_stamp == stamp
+            {
+                return Backdrop::Picture(Arc::clone(pic));
+            }
+            let Some(pic) = std::fs::read(&path).ok().and_then(|bytes| Picture::read(&bytes)).map(Arc::new) else {
+                return Backdrop::Blur;
+            };
+            if let Ok(mut guard) = CACHE.lock() {
+                *guard = Some((path, stamp, Arc::clone(&pic)));
+            }
+            Backdrop::Picture(pic)
+        }
         vixeeny_platform::Wallpaper::Colour(c) => Backdrop::Colour(c),
     }
 }
@@ -908,8 +925,8 @@ fn run() -> anyhow::Result<()> {
     if let Err(e) = vixeeny_platform::set_app_id() {
         tracing::warn!("{e}");
     }
-    let mut config = Config::current();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Helper modes that never read `config.toml` skip disk I/O and TOML parsing completely.
     match args.first().map(String::as_str) {
         // The probe child: prints TOML on stdout (see `vixeeny_encode::probe::run_isolated`).
         Some("--probe") => return probe::child(&args[1..]),
@@ -918,33 +935,13 @@ fn run() -> anyhow::Result<()> {
             vixeeny_platform::run_in_background();
             return probe::warm();
         }
-        // The recording widget, a process of its own (see `widget`).
-        Some("--widget") => return widget::run_child(&config, &args[1..]),
-        // The settings window, a process of its own (see `settings`).
-        Some("--settings") => return settings::run_child(config, &args[1..]),
         // A notification card (see `toast`).
         Some("--toast") => return toast::run_child(&args[1..]),
         Some("--toast-host") => return toast::run_host(),
-        // The video editor of the replays (see `cut`).
-        Some("--cut") => return cut::run_child(config, &args[1..]),
-        // A saved picture in the zone editor (see `region`).
-        Some("--edit") => return region::run_edit(config, &args[1..]),
-        // A picture pinned over the windows (see `region`).
-        Some("--pin") => return region::run_pin(&config, &args[1..]),
         // The daily update check, and the installation (see `update`).
         Some("--update") => return update::run_child(&args[1..]),
-        // What changed, at the first start after an update (see `whats_new`).
-        Some("--whats-new") => return whats_new::run_child(&config),
         // The administrator's rights (see `admin`).
         Some("--admin") => return admin::run_child(&args[1..]),
-        Some("--system-info") => {
-            vixeeny_platform::attach_console();
-            // The displays in physical pixels, as the settings window reports them.
-            vixeeny_platform::ensure_dpi_aware();
-            let probe = probe::current(false).ok();
-            print!("{}", sysinfo::format(&sysinfo::collect(&config, probe.as_ref())));
-            return Ok(());
-        }
         // The choices of the installer's page, on a first install.
         Some("--first-install") => return update::first_install(&args[1..]),
         Some("--autostart-refresh") => return update::refresh_autostart(),
@@ -955,6 +952,32 @@ fn run() -> anyhow::Result<()> {
         }
         Some("--print-screen") if args.get(1).is_some_and(|a| a == "give") => return whats_new::give_print_screen(),
         Some("--probe-report") => return probe::report(args.iter().any(|a| a == "--force")),
+        _ => {}
+    }
+    let mut config_read_at =
+        vixeeny_common::paths::config_file().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let mut config = Config::current();
+    match args.first().map(String::as_str) {
+        // The recording widget, a process of its own (see `widget`).
+        Some("--widget") => return widget::run_child(&config, &args[1..]),
+        // The settings window, a process of its own (see `settings`).
+        Some("--settings") => return settings::run_child(config, &args[1..]),
+        // The video editor of the replays (see `cut`).
+        Some("--cut") => return cut::run_child(config, &args[1..]),
+        // A saved picture in the zone editor (see `region`).
+        Some("--edit") => return region::run_edit(config, &args[1..]),
+        // A picture pinned over the windows (see `region`).
+        Some("--pin") => return region::run_pin(&config, &args[1..]),
+        // What changed, at the first start after an update (see `whats_new`).
+        Some("--whats-new") => return whats_new::run_child(&config),
+        Some("--system-info") => {
+            vixeeny_platform::attach_console();
+            // The displays in physical pixels, as the settings window reports them.
+            vixeeny_platform::ensure_dpi_aware();
+            let probe = probe::current(false).ok();
+            print!("{}", sysinfo::format(&sysinfo::collect(&config, probe.as_ref())));
+            return Ok(());
+        }
         _ => {}
     }
     let (first_action, first_frozen) = parse_action()?;
@@ -1044,8 +1067,6 @@ fn run() -> anyhow::Result<()> {
     let mut actions = Actions { config: &mut config, recording: &mut recording, send: &mut send };
     actions.run(first_action, first_frozen)?;
     let mut idle_from = std::time::Instant::now();
-    // When the settings were last read: unknown for those read as the process started, so the next action reads them.
-    let mut config_read_at = None;
     loop {
         // While recording, or while the replay runs with a game, the app stays: it sleeps until it is told something
         // (the daemon, the recording, Windows). Otherwise it ends once idle for a while; the daemon, which watches for

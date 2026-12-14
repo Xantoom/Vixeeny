@@ -167,6 +167,7 @@ enum Mail {
     Probe(Option<ProbeResult>),
     Audio(AudioDevices),
     Machine(Machine),
+    Admin(Admin),
     Look(Look),
     Changed(Box<Config>),
     SectionSelected(Section),
@@ -205,6 +206,10 @@ impl PanelHandle {
 
     pub fn set_look(&self, look: Look) {
         self.tx.send(Mail::Look(look));
+    }
+
+    pub fn set_admin(&self, admin: Admin) {
+        self.tx.send(Mail::Admin(admin));
     }
 
     pub fn close(&self) {
@@ -1519,6 +1524,10 @@ impl SettingsPanel {
                 }
                 Mail::Machine(machine) => {
                     s.env.machine = machine;
+                    s.rebuild_rows(false);
+                }
+                Mail::Admin(admin) => {
+                    s.env.admin = admin;
                     s.rebuild_rows(false);
                 }
                 Mail::Look(look) => {

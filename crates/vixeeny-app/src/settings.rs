@@ -479,11 +479,17 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         hdr: vixeeny_platform::hdr_active(),
         max_refresh: vixeeny_platform::max_refresh_hz(),
     });
-    panel.set_admin(admin_state());
     panel.set_print_screen_kept(vixeeny_platform::print_screen_opens_snipping_tool());
     panel.on_recording(pause_hotkeys);
     start_probe_watch(&panel);
     let handle = panel.handle();
+    // Query Task Scheduler COM off the UI thread so the settings window opens immediately.
+    {
+        let admin_handle = handle.clone();
+        std::thread::spawn(move || {
+            admin_handle.set_admin(admin_state());
+        });
+    }
     panel.on_meter(meter(handle.clone()));
     // The shortcuts the daemon could not register (it registers them again after each change). Windows tells when the
     // settings file or the taken shortcuts change.
