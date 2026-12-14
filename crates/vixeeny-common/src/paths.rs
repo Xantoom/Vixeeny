@@ -96,6 +96,11 @@ pub fn crash_dir() -> Option<PathBuf> {
     log_dir().and_then(|d| d.parent().map(|p| p.join("crashes")))
 }
 
+/// Parent data folder holding both `logs/` and `crashes/`.
+pub fn data_dir() -> Option<PathBuf> {
+    log_dir().and_then(|d| d.parent().map(Path::to_path_buf))
+}
+
 /// Expands the `{pictures}` and `{videos}` placeholders of the `[paths]` settings. Unknown placeholders are left alone;
 /// a leading `~` is not special.
 pub fn expand_user_dir(template: &str) -> Option<PathBuf> {

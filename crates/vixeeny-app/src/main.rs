@@ -72,6 +72,69 @@ pub(crate) fn watch_child(mut child: std::process::Child, name: &'static str) {
     });
 }
 
+/// Watches a spawned UI helper process (`settings`, `cut`, `edit`) and automatically restarts it up to 3 times if it
+/// crashes shortly after startup. After 3 failed restart attempts, shows the native crash dialog with an "Open data
+/// folder" button.
+pub(crate) fn watch_child_with_retry(
+    mut child: std::process::Child,
+    name: &'static str,
+    lang: vixeeny_common::i18n::Lang,
+    respawn: impl Fn() -> std::io::Result<std::process::Child> + Send + 'static,
+) {
+    use vixeeny_common::i18n::{Key, tr};
+    const MAX_RETRIES: u8 = 3;
+    const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+    let _ = std::thread::Builder::new().name(format!("{name}-retry")).stack_size(64 * 1024).spawn(move || {
+        let mut retries = 0u8;
+        let mut started = std::time::Instant::now();
+        loop {
+            let Ok(status) = child.wait() else {
+                return;
+            };
+            let Some(code) = status.code().filter(|c| *c != 0).map(|c| c as u32) else {
+                return;
+            };
+            let crashed = match vixeeny_platform::crash::describe_exit(code) {
+                Some(what) => {
+                    tracing::error!("{name} crashed: exception 0x{code:08x} ({what})");
+                    true
+                }
+                None => {
+                    tracing::warn!("{name} exited with code {code}");
+                    false
+                }
+            };
+            if !crashed {
+                return;
+            }
+            if started.elapsed() >= HEALTHY_AFTER {
+                retries = 0;
+            }
+            if retries < MAX_RETRIES {
+                retries += 1;
+                tracing::info!("{name}: automatic restart attempt {retries}/{MAX_RETRIES}");
+                match respawn() {
+                    Ok(next) => {
+                        child = next;
+                        started = std::time::Instant::now();
+                        continue;
+                    }
+                    Err(e) => tracing::error!("{name}: restart attempt {retries} failed: {e}"),
+                }
+            }
+            let dir = vixeeny_common::paths::data_dir();
+            vixeeny_platform::crash::show_crash_dialog(
+                tr(Key::CrashDialogTitle, lang),
+                tr(Key::CrashDialogBody, lang),
+                tr(Key::CrashDialogOpenData, lang),
+                tr(Key::CrashDialogClose, lang),
+                dir.as_deref(),
+            );
+            return;
+        }
+    });
+}
+
 /// Whether the windows are dark: the setting, or the OS's own for `system`.
 fn dark(config: &Config) -> bool {
     vixeeny_overlay::dark_theme(&config.general.theme, vixeeny_platform::system_prefers_dark())

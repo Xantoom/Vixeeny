@@ -23,13 +23,18 @@ const SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Starts the settings window in its own process (on the updates page with `updates`).
 pub fn spawn(updates: bool) -> anyhow::Result<()> {
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    command.arg("--settings");
-    if updates {
-        command.arg("--updates");
-    }
-    let child = command.spawn().context("cannot start the settings window")?;
-    crate::watch_child(child, "settings");
+    let exe = std::env::current_exe()?;
+    let launch = move || {
+        let mut command = std::process::Command::new(&exe);
+        command.arg("--settings");
+        if updates {
+            command.arg("--updates");
+        }
+        command.spawn()
+    };
+    let child = launch().context("cannot start the settings window")?;
+    let lang = crate::lang(&Config::current().general.language);
+    crate::watch_child_with_retry(child, "settings", lang, launch);
     Ok(())
 }
 

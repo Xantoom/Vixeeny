@@ -444,6 +444,16 @@ vers
     SetNotifyDuration => "Display time", "Durée d'affichage";
     SetNotifyDurationDetail => "How long notifications stay on screen, in seconds",
         "Durée d'affichage des notifications à l'écran, en secondes";
+    CrashDialogTitle => "Vixeeny stopped unexpectedly", "Vixeeny s’est arrêté de manière inattendue";
+    CrashDialogBody =>
+        "Vixeeny crashed 3 times in a row and could not restart.
+
+Please send the contents of the \"logs\" and \"crashes\" folders to Xantoom so the problem can be fixed.",
+        "Vixeeny a planté 3 fois de suite et n’a pas pu redémarrer.
+
+Merci d’envoyer le contenu des dossiers « logs » et « crashes » à Xantoom pour corriger le problème.";
+    CrashDialogOpenData => "Open data folder", "Ouvrir le dossier des données";
+    CrashDialogClose => "Close", "Fermer";
 }
 
 impl Lang {

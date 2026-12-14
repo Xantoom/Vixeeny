@@ -114,6 +114,49 @@ pub fn restart_after_crash() -> Result<(), crate::PlatformError> {
         .map_err(|e| crate::PlatformError::Os(format!("RegisterApplicationRestart: {e}")))
 }
 
+/// Shows a native Windows error dialog (`TaskDialogIndirect`, independent of D3D/Direct2D and `vixeeny-app`) telling
+/// the user that repeated restarts failed, with a button that opens `data_dir` (holding `logs/` and `crashes/`).
+pub fn show_crash_dialog(title: &str, body: &str, open_label: &str, close_label: &str, data_dir: Option<&Path>) {
+    use windows::Win32::UI::Controls::{
+        TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_ERROR_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
+        TaskDialogIndirect,
+    };
+    use windows::core::HSTRING;
+
+    const OPEN_ID: i32 = 1001;
+    const CLOSE_ID: i32 = 2; // IDCANCEL
+
+    let title_w = HSTRING::from(title);
+    let body_w = HSTRING::from(body);
+    let open_w = HSTRING::from(open_label);
+    let close_w = HSTRING::from(close_label);
+
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: OPEN_ID, pszButtonText: PCWSTR(open_w.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: CLOSE_ID, pszButtonText: PCWSTR(close_w.as_ptr()) },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: PCWSTR(title_w.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_ERROR_ICON },
+        pszMainInstruction: PCWSTR(title_w.as_ptr()),
+        pszContent: PCWSTR(body_w.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: OPEN_ID,
+        ..Default::default()
+    };
+    let mut clicked = 0i32;
+    // SAFETY: every pointer in `config` points to a NUL-terminated buffer or array living for the call.
+    if unsafe { TaskDialogIndirect(&raw const config, Some(&raw mut clicked), None, None) }.is_ok()
+        && clicked == OPEN_ID
+        && let Some(dir) = data_dir
+    {
+        let _ = crate::open_path(&dir.display().to_string());
+    }
+}
+
 /// Removes the crashes beyond the newest [`KEEP`] (their note and minidump).
 pub fn prune(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {

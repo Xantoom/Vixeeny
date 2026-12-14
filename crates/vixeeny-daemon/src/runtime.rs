@@ -432,6 +432,21 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
                     self.spawner.show_card("failed-crash", "");
                 }
             }
+            Effect::ShowCrashDialog => {
+                let lang = self.lang;
+                let title = tr(Key::CrashDialogTitle, lang).to_owned();
+                self.tray.notify(&title);
+                #[cfg(not(test))]
+                {
+                    let body = tr(Key::CrashDialogBody, lang).to_owned();
+                    let open = tr(Key::CrashDialogOpenData, lang).to_owned();
+                    let close = tr(Key::CrashDialogClose, lang).to_owned();
+                    std::thread::spawn(move || {
+                        let dir = vixeeny_common::paths::data_dir();
+                        vixeeny_platform::crash::show_crash_dialog(&title, &body, &open, &close, dir.as_deref());
+                    });
+                }
+            }
             Effect::PauseHotkeys(true) => {
                 let _ = self.hotkeys.apply(&[]);
             }
@@ -720,7 +735,7 @@ mod tests {
         let (mut rt, tx, log, _) = runtime(true, Config::default());
         tx.send(Event::Action(ActionId::OpenSettings));
         rt.pump();
-        assert_eq!(*log.lock().unwrap(), vec!["notify Vixeeny s'est arrêté de façon inattendue".to_owned()]);
+        assert_eq!(*log.lock().unwrap(), vec![format!("notify {}", tr(Key::CrashDialogTitle, Lang::Fr))]);
     }
 
     #[derive(Default, Clone)]

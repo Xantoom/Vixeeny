@@ -47,6 +47,8 @@ pub enum Effect {
     SendToApp(DaemonToApp),
     SetRecording(RecState),
     Notify(Key),
+    /// Shown after repeated automatic restart attempts fail: native error dialog with an "Open data folder" button.
+    ShowCrashDialog,
     /// Re-read `config.toml` and apply it (language, autostart…).
     ReloadConfig,
     /// Release (`true`) or register again (`false`) the global shortcuts.
@@ -71,7 +73,14 @@ pub struct Core {
     update_waiting: bool,
     /// The shortcuts are released (a shortcut is being recorded in the settings).
     hotkeys_paused: bool,
+    /// Most recent action dispatched to `vixeeny-app`, replayed on automatic crash recovery.
+    last_action: Option<ActionId>,
+    /// Consecutive unexpected crashes of `vixeeny-app` without a clean exit in between.
+    consecutive_crashes: u8,
 }
+
+/// How many times the daemon automatically restarts a crashing `vixeeny-app` before showing the crash dialog.
+pub const MAX_CRASH_RESTARTS: u8 = 3;
 
 impl Core {
     pub fn new() -> Self {
@@ -135,6 +144,7 @@ impl Core {
     }
 
     fn run(&mut self, action: ActionId, fx: &mut Vec<Effect>) {
+        self.last_action = Some(action);
         if self.connected && self.ready && !self.exit_expected {
             fx.push(Effect::SendToApp(DaemonToApp::RunAction { action, frozen: None }));
         } else if self.current.is_some() && !self.exit_expected {
@@ -183,7 +193,21 @@ impl Core {
         self.queued.clear();
         self.reset_recording(fx);
         if !success && !self.exit_expected {
-            fx.push(Effect::Notify(Key::AppCrashed));
+            self.consecutive_crashes = self.consecutive_crashes.saturating_add(1);
+            if self.consecutive_crashes <= MAX_CRASH_RESTARTS
+                && let Some(action) = self.last_action
+            {
+                // Automatically retry up to 3 times before bothering the user.
+                self.last_id += 1;
+                self.current = Some(self.last_id);
+                self.exit_expected = false;
+                fx.push(Effect::SpawnApp { id: self.last_id, action });
+                return;
+            }
+            self.consecutive_crashes = 0;
+            fx.push(Effect::ShowCrashDialog);
+        } else {
+            self.consecutive_crashes = 0;
         }
         self.exit_expected = false;
     }
@@ -265,9 +289,9 @@ mod tests {
         // An action sent before `Idle` arrived started a recording there: the app says it stays.
         core.handle(Event::App(AppToDaemon::Ready));
         assert_eq!(core.handle(Event::Action(ActionId::RecordToggle)), vec![run(ActionId::RecordToggle)]);
-        // Its exit later is a crash again if it says nothing first.
+        // Its exit later is a crash again if it says nothing first: automatically restarted.
         core.handle(Event::AppDisconnected);
-        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![Effect::Notify(Key::AppCrashed)]);
+        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![spawn(2, ActionId::RecordToggle)]);
     }
 
     #[test]
@@ -280,18 +304,17 @@ mod tests {
     }
 
     #[test]
-    fn crash_without_idle_notifies_exactly_once() {
-        let mut core = ready_app();
-        assert!(core.handle(Event::AppDisconnected).is_empty());
-        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![Effect::Notify(Key::AppCrashed)]);
-    }
-
-    #[test]
-    fn crash_during_startup_notifies_and_a_retry_works() {
+    fn crash_restarts_three_times_then_shows_crash_dialog() {
         let mut core = Core::new();
-        core.handle(Event::Action(ActionId::OpenSettings));
-        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![Effect::Notify(Key::AppCrashed)]);
-        assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(2, ActionId::OpenSettings)]);
+        assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(1, ActionId::OpenSettings)]);
+        // 3 automatic restart attempts.
+        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![spawn(2, ActionId::OpenSettings)]);
+        assert_eq!(core.handle(Event::AppExited { id: 2, success: false }), vec![spawn(3, ActionId::OpenSettings)]);
+        assert_eq!(core.handle(Event::AppExited { id: 3, success: false }), vec![spawn(4, ActionId::OpenSettings)]);
+        // After 3 failed restarts, stop retrying and show the crash dialog with the data folder button.
+        assert_eq!(core.handle(Event::AppExited { id: 4, success: false }), vec![Effect::ShowCrashDialog]);
+        // A later user action starts fresh.
+        assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(5, ActionId::OpenSettings)]);
     }
 
     #[test]
@@ -314,7 +337,7 @@ mod tests {
         );
         assert_eq!(core.handle(Event::AppDisconnected), vec![Effect::SetRecording(RecState::Idle)]);
         assert_eq!(core.recording_state(), RecState::Idle);
-        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![Effect::Notify(Key::AppCrashed)]);
+        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![spawn(2, ActionId::OpenSettings)]);
     }
 
     #[test]
