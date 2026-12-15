@@ -14,7 +14,8 @@ pub fn video_thumbnail(path: &Path, max_side: u32) -> Option<(u32, u32, Vec<u8>)
     let mut input = format::input(path).ok()?;
     let stream = input.streams().best(media::Type::Video)?;
     let index = stream.index();
-    let context = codec::context::Context::from_parameters(stream.parameters()).ok()?;
+    let mut context = codec::context::Context::from_parameters(stream.parameters()).ok()?;
+    context.set_threading(codec::threading::Config { kind: codec::threading::Type::Frame, count: 0 });
     let mut decoder = context.decoder().video().ok()?;
     let mut decoded = frame::Video::empty();
     for (s, packet) in input.packets() {

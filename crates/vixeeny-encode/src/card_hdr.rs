@@ -361,7 +361,8 @@ impl CardHdr {
         Ok(())
     }
 
-    /// The copy of the `rect` part of `texture` the shaders read, and its size.
+    /// The shader view of the `rect` part of `texture`, and its size. Avoids allocating and copying when `texture` is
+    /// already shader-readable and `rect` covers the whole surface.
     fn input(
         &self,
         frames: &mut Frames,
@@ -369,10 +370,18 @@ impl CardHdr {
         rect: RECT,
     ) -> Result<(ID3D11ShaderResourceView, (u32, u32)), D3dError> {
         let size = ((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` is a valid out-pointer.
+        unsafe { texture.GetDesc(&raw mut desc) };
+        let whole = rect.left == 0 && rect.top == 0 && size == (desc.Width, desc.Height);
+        if whole && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
+            let mut view = None;
+            // SAFETY: `texture` belongs to this device and carries `D3D11_BIND_SHADER_RESOURCE`.
+            unsafe { self.device.CreateShaderResourceView(texture, None, Some(&raw mut view)) }
+                .map_err(d3d::call("CreateShaderResourceView"))?;
+            return Ok((view.ok_or(D3dError::Missing("no view"))?, size));
+        }
         if frames.input.as_ref().is_none_or(|(_, _, s)| *s != size) {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: `desc` is a valid out-pointer.
-            unsafe { texture.GetDesc(&raw mut desc) };
             let made = d3d::texture(&self.device, size, desc.Format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, None)?;
             let mut view = None;
             // SAFETY: a shader resource view of a texture of this device.

@@ -391,12 +391,24 @@ pub struct ToneMap {
     /// PQ code (12 bits) → linear light, 1.0 at the clip's SDR white.
     linear: Vec<f32>,
     /// Linear 0..1 (16 bits) → sRGB 8 bits.
-    srgb: Vec<u8>,
+    srgb: &'static [u8; 65536],
     /// The clip's peak, in units of its SDR white.
     display: f32,
     steps: (f32, f32),
     /// The headroom followed (the bits of an `f32`; 0: none yet).
     followed: AtomicU32,
+}
+
+/// Cached linear 0..1 (16 bits) → sRGB 8-bit table: constant across clips.
+fn srgb_lut() -> &'static [u8; 65536] {
+    static LUT: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0u8; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = (colour::srgb_encode(i as f32 / 65535.0) * 255.0).round() as u8;
+        }
+        table.try_into().unwrap_or_else(|_| unreachable!())
+    })
 }
 
 /// The reference white of an HDR clip that does not say its own, nits (BT.2408).
@@ -419,8 +431,7 @@ impl ToneMap {
                 (nits / white) as f32
             })
             .collect();
-        let srgb =
-            (0..=u16::MAX).map(|i| (colour::srgb_encode(f32::from(i) / 65535.0) * 255.0).round() as u8).collect();
+        let srgb = srgb_lut();
         Self {
             linear,
             srgb,

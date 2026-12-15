@@ -11,6 +11,7 @@ use crate::audio::SAMPLE_RATE;
 
 pub struct Denoiser {
     graph: filter::Graph,
+    input: frame::Audio,
     filtered: frame::Audio,
     next_pts: i64,
 }
@@ -32,7 +33,7 @@ impl Denoiser {
             .input("out", 0)?
             .parse(&format!("afftdn=nr={nr}:nf={nf}:tn=1,aformat=sample_fmts=flt:channel_layouts=stereo"))?;
         graph.validate()?;
-        Ok(Self { graph, filtered: frame::Audio::empty(), next_pts: 0 })
+        Ok(Self { graph, input: frame::Audio::empty(), filtered: frame::Audio::empty(), next_pts: 0 })
     }
 
     /// Filters interleaved stereo samples.
@@ -41,15 +42,17 @@ impl Denoiser {
         if frames == 0 {
             return Ok(Vec::new());
         }
-        let mut input = frame::Audio::new(Sample::F32(SampleType::Packed), frames, ChannelLayout::STEREO);
-        input.set_rate(SAMPLE_RATE);
-        input.set_pts(Some(self.next_pts));
+        if self.input.samples() != frames {
+            self.input = frame::Audio::new(Sample::F32(SampleType::Packed), frames, ChannelLayout::STEREO);
+            self.input.set_rate(SAMPLE_RATE);
+        }
+        self.input.set_pts(Some(self.next_pts));
         self.next_pts += frames as i64;
         let bytes = frames * 2 * size_of::<f32>();
         // SAFETY: f32 has no padding and no invalid bit patterns as bytes; the length is exact.
         let src = unsafe { std::slice::from_raw_parts(interleaved.as_ptr().cast::<u8>(), bytes) };
-        input.data_mut(0)[..bytes].copy_from_slice(src);
-        self.graph.get("in").ok_or(Error::FilterNotFound)?.source().add(&input)?;
+        self.input.data_mut(0)[..bytes].copy_from_slice(src);
+        self.graph.get("in").ok_or(Error::FilterNotFound)?.source().add(&self.input)?;
         let mut out = Vec::with_capacity(interleaved.len());
         let mut sink_ctx = self.graph.get("out").ok_or(Error::FilterNotFound)?;
         let mut sink = sink_ctx.sink();

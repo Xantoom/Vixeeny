@@ -286,8 +286,9 @@ impl WhatsNewPanel {
         {
             let mut s = self.state.borrow_mut();
             s.on_toggle = Some(Rc::new(on_toggle));
-            let st = Rc::clone(&self.state);
+            let st = Rc::downgrade(&self.state);
             s.popup.on_message(move |msg, wparam, lparam| {
+                let st = st.upgrade()?;
                 let Ok(mut s) = st.try_borrow_mut() else {
                     return None;
                 };

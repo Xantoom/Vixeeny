@@ -70,11 +70,12 @@ impl HdrFrame {
     /// Writes rows of RGBA half floats (`stride` bytes apart) of `size` with their top-left corner at `(x, y)`, their
     /// light (not their alpha) multiplied by `gain`. They must fit in the frame.
     pub fn put_halves(&mut self, x: u32, y: u32, size: (u32, u32), stride: usize, data: &[u8], gain: f32) {
+        let half = vixeeny_common::half::to_f32_lut();
         let n = size.0 as usize * 4;
         self.rows_at(x, y, size).zip(data.par_chunks(stride)).for_each(|(out, row)| {
             let pixels = out.as_chunks_mut::<4>().0.iter_mut().zip(row[..n * 2].as_chunks::<8>().0);
             for (o, px) in pixels {
-                let c = |i: usize| vixeeny_common::half::to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]));
+                let c = |i: usize| half[usize::from(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]))];
                 *o = [c(0) * gain, c(1) * gain, c(2) * gain, c(3)];
             }
         });
@@ -110,14 +111,10 @@ impl HdrFrame {
             return Err(CaptureError::InvalidRegion);
         }
         let (x, w) = (rect.x as usize * 4, rect.width as usize * 4);
-        let rgba = self
-            .rgba
-            .chunks_exact(self.width as usize * 4)
-            .skip(rect.y as usize)
-            .take(rect.height as usize)
-            .flat_map(|row| &row[x..x + w])
-            .copied()
-            .collect();
+        let mut rgba = Vec::with_capacity(w * rect.height as usize);
+        for row in self.rgba.chunks_exact(self.width as usize * 4).skip(rect.y as usize).take(rect.height as usize) {
+            rgba.extend_from_slice(&row[x..x + w]);
+        }
         Ok(Self { width: rect.width, height: rect.height, rgba })
     }
 

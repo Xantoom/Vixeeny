@@ -427,10 +427,11 @@ pub(crate) struct RawFrame {
 pub(crate) fn halves_to_f32(data: &[u8], stride: usize, width: usize, height: usize) -> Vec<f32> {
     use rayon::prelude::*;
 
+    let half = vixeeny_common::half::to_f32_lut();
     let mut out = vec![0.0; width * height * 4];
     out.par_chunks_mut(width * 4).zip(data.par_chunks(stride)).for_each(|(out, row)| {
         for (o, h) in out.iter_mut().zip(row[..width * 8].as_chunks::<2>().0) {
-            *o = vixeeny_common::half::to_f32(u16::from_le_bytes(*h));
+            *o = half[usize::from(u16::from_le_bytes(*h))];
         }
     });
     out

@@ -18,24 +18,40 @@ pub fn shrinks(width: u32, height: u32, percent: u8) -> bool {
     percent < 100 && scaled_size(width, height, percent) != (width, height)
 }
 
-/// One output pixel's sources along an axis: the first source index and the weight of each one from there (they add up
-/// to 1).
-struct Taps {
+/// One output pixel's sources along an axis: the first source index and the slice into the flat weight buffer.
+struct Tap {
     start: usize,
+    offset: usize,
+    len: usize,
+}
+
+/// Flat tap table for one axis: two allocations instead of one `Vec` per output pixel.
+struct TapTable {
+    taps: Vec<Tap>,
     weights: Vec<f32>,
 }
 
-fn taps(source: u32, target: u32) -> Vec<Taps> {
-    let step = f64::from(source) / f64::from(target);
-    (0..target)
-        .map(|i| {
+impl TapTable {
+    fn new(source: u32, target: u32) -> Self {
+        let step = f64::from(source) / f64::from(target);
+        let mut taps = Vec::with_capacity(target as usize);
+        let mut weights = Vec::with_capacity((source as usize).saturating_add(target as usize * 2));
+        for i in 0..target {
             let (from, to) = (f64::from(i) * step, (f64::from(i) + 1.0) * step);
             let start = from.floor() as usize;
             let end = (to.ceil() as usize).min(source as usize);
-            let weights = (start..end).map(|j| ((to.min(j as f64 + 1.0) - from.max(j as f64)) / step) as f32).collect();
-            Taps { start, weights }
-        })
-        .collect()
+            let offset = weights.len();
+            for j in start..end {
+                weights.push(((to.min(j as f64 + 1.0) - from.max(j as f64)) / step) as f32);
+            }
+            taps.push(Tap { start, offset, len: end - start });
+        }
+        Self { taps, weights }
+    }
+
+    fn weights(&self, tap: &Tap) -> &[f32] {
+        &self.weights[tap.offset..tap.offset + tap.len]
+    }
 }
 
 /// Area-averages `rows` rows of `width` pixels (`channels` values each, row `y` read by `row`) down to `out_w` ×
@@ -49,23 +65,23 @@ fn area<'a, T: Sync + Send + Copy + Default + 'a>(
     load: impl Fn(T) -> f32 + Sync,
     store: impl Fn(f32) -> T + Sync,
 ) -> Vec<T> {
-    let (across, down) = (taps(width, out_w), taps(height, out_h));
+    let (across, down) = (TapTable::new(width, out_w), TapTable::new(height, out_h));
     let out_row = out_w as usize * channels;
     let mut out = vec![T::default(); out_row * out_h as usize];
-    out.par_chunks_mut(out_row).zip(down.par_iter()).for_each_init(
+    out.par_chunks_mut(out_row).zip(down.taps.par_iter()).for_each_init(
         || vec![0.0f32; width as usize * channels],
         |line, (dst, tap)| {
             // The source rows of this output row, blended into one.
             line.fill(0.0);
-            for (k, w) in tap.weights.iter().enumerate() {
+            for (k, w) in down.weights(tap).iter().enumerate() {
                 for (acc, v) in line.iter_mut().zip(row(tap.start + k)) {
                     *acc += load(*v) * w;
                 }
             }
-            for (pixel, tap) in dst.chunks_exact_mut(channels).zip(&across) {
+            for (pixel, tap) in dst.chunks_exact_mut(channels).zip(&across.taps) {
+                let ws = across.weights(tap);
                 for (c, out) in pixel.iter_mut().enumerate() {
-                    let sum: f32 =
-                        tap.weights.iter().enumerate().map(|(k, w)| line[(tap.start + k) * channels + c] * w).sum();
+                    let sum: f32 = ws.iter().enumerate().map(|(k, w)| line[(tap.start + k) * channels + c] * w).sum();
                     *out = store(sum);
                 }
             }

@@ -1707,7 +1707,7 @@ impl SettingsPanel {
     pub fn run(&self) -> Result<()> {
         {
             let mut s = self.inner.borrow_mut();
-            let st = Rc::clone(&self.inner);
+            let st = Rc::downgrade(&self.inner);
             let hwnd = s.popup.hwnd;
             s.popup.on_message(move |msg, wparam, lparam| {
                 if msg == WM_NCACTIVATE {
@@ -1741,6 +1741,7 @@ impl SettingsPanel {
                     }
                     return Some(LRESULT(0));
                 }
+                let st = st.upgrade()?;
                 let Ok(mut s) = st.try_borrow_mut() else {
                     return None;
                 };

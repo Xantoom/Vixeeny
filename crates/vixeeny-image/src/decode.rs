@@ -189,7 +189,7 @@ fn decode_avif(bytes: &[u8]) -> Result<Decoded, ImageError> {
 /// Profile → sRGB, then alpha flattened on white, then BGRA.
 pub(crate) fn finish(width: u32, height: u32, mut rgba: Vec<u8>, profile: Option<&[u8]>) -> Decoded {
     if let Some(profile) = profile {
-        convert_to_srgb(&mut rgba, profile);
+        rgba = convert_to_srgb(rgba, profile);
     }
     for px in rgba.as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
@@ -205,12 +205,12 @@ pub(crate) fn finish(width: u32, height: u32, mut rgba: Vec<u8>, profile: Option
 }
 
 /// Leaves the pixels alone when the profile is unusable (a wrong profile must not lose the file).
-fn convert_to_srgb(rgba: &mut [u8], profile: &[u8]) {
+fn convert_to_srgb(rgba: Vec<u8>, profile: &[u8]) -> Vec<u8> {
     if icc::srgb().is_ok_and(|s| s == profile) {
-        return;
+        return rgba;
     }
     let Ok(source) = ColorProfile::new_from_slice(profile) else {
-        return;
+        return rgba;
     };
     let Ok(transform) = source.create_transform_8bit(
         Layout::Rgba,
@@ -218,15 +218,16 @@ fn convert_to_srgb(rgba: &mut [u8], profile: &[u8]) {
         Layout::Rgba,
         TransformOptions::default(),
     ) else {
-        return;
+        return rgba;
     };
     let mut out = vec![0u8; rgba.len()];
-    if transform.transform(rgba, &mut out).is_ok() {
+    if transform.transform(&rgba, &mut out).is_ok() {
         // The transform does not carry alpha reliably across versions: keep the source's.
         let pixels = out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0);
         for (dst, src) in pixels {
             dst[3] = src[3];
         }
-        rgba.copy_from_slice(&out);
+        return out;
     }
+    rgba
 }

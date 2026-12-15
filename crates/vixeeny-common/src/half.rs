@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! IEEE 754 half-precision floats, as stored by Windows for HDR screens (scRGB).
 
+use std::sync::OnceLock;
+
 /// Half → single precision (exact: every half is a float).
 pub fn to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
@@ -15,6 +17,18 @@ pub fn to_f32(h: u16) -> f32 {
         0x1f => f32::from_bits(sign | 0x7f80_0000 | (mant << 13)),
         _ => f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13)),
     }
+}
+
+/// Cached 65 536-entry half → `f32` table: one lookup per channel instead of a bit shuffle.
+pub fn to_f32_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0.0_f32; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = to_f32(i as u16);
+        }
+        table.try_into().unwrap_or_else(|_| unreachable!())
+    })
 }
 
 /// Single → half precision, rounded to nearest; too large becomes infinite.

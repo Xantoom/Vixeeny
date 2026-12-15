@@ -4,7 +4,6 @@
 //! path; the GPU path does the same with a shader.
 
 use std::ffi::{c_int, c_uint};
-use std::sync::OnceLock;
 
 use ffmpeg_next::ffi;
 
@@ -19,9 +18,7 @@ pub fn scrgb_half_to_pq(src: &[u8], width: u32, height: u32, stride: usize, out:
     if w == 0 || h == 0 || stride < w * 8 || src.len() < stride * h.saturating_sub(1) + w * 8 {
         return None;
     }
-    // Half → f32 table: one lookup per channel instead of a bit shuffle.
-    static HALF: OnceLock<Vec<f32>> = OnceLock::new();
-    let half = HALF.get_or_init(|| (0..=u16::MAX).map(vixeeny_common::half::to_f32).collect());
+    let half = vixeeny_common::half::to_f32_lut();
     // One row per task, over every core: a 4K frame is 25 million samples.
     out.resize(w * h * 6, 0);
     out.par_chunks_mut(w * 6).zip(src.par_chunks(stride)).for_each(|(out, row)| {

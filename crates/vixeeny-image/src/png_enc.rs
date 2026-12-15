@@ -25,9 +25,15 @@ pub(crate) fn encode(image: &Bgra<'_>, settings: &PngSettings) -> Result<Vec<u8>
 /// 16-bit RGB PNG, BT.2020 / PQ, described by a `cICP` chunk, its light by `cLLI` and the screen it was seen on by
 /// `mDCV` (PNG third edition).
 pub(crate) fn encode_hdr(image: &Hdr<'_>, settings: &PngSettings) -> Result<Vec<u8>, ImageError> {
-    let samples = image.to_pq_bytes(u16::to_be_bytes);
-    let n = image.width as usize * 6;
-    let row = |y: usize, out: &mut [u8]| out.copy_from_slice(&samples[y * n..(y + 1) * n]);
+    let w = image.width as usize;
+    let rgba = image.rgba;
+    let row = |y: usize, out: &mut [u8]| {
+        let src = &rgba[y * w * 4..(y + 1) * w * 4];
+        for (o, px) in out.as_chunks_mut::<6>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            let [r, g, b] = vixeeny_common::colour::scrgb_to_pq([px[0], px[1], px[2]]).map(u16::to_be_bytes);
+            *o = [r[0], r[1], g[0], g[1], b[0], b[1]];
+        }
+    };
     let light = image.light();
     write(image.width, image.height, 6, &row, settings, Some(light))
 }

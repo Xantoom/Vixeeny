@@ -89,20 +89,26 @@ pub struct Stitched {
     pub truncated: bool,
 }
 
-/// A row of the long image.
-struct Row {
-    pixels: Box<[u8]>,
-    layer: Option<Box<[u8]>>,
+/// Per-row metadata stored alongside the contiguous pixel slabs.
+struct RowMeta {
     sig: Sig,
     /// How far from the middle of its frame it was seen (0 = the middle).
     view: u32,
 }
 
-/// The rows by position: `below[p]` for `p >= 0`, `above[-1 - p]` for `p < 0`.
+/// Contiguous row storage by position: `below[p]` for `p >= 0`, `above[-1 - p]` for `p < 0`. Storing pixels in flat
+/// slabs avoids per-row heap allocations and lets downward-only captures move `below_pixels` directly on `finish()`
+/// without doubling peak RAM.
 #[derive(Default)]
 struct Canvas {
-    above: Vec<Row>,
-    below: Vec<Row>,
+    above: Vec<RowMeta>,
+    below: Vec<RowMeta>,
+    above_pixels: Vec<u8>,
+    below_pixels: Vec<u8>,
+    above_layer: Vec<u8>,
+    below_layer: Vec<u8>,
+    row_bytes: usize,
+    layer_row_bytes: usize,
 }
 
 impl Canvas {
@@ -118,21 +124,89 @@ impl Canvas {
         self.above.len() + self.below.len()
     }
 
-    fn get(&self, p: isize) -> Option<&Row> {
+    fn meta(&self, p: isize) -> Option<&RowMeta> {
         if p >= 0 { self.below.get(p as usize) } else { self.above.get((-1 - p) as usize) }
     }
 
-    fn get_mut(&mut self, p: isize) -> Option<&mut Row> {
-        if p >= 0 { self.below.get_mut(p as usize) } else { self.above.get_mut((-1 - p) as usize) }
+    fn pixels(&self, p: isize) -> &[u8] {
+        let rb = self.row_bytes;
+        if p >= 0 {
+            let i = p as usize;
+            self.below_pixels.get(i * rb..(i + 1) * rb).unwrap_or(&[])
+        } else {
+            let i = (-1 - p) as usize;
+            self.above_pixels.get(i * rb..(i + 1) * rb).unwrap_or(&[])
+        }
+    }
+
+    fn push_below(&mut self, pixels: &[u8], layer: Option<&[u8]>, meta: RowMeta) {
+        self.below_pixels.extend_from_slice(pixels);
+        if let Some(l) = layer {
+            if self.layer_row_bytes == 0 {
+                self.layer_row_bytes = l.len();
+            }
+            if l.len() == self.layer_row_bytes {
+                self.below_layer.extend_from_slice(l);
+            }
+        }
+        self.below.push(meta);
+    }
+
+    fn push_above(&mut self, pixels: &[u8], layer: Option<&[u8]>, meta: RowMeta) {
+        self.above_pixels.extend_from_slice(pixels);
+        if let Some(l) = layer {
+            if self.layer_row_bytes == 0 {
+                self.layer_row_bytes = l.len();
+            }
+            if l.len() == self.layer_row_bytes {
+                self.above_layer.extend_from_slice(l);
+            }
+        }
+        self.above.push(meta);
+    }
+
+    fn overwrite(&mut self, p: isize, pixels: &[u8], layer: Option<&[u8]>, meta: RowMeta) {
+        let rb = self.row_bytes;
+        let lb = self.layer_row_bytes;
+        if p >= 0 {
+            let i = p as usize;
+            if let Some(dst) = self.below_pixels.get_mut(i * rb..(i + 1) * rb) {
+                dst.copy_from_slice(pixels);
+            }
+            if lb > 0
+                && let Some(l) = layer
+                && l.len() == lb
+                && let Some(dst) = self.below_layer.get_mut(i * lb..(i + 1) * lb)
+            {
+                dst.copy_from_slice(l);
+            }
+            if let Some(m) = self.below.get_mut(i) {
+                *m = meta;
+            }
+        } else {
+            let i = (-1 - p) as usize;
+            if let Some(dst) = self.above_pixels.get_mut(i * rb..(i + 1) * rb) {
+                dst.copy_from_slice(pixels);
+            }
+            if lb > 0
+                && let Some(l) = layer
+                && l.len() == lb
+                && let Some(dst) = self.above_layer.get_mut(i * lb..(i + 1) * lb)
+            {
+                dst.copy_from_slice(l);
+            }
+            if let Some(m) = self.above.get_mut(i) {
+                *m = meta;
+            }
+        }
     }
 }
 
 /// What is known of a frame to place it.
 struct Seen {
     sigs: Vec<Sig>,
-    /// Per row, the bands that changed since the previous frame (1) and those that did not (0): what stays put on the
-    /// screen while the content moves says nothing of the move.
-    moving: Vec<Sig>,
+    /// Per row, a bitmask of the bands (`0..BANDS`, `BANDS <= 32`) that changed since the previous frame.
+    moving: Vec<u32>,
     /// The rows with a band that changed, at most [`SAMPLED_ROWS`], evenly spread.
     sampled: Vec<usize>,
 }
@@ -193,11 +267,13 @@ impl Stitcher {
         let sigs = signatures(frame);
         if self.size.is_none() {
             self.size = Some(got);
+            self.canvas.row_bytes = frame.width as usize * 4;
             let kept = (frame.height as usize).min(self.config.max_height as usize);
             self.truncated = kept < frame.height as usize;
-            for i in 0..kept {
-                let row = self.row(frame, layer, &sigs, i);
-                self.canvas.below.push(row);
+            let n = frame.height as usize;
+            for (i, &sig) in sigs.iter().enumerate().take(kept) {
+                let row_layer = layer.filter(|_| self.layered).map(|l| layer_row(l, n, i));
+                self.canvas.push_below(frame.row(i), row_layer, RowMeta { sig, view: view(i, n) });
             }
             self.prev = sigs;
             return Ok(Push::First);
@@ -218,28 +294,25 @@ impl Stitcher {
         Ok(self.lend(frame, layer, &seen.sigs, pos))
     }
 
-    fn row(&self, frame: &Frame, layer: Option<&[u8]>, sigs: &[Sig], i: usize) -> Row {
-        let n = frame.height as usize;
-        Row {
-            pixels: frame.row(i).into(),
-            layer: layer.filter(|_| self.layered).map(|l| layer_row(l, n, i).into()),
-            sig: sigs[i],
-            view: view(i, n),
-        }
-    }
-
     /// The bands that moved, and the rows to compare.
     fn seen(&self, sigs: Vec<Sig>) -> Seen {
-        let moving: Vec<Sig> = sigs
+        let moving: Vec<u32> = sigs
             .iter()
             .zip(&self.prev)
-            .map(|(a, b)| std::array::from_fn(|k| u16::from(a[k].abs_diff(b[k]) > STILL)))
+            .map(|(a, b)| {
+                let mut mask = 0u32;
+                for k in 0..BANDS {
+                    if a[k].abs_diff(b[k]) > STILL {
+                        mask |= 1 << k;
+                    }
+                }
+                mask
+            })
             .collect();
-        let mut rows: Vec<usize> =
-            (0..sigs.len()).filter(|&i| moving[i].iter().any(|m| *m != 0) && detailed(&sigs, i)).collect();
+        let mut rows: Vec<usize> = (0..sigs.len()).filter(|&i| moving[i] != 0 && detailed(&sigs, i)).collect();
         // Only a narrow column moved (a scroll bar's thumb, a blinking caret): it says nothing of how the content
         // moved.
-        let bands = (0..BANDS).filter(|&k| rows.iter().any(|&i| moving[i][k] != 0)).count();
+        let bands = rows.iter().fold(0u32, |acc, &i| acc | moving[i]).count_ones() as usize;
         let used = self.size.map_or(BANDS, |(w, _)| BANDS.min(w as usize));
         // A few rows changed (grain, a small animation): not a scroll.
         if bands < MOVING_BANDS.min(used) || rows.len() < MOVED_ROWS.min(sigs.len() / 4) {
@@ -251,9 +324,10 @@ impl Stitcher {
     /// The whole frame, every band of every row: when what moved cannot be found, the frame came out of a stretch with
     /// nothing in it (blank space), and is placed by all it shows.
     fn whole(seen: &Seen) -> Seen {
+        let all_bands = if BANDS >= 32 { u32::MAX } else { (1u32 << BANDS) - 1 };
         Seen {
             sigs: seen.sigs.clone(),
-            moving: vec![[1; BANDS]; seen.sigs.len()],
+            moving: vec![all_bands; seen.sigs.len()],
             sampled: spread((0..seen.sigs.len()).collect()),
         }
     }
@@ -340,14 +414,14 @@ impl Stitcher {
     fn score(&self, seen: &Seen, pos: isize) -> Option<Score> {
         let mut score = Score::default();
         for &i in &seen.sampled {
-            let Some(row) = self.canvas.get(pos + i as isize) else {
+            let Some(row) = self.canvas.meta(pos + i as isize) else {
                 continue;
             };
-            let (a, b, m) = (&row.sig, &seen.sigs[i], &seen.moving[i]);
+            let (a, b, mask) = (&row.sig, &seen.sigs[i], seen.moving[i]);
             let (mut sum, mut bands, mut agree) = (0u32, 0u32, 0u32);
             for k in 0..BANDS {
+                let m = (mask >> k) & 1;
                 let d = u32::from(a[k].abs_diff(b[k]));
-                let m = u32::from(m[k]);
                 sum += d.min(ROW_CAP) * m;
                 bands += m;
                 agree += u32::from(d <= BAND_SAME) * m;
@@ -371,8 +445,8 @@ impl Stitcher {
             if p >= self.canvas.hi() {
                 wanted += 1;
                 if self.canvas.len() < max {
-                    let row = self.row(frame, layer, sigs, i);
-                    self.canvas.below.push(row);
+                    let row_layer = layer.filter(|_| self.layered).map(|l| layer_row(l, n, i));
+                    self.canvas.push_below(frame.row(i), row_layer, RowMeta { sig: sigs[i], view: view(i, n) });
                     down += 1;
                 }
             } else if p >= self.canvas.lo() {
@@ -384,8 +458,8 @@ impl Stitcher {
             if p < self.canvas.lo() {
                 wanted += 1;
                 if self.canvas.len() < max {
-                    let row = self.row(frame, layer, sigs, i);
-                    self.canvas.above.push(row);
+                    let row_layer = layer.filter(|_| self.layered).map(|l| layer_row(l, n, i));
+                    self.canvas.push_above(frame.row(i), row_layer, RowMeta { sig: sigs[i], view: view(i, n) });
                     up += 1;
                 }
             }
@@ -406,20 +480,14 @@ impl Stitcher {
     fn improve(&mut self, frame: &Frame, layer: Option<&[u8]>, sigs: &[Sig], i: usize, p: isize) {
         let n = frame.height as usize;
         let seen = view(i, n);
-        let layered = self.layered;
-        let Some(row) = self.canvas.get_mut(p) else {
+        let Some(row) = self.canvas.meta(p) else {
             return;
         };
         if seen * 2 > n as u32 && seen >= row.view {
             return;
         }
-        row.pixels.copy_from_slice(frame.row(i));
-        match (row.layer.as_mut(), layer.filter(|_| layered).map(|l| layer_row(l, n, i))) {
-            (Some(kept), Some(new)) if kept.len() == new.len() => kept.copy_from_slice(new),
-            (_, new) => row.layer = new.map(Into::into),
-        }
-        row.sig = sigs[i];
-        row.view = seen;
+        let row_layer = layer.filter(|_| self.layered).map(|l| layer_row(l, n, i));
+        self.canvas.overwrite(p, frame.row(i), row_layer, RowMeta { sig: sigs[i], view: seen });
     }
 
     /// The image so far, for the live preview (downscaled to fit). Only the rows shown are read.
@@ -430,38 +498,47 @@ impl Stitcher {
             return None;
         }
         let lo = self.canvas.lo();
-        Some(crate::frame::sampled_rows(
-            width,
-            height,
-            |y| self.canvas.get(lo + y as isize).map_or(&[], |r| &*r.pixels),
-            max_width,
-            max_height,
-        ))
+        Some(crate::frame::sampled_rows(width, height, |y| self.canvas.pixels(lo + y as isize), max_width, max_height))
     }
 
     /// The final image. `None` when no frame was pushed.
     pub fn finish(self) -> Option<Stitched> {
         let (width, _) = self.size?;
         let height = self.canvas.len();
-        let mut data = Vec::with_capacity(height * width as usize * 4);
-        let row_layer_len = self
-            .canvas
-            .above
-            .first()
-            .or_else(|| self.canvas.below.first())
-            .and_then(|r| r.layer.as_ref())
-            .map_or(0, |b| b.len());
-        let mut layer = self.layered.then(|| Vec::with_capacity(height * row_layer_len));
-        let Canvas { above, below } = self.canvas;
-        // Each row goes once copied: the rows and the image are never both whole in memory.
-        for row in above.into_iter().rev().chain(below) {
-            data.extend_from_slice(&row.pixels);
-            match (&mut layer, &row.layer) {
-                (Some(bytes), Some(part)) => bytes.extend_from_slice(part),
-                (Some(_), None) => layer = None,
-                (None, _) => {}
+        let Canvas {
+            above,
+            below: _,
+            above_pixels,
+            below_pixels,
+            above_layer,
+            below_layer,
+            row_bytes,
+            layer_row_bytes,
+        } = self.canvas;
+        let data = if above.is_empty() {
+            below_pixels
+        } else {
+            let mut out = Vec::with_capacity(height * row_bytes);
+            for row in above_pixels.chunks_exact(row_bytes).rev() {
+                out.extend_from_slice(row);
             }
-        }
+            out.extend_from_slice(&below_pixels);
+            out
+        };
+        let layer = if !self.layered || layer_row_bytes == 0 {
+            None
+        } else if above.is_empty() {
+            (below_layer.len() == height * layer_row_bytes).then_some(below_layer)
+        } else if above_layer.len() + below_layer.len() == height * layer_row_bytes {
+            let mut out = Vec::with_capacity(height * layer_row_bytes);
+            for row in above_layer.chunks_exact(layer_row_bytes).rev() {
+                out.extend_from_slice(row);
+            }
+            out.extend_from_slice(&below_layer);
+            Some(out)
+        } else {
+            None
+        };
         let frame = Frame::new(width, height as u32, data)?;
         Some(Stitched { frame, layer, truncated: self.truncated })
     }

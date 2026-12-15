@@ -767,15 +767,24 @@ fn capture_loop(stream: &Stream, kind: &SourceKind, sink: &mut dyn AudioSink, st
 }
 
 pub(crate) fn qpc_ns() -> i64 {
+    use std::sync::OnceLock;
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    let (mut now, mut freq) = (0_i64, 0_i64);
-    // SAFETY: valid out-pointers; QPC never fails on Windows XP and later.
-    unsafe {
-        let _ = QueryPerformanceCounter(&raw mut now);
-        let _ = QueryPerformanceFrequency(&raw mut freq);
-    }
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    let freq = *FREQ.get_or_init(|| {
+        let mut f = 0_i64;
+        // SAFETY: valid out-pointer; QPC frequency is fixed at boot on Windows XP and later.
+        unsafe {
+            let _ = QueryPerformanceFrequency(&raw mut f);
+        }
+        f
+    });
     if freq <= 0 {
         return 0;
+    }
+    let mut now = 0_i64;
+    // SAFETY: valid out-pointer; QPC never fails on Windows XP and later.
+    unsafe {
+        let _ = QueryPerformanceCounter(&raw mut now);
     }
     (i128::from(now) * 1_000_000_000 / i128::from(freq)) as i64
 }
