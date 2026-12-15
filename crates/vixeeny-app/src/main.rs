@@ -591,20 +591,23 @@ fn overlay(config: &Config, recording: &Recording) -> Option<ActionId> {
     outcome.action
 }
 
-/// How long a closed/crashed game's replay buffer is kept on disk (zero RAM) while waiting for the same game to reopen.
+/// How long a closed or crashed game's replay buffer is kept on disk (zero RAM), for the replay save shortcut.
 const PARK_DURATION: Duration = Duration::from_secs(5 * 60);
 
-/// A replay buffer spilled to disk when its game closed or crashed, kept for up to [`PARK_DURATION`] in case the same
-/// game reopens (deleted immediately if a different game launches or the deadline expires).
+/// A replay buffer spilled to disk when its game closed or crashed: the replay save shortcut saves it for up to
+/// [`PARK_DURATION`] (deleted at once when another game starts, or when the time is over).
 struct ParkedReplay {
     exe: String,
-    path: std::path::PathBuf,
+    /// `None` once handed to a save.
+    file: Option<std::sync::Arc<record::Parked>>,
     expires_at: std::time::Instant,
 }
 
 impl Drop for ParkedReplay {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(file) = &self.file {
+            file.discard();
+        }
     }
 }
 
@@ -698,11 +701,11 @@ impl Recording {
                         "webm" => "webm",
                         _ => "mp4",
                     };
-                    let park_path = cache.join("parked-replay").join(format!("parked-{pid}.{ext}"));
-                    replay.park_to(park_path.clone());
+                    let file = record::Parked::new(cache.join("parked-replay").join(format!("parked-{pid}.{ext}")));
+                    replay.park_to(std::sync::Arc::clone(&file));
                     self.parked = Some(ParkedReplay {
                         exe,
-                        path: park_path,
+                        file: Some(file),
                         expires_at: std::time::Instant::now() + PARK_DURATION,
                     });
                     tracing::info!("game closed: replay buffer parked on disk for up to 5 minutes");
@@ -898,10 +901,17 @@ impl Recording {
                 return;
             }
             ActionId::ReplaySave | ActionId::ReplayEdit => {
+                let edit = action == ActionId::ReplayEdit;
+                // The buffer of a game that closed: saved as well, once (edited when no buffer runs).
+                let parked = self.parked.as_mut().and_then(|p| p.file.take());
+                if let Some(file) = parked {
+                    record::save_parked(file, config, edit && self.replay.is_none());
+                    self.parked = None;
+                }
                 match &self.replay {
-                    Some(replay) if action == ActionId::ReplayEdit => replay.save_and_edit(),
+                    Some(replay) if edit => replay.save_and_edit(),
                     Some(replay) => replay.save(),
-                    None => tracing::debug!("replay save ignored: the buffer is not running"),
+                    None => tracing::debug!("replay save: no buffer runs"),
                 }
                 return;
             }

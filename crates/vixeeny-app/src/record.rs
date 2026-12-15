@@ -70,9 +70,108 @@ enum Ctl {
     Screen(bool),
     /// Replay only: films the game's new window (its last one closed, or another shows in its place).
     Window(vixeeny_platform::WindowId),
-    /// Replay only: flushes the current ring buffer to a temporary disk file (zero RAM held while waiting for the same
-    /// game to reopen within 5 minutes).
-    Park(PathBuf),
+    /// Replay only: writes the ring buffer to a temporary file and names the replay it would be saved as (zero RAM held
+    /// while it waits for its save, up to 5 minutes).
+    Park(Arc<Parked>),
+}
+
+/// A replay buffer written aside when its game closed: saved as a replay when asked for, deleted else.
+#[derive(Debug)]
+pub struct Parked {
+    /// The temporary file.
+    path: PathBuf,
+    phase: Mutex<ParkPhase>,
+    written: std::sync::Condvar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParkPhase {
+    Writing,
+    /// Written: the replay's name, chosen when its game closed.
+    Written(PathBuf),
+    Failed,
+    /// Nobody wants it any more: deleted, or once written.
+    Gone,
+}
+
+impl PartialEq for Parked {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for Parked {}
+
+impl Parked {
+    pub fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self { path, phase: Mutex::new(ParkPhase::Writing), written: std::sync::Condvar::new() })
+    }
+
+    fn phase(&self) -> std::sync::MutexGuard<'_, ParkPhase> {
+        self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The writing ended: as `name` (the replay it would be saved as), or failed. A file nobody wants any more goes.
+    fn finish(&self, name: Option<PathBuf>) {
+        let mut phase = self.phase();
+        if *phase == ParkPhase::Gone || name.is_none() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        if *phase == ParkPhase::Writing {
+            *phase = name.map_or(ParkPhase::Failed, ParkPhase::Written);
+        }
+        self.written.notify_all();
+    }
+
+    /// Nobody wants it: deleted now, or as soon as it is written.
+    pub fn discard(&self) {
+        let mut phase = self.phase();
+        if *phase != ParkPhase::Writing {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        *phase = ParkPhase::Gone;
+    }
+
+    /// Saves it as the replay it was named for, once written (the wait blocks): the path saved to.
+    fn deliver(&self) -> anyhow::Result<PathBuf> {
+        let mut phase = self.phase();
+        while *phase == ParkPhase::Writing {
+            phase = self.written.wait(phase).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let ParkPhase::Written(name) = std::mem::replace(&mut *phase, ParkPhase::Gone) else {
+            anyhow::bail!("the replay of the closed game could not be kept");
+        };
+        if let Some(parent) = name.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(&self.path, &name).is_err() {
+            // Another volume: copied, then the temporary file goes.
+            let copied = std::fs::copy(&self.path, &name);
+            let _ = std::fs::remove_file(&self.path);
+            copied.with_context(|| format!("writing {}", name.display()))?;
+        }
+        Ok(name)
+    }
+}
+
+/// Saves `parked` as a replay on a thread of its own, once written, then tells it or opens it in the video editor
+/// (`edit`). The app does not end before.
+pub fn save_parked(parked: Arc<Parked>, notice: &Config, edit: bool) {
+    let saving = Saving::start();
+    let told = notice.clone();
+    let spawned = std::thread::Builder::new().name("replay-parked-save".into()).spawn(move || {
+        let saved = parked.deliver();
+        drop(saving);
+        changed();
+        match saved {
+            Ok(path) if edit => crate::cut::open(&path),
+            Ok(path) => crate::toast::notify(&told, &Toast::saved(Saved::Replay, path, 0)),
+            Err(e) => replay_failed(&told, &e),
+        }
+    });
+    if let Err(e) = spawned {
+        replay_failed(notice, &anyhow::anyhow!("{e}"));
+    }
 }
 
 /// Told each time a recording changes state (paused, resumed, ended): the app reports it then, instead of looking.
@@ -182,7 +281,7 @@ struct DrainedCtl {
     toggle_pause: bool,
     screen: Option<bool>,
     window: Option<vixeeny_platform::WindowId>,
-    park: Option<PathBuf>,
+    park: Option<Arc<Parked>>,
 }
 
 fn drain_controls(ctl: &Receiver<Ctl>) -> DrainedCtl {
@@ -192,7 +291,7 @@ fn drain_controls(ctl: &Receiver<Ctl>) -> DrainedCtl {
             Ok(Ctl::Save(edit)) => out.save = Some(out.save.unwrap_or(false) | edit),
             Ok(Ctl::Screen(screen)) => out.screen = Some(screen),
             Ok(Ctl::Window(window)) => out.window = Some(window),
-            Ok(Ctl::Park(path)) => out.park = Some(path),
+            Ok(Ctl::Park(parked)) => out.park = Some(parked),
             Ok(Ctl::TogglePause) => out.toggle_pause = !out.toggle_pause,
             Ok(Ctl::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 out.stop = true;
@@ -260,10 +359,10 @@ impl Handle {
         self.ctl.send(Ctl::Window(window));
     }
 
-    /// Replay only: flushes the current ring buffer to a temporary disk file before stopping (so RAM is freed while
-    /// preserving the pre-close footage for up to 5 minutes).
-    pub fn park_to(&self, path: PathBuf) {
-        self.ctl.send(Ctl::Park(path));
+    /// Replay only: writes the ring buffer to `parked`'s temporary file before stopping (so RAM is freed while the
+    /// footage from before the game closed can still be saved, for up to 5 minutes).
+    pub fn park_to(&self, parked: Arc<Parked>) {
+        self.ctl.send(Ctl::Park(parked));
     }
 
     /// Ends the session on a thread of its own, so the caller goes on at once: the encoder's last frames, a save asked
@@ -1443,22 +1542,33 @@ fn record_loop(
                 save_at = Some((std::time::Instant::now() + after, edit));
             }
         }
-        if let Some(park_path) = drained.park
-            && let Ok(take) = recorder.take_replay()
-        {
-            let saving = Saving::start();
-            let _ = std::thread::Builder::new().name("replay-park".into()).spawn(move || {
-                if let Ok(Ok(take)) = take.recv() {
-                    if let Some(parent) = park_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Err(e) = take.write(&park_path) {
-                        tracing::warn!("cannot park replay to disk: {e:#}");
-                        let _ = std::fs::remove_file(&park_path);
+        if let Some(parked) = drained.park {
+            // Named now, after its game and the time it closed, as a save at that moment would be.
+            let name = save_as.as_ref().and_then(|namer| {
+                let mut namer = namer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                namer().ok()
+            });
+            match (recorder.take_replay(), name) {
+                (Ok(take), Some(name)) => {
+                    let saving = Saving::start();
+                    let spawned = std::thread::Builder::new().name("replay-park".into()).spawn(move || {
+                        let written = take.recv().ok().and_then(Result::ok).is_some_and(|take| {
+                            if let Some(parent) = parked.path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            take.write(&parked.path)
+                                .inspect_err(|e| tracing::warn!("cannot park the replay on the disk: {e:#}"))
+                                .is_ok()
+                        });
+                        parked.finish(written.then_some(name));
+                        drop(saving);
+                    });
+                    if spawned.is_err() {
+                        tracing::warn!("cannot park the replay on the disk");
                     }
                 }
-                drop(saving);
-            });
+                _ => parked.finish(None),
+            }
         }
         if drained.stop {
             // The game closed while a save waited: what there is is saved now.
@@ -1711,6 +1821,63 @@ fn replay_storage(config: &Config, encoder: &Encoder, size: (u32, u32)) -> repla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty folder of its own for test `name`.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vixeeny-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The buffer of a closed game, asked for while it is still written: saved under the name it was given, once
+    /// written.
+    #[test]
+    fn a_parked_replay_is_saved_once_written() {
+        let dir = scratch("parked-saved");
+        let parked = Parked::new(dir.join("parked-1.mp4"));
+        let name = dir.join("Replays").join("Game 2026-12-15.mp4");
+        let writer = {
+            let (parked, name) = (Arc::clone(&parked), name.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::write(&parked.path, b"footage").unwrap();
+                parked.finish(Some(name));
+            })
+        };
+        assert_eq!(parked.deliver().unwrap(), name);
+        writer.join().unwrap();
+        assert_eq!(std::fs::read(&name).unwrap(), b"footage");
+        assert!(!parked.path.exists());
+        // Once.
+        assert!(parked.deliver().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Not wanted any more (another game, the time is over) while it is written: the file goes once it is.
+    #[test]
+    fn a_parked_replay_nobody_wants_leaves_no_file() {
+        let dir = scratch("parked-unwanted");
+        let parked = Parked::new(dir.join("parked-2.mp4"));
+        parked.discard();
+        std::fs::write(&parked.path, b"footage").unwrap();
+        parked.finish(Some(dir.join("never.mp4")));
+        assert!(!parked.path.exists());
+        assert!(parked.deliver().is_err());
+        // Written, then not wanted.
+        let parked = Parked::new(dir.join("parked-3.mp4"));
+        std::fs::write(&parked.path, b"footage").unwrap();
+        parked.finish(Some(dir.join("never.mp4")));
+        parked.discard();
+        assert!(!parked.path.exists());
+        // A writing that failed leaves nothing either.
+        let parked = Parked::new(dir.join("parked-4.mp4"));
+        std::fs::write(&parked.path, b"half").unwrap();
+        parked.finish(None);
+        assert!(!parked.path.exists());
+        assert!(parked.deliver().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A wait of the loop that lasted through a sleep, the first frame after it, then a second of 60 fps: left out at
     /// once, the sleep costs neither repeated frames nor the frames that follow it.
