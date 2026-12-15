@@ -422,8 +422,7 @@ fn open_process_loopback(pid: u32) -> Result<Stream, AudioError> {
             },
         },
     };
-    // A `PROPVARIANT` is cleared when dropped, which frees its blob: this one points at `params`, on the stack, so it
-    // is never dropped.
+    // The blob points at stack-allocated `params`, so it must never be freed by `PropVariantClear`.
     let mut variant = std::mem::ManuallyDrop::new(PROPVARIANT::default());
     // SAFETY: the blob points at `params`, which outlives the activation call.
     unsafe {
