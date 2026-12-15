@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The colours of the native windows: the design tokens of `vixeeny-ui/ui/theme.slint`, for the look the host gives
-//! (light or dark, the system accent).
+//! The colours of the native windows: the design tokens for light, dark and high-contrast themes. (light or dark, the
+//! system accent).
 
 pub use vixeeny_common::look::{Look, dark_theme};
 

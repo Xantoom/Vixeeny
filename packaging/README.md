@@ -36,7 +36,7 @@ secrets `MINISIGN_KEY` (the content of `vixeeny.key`) and `MINISIGN_PASSWORD`.
 | `Vixeeny-<v>-setup.exe` | Installer; its signature is in the notes too (Settings → General downloads it to move an install to Program Files) |
 | `Vixeeny-<v>-windows-x64-portable.zip` | Portable: the programs plus `portable.flag` (settings in `data\`); also what an update downloads |
 | `latest.json` | The version, its notes in English and French, and the files above with their size and signature: what the updater reads first |
-| `Vixeeny-<v>-symbols.zip` | Not for users: the linker's maps of the two programs, which name the addresses of a crash of this version (`cargo xtask symbolize`) |
+| `Vixeeny-<v>-symbols.zip` | Not for users (kept as a workflow artifact, not attached to the GitHub release): the linker's maps of the two programs, which name the addresses of a crash of this version (`cargo xtask symbolize`) |
 
 The notes come from `changelog/<v>/en.md`; the French ones (`fr.md`) are in a comment the page
 does not show (`<!-- notes fr` … `-->`), and so are the minisign signatures

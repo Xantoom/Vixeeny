@@ -1,8 +1,8 @@
 # Vixeeny
 
 Screenshots and screen recording for Windows 10 and 11, in Rust. Two programs: a tray daemon that waits for
-shortcuts and captures, and the app (settings, editor, updates). Read this before changing anything; the details are in
-[CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+shortcuts and captures, and the app (settings, editor, updates). Read this before changing anything; build and
+contribution details are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Commands
 

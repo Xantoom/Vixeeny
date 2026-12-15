@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Every text the user sees, in English and French: the daemon reads this table too, without Slint or gettext.
+//! Every text the user sees, in English and French: plain Rust table with no translation library, shared by the daemon
+//! and the app.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {

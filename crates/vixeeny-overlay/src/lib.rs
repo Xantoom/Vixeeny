@@ -10,7 +10,7 @@ mod drawing;
 mod frame_clock;
 pub mod gfx;
 pub mod icons {
-    //! The icons of `vixeeny-ui/ui/icons.slint`, as SVG path data (20×20).
+    //! The icons of `icons.slint`, as SVG path data (20×20).
     include!(concat!(env!("OUT_DIR"), "/icons.rs"));
 }
 pub mod layout;

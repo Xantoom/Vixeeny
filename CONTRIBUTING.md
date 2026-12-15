@@ -9,7 +9,7 @@ On Windows, with the MSVC toolchain:
 
 ```
 cargo xtask build-native ffmpeg
-cargo fmt --check
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
@@ -41,7 +41,7 @@ release but without link-time optimization: a rebuild takes seconds instead of h
 The programs land in `target\quick`, and they need the FFmpeg DLLs beside them.
 
 The UI tests render every window without a display; set `VIXEENY_SCREENSHOTS=<folder>` to keep
-the images (`cargo test -p vixeeny-ui`).
+the images (`cargo test -p vixeeny-overlay`).
 
 ## Rules the project holds to
 
@@ -61,9 +61,9 @@ the images (`cargo test -p vixeeny-ui`).
 
 Use **Settings → About → Report a problem**: it opens the bug form with the system info and
 selects the report file (logs of the last days) to drop in it. Without the app:
-`vixeeny-app --system-info`. See [docs/BETA.md](docs/BETA.md).
+`vixeeny-app --system-info`.
 
 A crash is written as addresses (`vixeeny-app.exe+0x1a2b3c`): the programs carry no debug
-information. Each release has a `Vixeeny-<version>-symbols.zip`, and
+information. Each release workflow run keeps a `Vixeeny-<version>-symbols.zip` artifact, and
 `cargo xtask symbolize <that archive> <report or crash note>` prints the text with the function
 at each address. Use the archive of the version that crashed.

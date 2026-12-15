@@ -23,8 +23,8 @@ do not use the same placeholders.
 2. Give the `keys!` macro one more `$text:literal` and the `match` of `tr()` one more arm, then
    add the text of the new language to every key: an entry with a text missing does not compile.
 3. Dates and numbers follow the language through the OS; no extra work.
-4. Run `cargo test -p vixeeny-common -p vixeeny-ui` and look at the screenshots
-   (`VIXEENY_SCREENSHOTS=/tmp/shots cargo test -p vixeeny-ui`) — long words can overflow a button.
+4. Run `cargo test -p vixeeny-common -p vixeeny-overlay` and look at the screenshots
+   (`VIXEENY_SCREENSHOTS=/tmp/shots cargo test -p vixeeny-overlay`) — long words can overflow a button.
 
 ## Adding a key (developers)
 

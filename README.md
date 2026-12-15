@@ -10,7 +10,7 @@ Screenshots and screen recording for Windows. Free and open source.
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%C2%B7%2011-0a84ff?style=flat&labelColor=18181b&logo=windows11&logoColor=white)](#install)
 [![License](https://img.shields.io/github/license/Xantoom/Vixeeny?style=flat&label=license&labelColor=18181b&color=0a84ff)](LICENSE)
 
-[**Download**](https://github.com/Xantoom/Vixeeny/releases/latest) · [Limitations](docs/LIMITATIONS.md) · [Help test](docs/BETA.md) · [Contribute](CONTRIBUTING.md)
+[**Download**](https://github.com/Xantoom/Vixeeny/releases/latest) · [Limitations](docs/LIMITATIONS.md) · [Contribute](CONTRIBUTING.md)
 
 <br>
 
@@ -30,7 +30,7 @@ one.
 <tr><td><b>Image formats</b></td><td>PNG · JPEG · WebP · AVIF · JPEG XL, HDR kept or converted to SDR</td></tr>
 <tr><td><b>Editor</b></td><td>Arrows · Shapes · Text · Highlighter · Numbered steps · Blur · Pixelate</td></tr>
 <tr><td><b>Text recognition</b></td><td>Copy the text of any selection</td></tr>
-<tr><td><b>Video</b></td><td>NVIDIA NVENC · AMD AMF · Intel QuickSync · Processor, in H.264 · HEVC · AV1</td></tr>
+<tr><td><b>Video</b></td><td>NVIDIA NVENC · AMD AMF · Intel QuickSync · Processor, in H.264 · HEVC · VP9 · AV1</td></tr>
 <tr><td><b>Audio</b></td><td>Game, microphone and single programs on separate tracks</td></tr>
 <tr><td><b>Replay</b></td><td>Keeps the last minutes, saved with one shortcut, trimmed before saving</td></tr>
 <tr><td><b>Games</b></td><td>One folder per game · Works in games started as administrator</td></tr>
@@ -62,8 +62,7 @@ Vixeeny is written in Rust, with a native Direct2D interface and FFmpeg for vide
 
 It builds for Windows only (`x86_64-pc-windows-msvc`, or `cargo xwin` from Linux) and links
 FFmpeg and pinned native libraries (`cargo xtask build-native`). The commands, with the features
-CI checks, are in [CONTRIBUTING.md](CONTRIBUTING.md); the map of the code is
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+CI checks, are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
