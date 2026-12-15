@@ -14,9 +14,6 @@ pub trait Spawner {
     /// Starts the app so that it runs `action` (on the `frozen` screens, if any); its exit must later be reported as
     /// [`Event::AppExited`] with the same `id`.
     fn spawn(&mut self, id: SpawnId, action: ActionId, frozen: Option<&Frozen>, tx: EventTx) -> io::Result<()>;
-
-    /// Shows the app's notification card `kind` (see its `--toast`) with `text`.
-    fn show_card(&mut self, _kind: &str, _text: &str) {}
 }
 
 /// Launches the `vixeeny-app` executable installed next to the daemon.
@@ -86,12 +83,5 @@ impl Spawner for ProcessSpawner {
             tx.send(Event::AppExited { id, crashed });
         })?;
         Ok(())
-    }
-
-    fn show_card(&mut self, kind: &str, text: &str) {
-        let card = Command::new(&self.app_path).arg("--toast").args([kind, text]).spawn();
-        if let Err(e) = card {
-            tracing::warn!("cannot show the card: {e}");
-        }
     }
 }

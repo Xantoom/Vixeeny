@@ -99,7 +99,7 @@ number into Windows' installed apps as it starts (the entry the installer made).
 
 ## Files and data
 
-Settings: `config.toml` (versioned; unknown keys are kept). Logs, the hardware-probe cache and the
+Settings: `config.toml` (versioned; keys Vixeeny does not know are dropped when it writes the file). Logs, the hardware-probe cache and the
 update state sit next to it (`vixeeny-common::paths`); a `portable.flag` next to the executables
 keeps everything in a `data` folder. Nothing is sent anywhere except the GitHub release check.
 

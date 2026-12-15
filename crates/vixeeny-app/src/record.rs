@@ -1844,7 +1844,7 @@ fn replay_storage(config: &Config, encoder: &Encoder, size: (u32, u32)) -> repla
         _ => {
             let bytes = replay::expected_bytes(
                 replay::profile_kbps(&config.replay_video(), encoder, size),
-                config.replay.duration_seconds + config.replay.after(),
+                config.replay.duration_seconds.saturating_add(config.replay.after()),
             );
             let ram = vixeeny_platform::machine::ram_bytes();
             let free = vixeeny_platform::machine::free_ram_bytes();

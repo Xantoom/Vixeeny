@@ -125,14 +125,10 @@ pub const DEFAULT_REPLAYS: &str = "{videos}/Replays";
 /// Whether `path` is a Windows known root folder (drive root, user home, Pictures, Videos, Desktop, Documents,
 /// Downloads) that must never be deleted or emptied automatically when changing a save folder.
 pub fn is_protected_user_root(path: &Path) -> bool {
-    if path.parent().is_none() {
+    if std::path::absolute(path).is_ok_and(|p| p.parent().is_none()) {
         return true;
     }
-    let norm = |p: &Path| {
-        let s = p.to_string_lossy().replace('/', "\\");
-        s.trim_end_matches('\\').to_ascii_lowercase()
-    };
-    let target = norm(path);
+    let target = comparable(path);
     let Some(user) = UserDirs::new() else {
         return false;
     };
@@ -144,7 +140,15 @@ pub fn is_protected_user_root(path: &Path) -> bool {
         user.document_dir(),
         user.download_dir(),
     ];
-    roots.into_iter().flatten().any(|r| norm(r) == target)
+    // Nor a folder that holds one.
+    let holds = format!("{target}\\");
+    roots.into_iter().flatten().map(comparable).any(|root| root == target || root.starts_with(&holds))
+}
+
+/// `path` as Windows reads it (`..`, `/`, spaces and dots at the end), in lower case, to compare two.
+fn comparable(path: &Path) -> String {
+    let whole = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    whole.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
 }
 
 /// Whether `dir` is an existing directory containing at least one file or subdirectory.
@@ -164,17 +168,16 @@ pub fn remove_if_empty(dir: &Path) -> bool {
 /// across volumes; existing targets in `to` are left untouched). Removes `from` afterward if it is empty and not a
 /// protected root.
 pub fn move_folder_contents(from: &Path, to: &Path) -> std::io::Result<usize> {
-    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-    if norm(from) == norm(to) || !from.is_dir() {
+    if comparable(from) == comparable(to) || !from.is_dir() {
         return Ok(0);
     }
     std::fs::create_dir_all(to)?;
-    let to_norm = norm(to);
+    let to_norm = comparable(to);
     let mut moved = 0usize;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let src = entry.path();
-        let src_norm = norm(&src);
+        let src_norm = comparable(&src);
         // Never move the destination folder into itself when `to` lives inside `from`.
         if to_norm == src_norm || to_norm.starts_with(&format!("{src_norm}\\")) {
             continue;
@@ -273,6 +276,18 @@ mod tests {
         for bad in ["", "1,2,3", "1,2,3,4,5", "a,2,3,4", "1,2,0,4", "1,2,-3,4"] {
             assert_eq!(parse_zone(bad), None, "{bad}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_folders_of_windows_are_protected_however_they_are_written() {
+        let user = UserDirs::new().expect("user folders");
+        let pictures = user.picture_dir().expect("Pictures").display().to_string();
+        for name in ["", "/", " ", "/.", "/Screens/..", "/..", "/../.."] {
+            assert!(is_protected_user_root(Path::new(&format!("{pictures}{name}"))), "{name:?}");
+        }
+        assert!(is_protected_user_root(Path::new("C:/Users/..")));
+        assert!(!is_protected_user_root(Path::new(&format!("{pictures}/Screens"))));
     }
 
     #[test]

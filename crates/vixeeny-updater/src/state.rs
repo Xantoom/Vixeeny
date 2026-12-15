@@ -97,6 +97,25 @@ impl State {
         vixeeny_common::paths::write_atomic(path, text.as_bytes())
     }
 
+    /// Reads the file, changes it and writes it back, one process at a time: the check in the background, the settings
+    /// window and the install each keep what the others wrote. Short: nothing is downloaded meanwhile.
+    pub fn update<T>(path: &Path, change: impl FnOnce(&mut Self) -> T) -> std::io::Result<T> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // It stays: removed, two processes could each lock a file of their own.
+        let turn =
+            std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
+        turn.lock()?;
+        let mut state = Self::load(path);
+        let before = state.clone();
+        let out = change(&mut state);
+        if state != before || !path.exists() {
+            state.save(path)?;
+        }
+        Ok(out)
+    }
+
     /// The release to offer, if it is newer than `current`.
     pub fn newer_than(&self, current: &str) -> Option<&Release> {
         self.available.as_ref().filter(|r| crate::release::is_newer(current, &r.version))
@@ -106,6 +125,12 @@ impl State {
     pub fn fail(&mut self, error: String) {
         self.error_version = self.available.as_ref().map(|r| r.version.clone());
         self.error = Some(error);
+    }
+
+    /// Nothing waits to be installed any more, and nothing failed.
+    pub fn settle(&mut self) {
+        (self.ready, self.failed) = (None, None);
+        self.clear_error();
     }
 
     pub fn clear_error(&mut self) {
@@ -188,6 +213,22 @@ mod tests {
         assert!(!State::load(&path).print_screen_taken);
         std::fs::write(&path, "{broken").unwrap();
         assert_eq!(State::load(&path), State::default());
+    }
+
+    #[test]
+    fn two_writers_keep_what_the_other_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        State::update(&path, |state| state.checked_at += 1).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(State::load(&path).checked_at, 160);
     }
 
     #[test]

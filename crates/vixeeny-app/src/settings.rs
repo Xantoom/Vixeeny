@@ -372,9 +372,7 @@ fn download_update(handle: PanelHandle, lang: Lang) {
         if let Err(e) = &result {
             tracing::error!("update download: {e:#}");
             if let Some(path) = vixeeny_updater::state::file() {
-                let mut state = UpdateState::load(&path);
-                state.fail(format!("{e:#}"));
-                let _ = state.save(&path);
+                let _ = UpdateState::update(&path, |state| state.fail(format!("{e:#}")));
             }
         }
         handle.set_update(update_view(lang));
@@ -606,6 +604,15 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                     && let Err(e) = vixeeny_common::paths::move_folder_contents(&old, &picked)
                 {
                     tracing::warn!("moving folder contents {} -> {}: {e}", old.display(), picked.display());
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_title(title)
+                        .set_description(
+                            tr(Key::FolderMoveFailed, lang)
+                                .replace("{from}", &old.display().to_string())
+                                .replace("{error}", &e.to_string()),
+                        )
+                        .show();
                 }
             } else {
                 vixeeny_common::paths::remove_if_empty(&old);
@@ -652,9 +659,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                 (Section::Updates, "update-check" | "update-download") => {
                     // A failed attempt is forgotten when the user tries again.
                     if let Some(path) = vixeeny_updater::state::file() {
-                        let mut state = UpdateState::load(&path);
-                        state.clear_error();
-                        let _ = state.save(&path);
+                        let _ = UpdateState::update(&path, UpdateState::clear_error);
                     }
                     download_update(handle.clone(), lang);
                 }
@@ -776,7 +781,8 @@ fn now() -> u64 {
 
 /// Light or dark by the setting (or the system), with the accent colour of the system.
 pub fn look_of(config: &Config) -> vixeeny_overlay::Look {
-    vixeeny_overlay::Look::new(crate::dark(config), vixeeny_platform::system_accent(), true)
+    let animate = vixeeny_platform::animations_enabled();
+    vixeeny_overlay::Look::new(crate::dark(config), vixeeny_platform::system_accent(), animate)
 }
 
 /// The programs, microphones and outputs the audio page offers.

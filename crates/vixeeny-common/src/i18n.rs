@@ -32,7 +32,6 @@ keys! {
     TrayTooltipRecording => "Vixeeny — recording", "Vixeeny — enregistrement";
     MenuSettings => "Settings", "Paramètres";
     MenuQuit => "Quit", "Quitter";
-    AppCrashed => "Vixeeny stopped unexpectedly", "Vixeeny s'est arrêté de façon inattendue";
     HotkeysUnavailable => "Some shortcuts are unavailable: see Settings → Shortcuts.",
         "Des raccourcis sont indisponibles : voir Paramètres → Raccourcis.";
     ScrollTitle => "Scrolling capture", "Capture défilante";
@@ -459,6 +458,13 @@ Merci d’envoyer le contenu des dossiers « logs » et « crashes » à Xantoom
     OptMultiGameFollowFocus => "Follow the focused game", "Suivre le jeu actif";
     ToastSettingsTooNew => "A newer version of Vixeeny wrote these settings: update Vixeeny to change them.",
         "Une version plus récente de Vixeeny a écrit ces réglages : mettez Vixeeny à jour pour les modifier.";
+    ToastReplayNotStarted => "The replay could not start", "Le replay n'a pas pu démarrer";
+    ToastNoWindow => "No window is in front.", "Aucune fenêtre n'est au premier plan.";
+    ToastNoZone => "The zone is on no screen any more.", "La zone n'est plus sur aucun écran.";
+    FolderMoveFailed => "Some files could not be moved and are still in {from}: {error}",
+        "Certains fichiers n'ont pas pu être déplacés et sont toujours dans {from} : {error}";
+    UpdateWaitsRecording => "The update waits for the end of the recording.",
+        "La mise à jour attend la fin de l'enregistrement.";
 }
 
 impl Lang {

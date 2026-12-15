@@ -44,8 +44,13 @@ const FAR_FROM_KEY: usize = 24;
 pub fn open(path: &Path) {
     // The editor comes to the front: this process may hand it the foreground.
     vixeeny_platform::allow_foreground_handoff();
-    match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--cut").arg(path).spawn()) {
-        Ok(child) => crate::watch_child(child, "cut"),
+    let path = path.to_owned();
+    let launch = move || std::process::Command::new(std::env::current_exe()?).arg("--cut").arg(&path).spawn();
+    match launch() {
+        Ok(child) => {
+            let lang = crate::lang(&Config::current().general.language);
+            crate::watch_child_with_retry(child, "cut", lang, launch);
+        }
         Err(e) => tracing::error!("cannot start the video editor: {e}"),
     }
 }

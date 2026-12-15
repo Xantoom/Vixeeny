@@ -235,6 +235,9 @@ fn capture_loop(
         // Every frame, in order: the smaller the step between two, the surer the match. Check cancel/finish inside the
         // drain loop too so a high-refresh monitor (144–240 Hz) can never starve Finish/Cancel or live preview updates.
         let mut changed = false;
+        // Finish: the frames that came before it are still placed, no more than can be waiting.
+        let finishing = shared.finish.load(Ordering::Relaxed);
+        let mut last = vixeeny_capture::BACKLOG;
         let drain_start = Instant::now();
         while let Some(captured) = stream.recv(Duration::ZERO)? {
             if shared.cancel.load(Ordering::Relaxed) {
@@ -265,12 +268,16 @@ fn capture_loop(
                 _ => {}
             }
             changed = true;
-            if shared.finish.load(Ordering::Relaxed) || drain_start.elapsed() >= PREVIEW_EVERY {
+            last -= usize::from(finishing);
+            if last == 0 || !finishing && drain_start.elapsed() >= PREVIEW_EVERY {
                 break;
             }
         }
-        if shared.finish.load(Ordering::Relaxed) {
+        if finishing {
             return Ok(stitcher.finish().map(|s| (s, hdr.map(|h| h.info))));
+        }
+        if shared.finish.load(Ordering::Relaxed) {
+            continue;
         }
         unshown |= changed && !warned_full;
         let due = shown.map_or(Duration::ZERO, |t| PREVIEW_EVERY.saturating_sub(t.elapsed()));

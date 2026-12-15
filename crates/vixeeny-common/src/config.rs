@@ -223,7 +223,8 @@ fn v9_settings_of_their_own(table: &mut toml::Table) {
     table.insert("notifications".into(), cards.into());
     // The minutes of a duration of whole minutes, else the seconds (up to a minute).
     if let Some(seconds) = replay.get("duration_seconds").and_then(toml::Value::as_integer).filter(|s| *s > 0) {
-        let (amount, unit) = if seconds > 60 { ((seconds + 30) / 60, "minutes") } else { (seconds, "seconds") };
+        let (amount, unit) =
+            if seconds > 60 { (seconds.saturating_add(30) / 60, "minutes") } else { (seconds, "seconds") };
         replay.insert("duration_seconds".into(), (amount.clamp(1, 60) * if unit == "minutes" { 60 } else { 1 }).into());
         replay.insert("duration_unit".into(), unit.into());
     }
@@ -501,14 +502,15 @@ impl Default for Config {
 }
 
 impl Config {
-    /// What the replay records with, sound included: its own settings, or those of the videos. Always a hardware
-    /// encoder (the replay runs beside a game: the processor is the game's): the hardware one the settings had, else
-    /// the best one.
+    /// The file name template of the captures of `action`.
     pub fn image_template(&self, action: ActionId) -> &str {
         let image = self.image.get(ImageKind::for_action(action));
         if image.custom_name { &image.template } else { &self.paths.naming.images.template }
     }
 
+    /// What the replay records with, sound included: its own settings, or those of the videos. Always a hardware
+    /// encoder (the replay runs beside a game: the processor is the game's): the hardware one the settings had, else
+    /// the best one.
     pub fn replay_video(&self) -> Video {
         let mut video = if self.replay.same_as_video { self.video.clone() } else { self.replay.video.clone() };
         video.split = Split::default();
@@ -1434,6 +1436,8 @@ pub fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
                 for (key, mine) in o {
                     let merged = match (b.get(key), t.get(key)) {
                         (Some(b), Some(t)) => walk(b, mine, t),
+                        // Theirs removed it and ours left it alone.
+                        (Some(b), None) if b == mine => continue,
                         // Ours alone has it, or the base did not: what we set wins.
                         _ => mine.clone(),
                     };
@@ -1523,6 +1527,20 @@ mod tests {
         assert!(merged.video.audio.volumes.is_empty());
         assert!(merged.video.params.is_empty());
         assert_eq!(merged.general.theme, "dark");
+    }
+
+    #[test]
+    fn a_merge_keeps_what_theirs_removed() {
+        let mut base = Config::default();
+        base.video.params.insert("cq".into(), "20".into());
+        base.video.params.insert("preset".into(), "p5".into());
+        let mut theirs = base.clone();
+        theirs.video.params.clear();
+        // Of the two they removed, ours changed one: it stays.
+        let mut ours = base.clone();
+        ours.video.params.insert("preset".into(), "p7".into());
+        let merged = merge(&base, &ours, &theirs);
+        assert_eq!(merged.video.params, [("preset".to_owned(), "p7".to_owned())].into());
     }
 
     #[test]

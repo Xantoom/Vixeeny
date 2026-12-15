@@ -109,6 +109,8 @@ pub enum Failed {
     Capture,
     Recording,
     Replay,
+    /// The replay could not start for the game in front.
+    ReplayStart,
     /// An audio source went away during a recording.
     Audio,
     /// The replays' disk is almost full: a warning, before the saves fail.
@@ -117,8 +119,6 @@ pub enum Failed {
     NoText,
     /// The text of a zone could not be read.
     Ocr,
-    /// The app stopped unexpectedly (sent by the daemon); a click prepares a report.
-    Crash,
     /// The settings window could not write the settings.
     Settings,
 }
@@ -147,11 +147,11 @@ impl Failed {
             Self::Capture => "capture",
             Self::Recording => "recording",
             Self::Replay => "replay",
+            Self::ReplayStart => "replay-start",
             Self::Audio => "audio",
             Self::DiskLow => "disk-low",
             Self::NoText => "no-text",
             Self::Ocr => "ocr",
-            Self::Crash => "crash",
             Self::Settings => "settings",
         }
     }
@@ -161,11 +161,11 @@ impl Failed {
             Self::Capture => Key::ToastCaptureFailed,
             Self::Recording => Key::ToastRecordingFailed,
             Self::Replay => Key::ToastReplayFailed,
+            Self::ReplayStart => Key::ToastReplayNotStarted,
             Self::Audio => Key::ToastAudioLost,
             Self::DiskLow => Key::ToastDiskLow,
             Self::NoText => Key::ToastNoText,
             Self::Ocr => Key::ToastOcrFailed,
-            Self::Crash => Key::AppCrashed,
             Self::Settings => Key::ToastSettingsNotSaved,
         }
     }
@@ -208,11 +208,11 @@ impl Toast {
             "failed-capture" => failed(Failed::Capture),
             "failed-recording" => failed(Failed::Recording),
             "failed-replay" => failed(Failed::Replay),
+            "failed-replay-start" => failed(Failed::ReplayStart),
             "failed-audio" => failed(Failed::Audio),
             "failed-disk-low" => failed(Failed::DiskLow),
             "failed-no-text" => failed(Failed::NoText),
             "failed-ocr" => failed(Failed::Ocr),
-            "failed-crash" => failed(Failed::Crash),
             "failed-settings" => failed(Failed::Settings),
             "text-copied" => Some(Self::TextCopied(text.to_owned())),
             "update" => Some(Self::Update(text.to_owned())),
@@ -226,10 +226,16 @@ impl Toast {
     }
 }
 
-/// The advice for the failures the user can fix: a full disk, a folder without write access.
+/// What to tell of the failures the user can do something about: a full disk, a folder without write access, nothing to
+/// capture.
 pub fn hint(error: &anyhow::Error) -> Option<Key> {
     if error.chain().any(|e| matches!(e.downcast_ref(), Some(vixeeny_common::config::ConfigError::TooNew { .. }))) {
         return Some(Key::ToastSettingsTooNew);
+    }
+    match error.downcast_ref() {
+        Some(crate::still::StillError::NoWindow) => return Some(Key::ToastNoWindow),
+        Some(crate::still::StillError::NoZone) => return Some(Key::ToastNoZone),
+        _ => {}
     }
     error.chain().filter_map(|e| e.downcast_ref::<std::io::Error>()).find_map(|e| match (e.raw_os_error(), e.kind()) {
         // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ENOSPC.
@@ -501,7 +507,6 @@ fn content_of(toast: &Toast, thumb: Option<Thumb>) -> ToastContent {
             action_label: match kind {
                 Failed::NoText => String::new(),
                 Failed::Ocr => tr(Key::ToastOcrLanguages, lang).into(),
-                Failed::Crash => tr(Key::UiReport, lang).into(),
                 _ => tr(Key::ToastOpenSettings, lang).into(),
             },
             ..ToastContent::default()
@@ -605,14 +610,6 @@ fn act(event: Option<ToastEvent>, toast: &Toast) {
         // The languages page of Windows, where a recognition language is added.
         (Some(_), Toast::Failed(Failed::Ocr, _)) => {
             let _ = vixeeny_platform::open_path("ms-settings:regionlanguage");
-        }
-        (Some(_), Toast::Failed(Failed::Crash, _)) => {
-            std::thread::spawn(|| {
-                let config = Config::current();
-                if let Err(e) = crate::report::create(&config) {
-                    tracing::error!("report: {e:#}");
-                }
-            });
         }
         (Some(_), Toast::Failed(..)) => crate::open_settings(),
         (Some(_), Toast::Replay(..)) | (_, Toast::Sample(_)) => {}
@@ -754,7 +751,6 @@ mod tests {
             Toast::Saved(Saved::Replay, PathBuf::from("r.mp4")),
             Toast::Lossy(Saved::Recording, PathBuf::from(r"C:\v\a|b.mp4"), 12),
             Toast::Lossy(Saved::Replay, PathBuf::from("r.mp4"), 1),
-            Toast::Failed(Failed::Crash, String::new()),
             Toast::Failed(Failed::Recording, "line one\nline two\\n\r \"x\"".into()),
             Toast::Failed(Failed::Audio, "mic: device removed".into()),
             Toast::Update("Version 1.2 is available".into()),
@@ -764,6 +760,7 @@ Merci"
                     .into(),
             ),
             Toast::Failed(Failed::NoText, String::new()),
+            Toast::Failed(Failed::ReplayStart, "no encoder".into()),
             Toast::Failed(Failed::Ocr, "no language".into()),
             Toast::Failed(Failed::Settings, "access denied".into()),
             Toast::Replay(true, PathBuf::from(r"D:\Games\Hades\Hades.exe"), "Hades".into()),
@@ -827,6 +824,7 @@ Merci"
         assert_eq!(hint(&full), Some(Key::ToastDiskFull));
         let denied = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(hint(&denied), Some(Key::ToastAccessDenied));
+        assert_eq!(hint(&crate::still::StillError::NoZone.into()), Some(Key::ToastNoZone));
         assert_eq!(hint(&anyhow::anyhow!("something else")), None);
         let text = failure_text(&anyhow::anyhow!("boom"), vixeeny_common::i18n::Lang::En);
         assert_eq!(text, "boom");

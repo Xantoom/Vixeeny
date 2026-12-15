@@ -241,7 +241,12 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
     }
 
     fn apply_hotkeys(&mut self) {
-        let resolution = hotkey::resolve(&self.config.hotkeys);
+        let mut wanted = self.config.hotkeys.clone();
+        // The side bar turned off: its shortcut stays free, and takes none from another action.
+        if !self.config.overlay.enabled {
+            wanted.overlay_toggle.clear();
+        }
+        let resolution = hotkey::resolve(&wanted);
         let mut trouble = !resolution.problems.is_empty();
         for problem in &resolution.problems {
             let (action, text) = (problem.action, &problem.text);
@@ -258,12 +263,7 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
                 }
             }
         }
-        let mut bindings = resolution.bindings;
-        // The side bar turned off: its shortcut stays free.
-        if !self.config.overlay.enabled {
-            bindings.retain(|(action, _)| *action != ActionId::OverlayToggle);
-        }
-        let failures = self.hotkeys.apply(&bindings);
+        let failures = self.hotkeys.apply(&resolution.bindings);
         for (hotkey, failure) in &failures {
             tracing::warn!("shortcut {hotkey} not registered: {failure}");
             trouble = true;
@@ -425,16 +425,12 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
             Effect::Notify(key) => {
                 let text = tr(key, self.lang);
                 tracing::warn!("notification: {text}");
-                // Both are failures (a crash, shortcuts taken): their switch on the notifications page.
+                // Shortcuts taken are a failure: their switch on the notifications page.
                 let wanted = &self.config.notifications;
-                if !(wanted.enabled && wanted.failures) {
+                if !(wanted.enabled && (wanted.failures || key != Key::HotkeysUnavailable)) {
                     return Flow::Continue;
                 }
                 self.tray.notify(text);
-                // A crash is told on a card whose click prepares a report.
-                if key == Key::AppCrashed {
-                    self.spawner.show_card("failed-crash", "");
-                }
             }
             Effect::ShowCrashDialog => {
                 let lang = self.lang;
@@ -599,6 +595,19 @@ mod tests {
             rx,
         );
         (rt, events, log, spawned)
+    }
+
+    #[test]
+    fn the_shortcut_of_a_side_bar_turned_off_takes_none() {
+        for (enabled, told) in [(true, true), (false, false)] {
+            let mut config = Config::default();
+            config.overlay.enabled = enabled;
+            config.hotkeys.overlay_toggle = config.hotkeys.record_toggle.clone();
+            let (mut rt, _, log, _) = runtime(false, config);
+            rt.apply_hotkeys();
+            let warned = log.lock().unwrap().iter().any(|l| l.starts_with("notify"));
+            assert_eq!(warned, told);
+        }
     }
 
     /// A game (process 7) is in front when the shared flag says so.

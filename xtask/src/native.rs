@@ -52,6 +52,9 @@ pub fn build(only: &[String]) -> Result<()> {
     let jobs = std::thread::available_parallelism().map_or(2, std::num::NonZero::get).to_string();
     let ctx = Ctx { work, prefix, jobs };
 
+    if let Some(unknown) = only.iter().find(|o| *o != "ffmpeg" && !ORDER.contains(&o.as_str())) {
+        anyhow::bail!("unknown library `{unknown}`: ffmpeg, {}", ORDER.join(", "));
+    }
     if only.is_empty() || only.iter().any(|o| o == "ffmpeg") {
         ffmpeg_prebuilt(&ctx)?;
     }

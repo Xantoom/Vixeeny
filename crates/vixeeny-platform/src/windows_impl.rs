@@ -833,7 +833,8 @@ const PAGE_MIN: u32 = 64;
 
 /// Whether one of the game's own windows shows over its window `game` (process `pid`): an in-game web page, its shop or
 /// its account window, of the game's process or of another process of the game (see [`crate::games::part_of_game`]).
-/// Only while the game is in front: another program in front is not the game's.
+/// Only while the game is in front: another program in front is not the game's. Never for a game in a window: its
+/// screen shows other programs too.
 pub fn game_page_in_front(game: WindowId, pid: u32) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetLayeredWindowAttributes, IsIconic, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
@@ -849,6 +850,9 @@ pub fn game_page_in_front(game: WindowId, pid: u32) -> bool {
     let front = unsafe { GetForegroundWindow() };
     let front_pid = pid_of(front);
     if front.0.is_null() || front_pid == 0 || !crate::games::part_of_game(front_pid, pid) {
+        return false;
+    }
+    if !fills_its_monitor(game_hwnd) {
         return false;
     }
     let Some(game_rect) = frame_rect(game_hwnd) else {

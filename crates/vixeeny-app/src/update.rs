@@ -97,7 +97,7 @@ fn background() -> anyhow::Result<()> {
     let Some(path) = state::file() else {
         return Ok(());
     };
-    let mut state = State::load(&path);
+    let state = State::load(&path);
     // In Program Files, only a Vixeeny with the administrator's rights can change the files: one without them (a
     // standard account) tells the user instead.
     let writable = std::env::current_exe().is_ok_and(|exe| {
@@ -115,8 +115,7 @@ fn background() -> anyhow::Result<()> {
     if state.notified.as_deref() == Some(release.version.as_str()) {
         return Ok(());
     }
-    state.notified = Some(release.version.clone());
-    state.save(&path)?;
+    State::update(&path, |state| state.notified = Some(release.version.clone()))?;
     let lang = crate::lang(&config.general.language);
     let text = tr(Key::UpdateAvailable, lang).replace("{version}", &release.version);
     crate::toast::notify(&config, &crate::toast::Toast::Update(text));

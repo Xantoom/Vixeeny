@@ -115,7 +115,13 @@ impl Core {
             }
             Event::Control(ControlRequest::Quit) | Event::TrayQuit => self.quit(&mut fx),
             Event::Control(ControlRequest::ReloadConfig) => fx.push(Effect::ReloadConfig),
-            Event::Control(ControlRequest::QuitForUpdate) => self.update_waiting = true,
+            Event::Control(ControlRequest::QuitForUpdate) => {
+                self.update_waiting = true;
+                // Paused, it can last: the user is told what the update waits for.
+                if self.recording_state() != RecState::Idle {
+                    fx.push(Effect::Notify(Key::UpdateWaitsRecording));
+                }
+            }
             Event::Control(ControlRequest::PauseHotkeys(paused)) => {
                 self.hotkeys_paused = paused;
                 fx.push(Effect::PauseHotkeys(paused));
@@ -343,7 +349,8 @@ mod tests {
     fn an_update_waits_for_the_end_of_a_recording() {
         let mut core = Core::default();
         core.handle(Event::App(AppToDaemon::RecordingStateChanged(RecState::Recording)));
-        assert!(core.handle(Event::Control(ControlRequest::QuitForUpdate)).is_empty());
+        let told = vec![Effect::Notify(Key::UpdateWaitsRecording)];
+        assert_eq!(core.handle(Event::Control(ControlRequest::QuitForUpdate)), told);
         assert_eq!(
             core.handle(Event::App(AppToDaemon::RecordingStateChanged(RecState::Idle,))),
             vec![Effect::SetRecording(RecState::Idle), Effect::Quit,]

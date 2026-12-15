@@ -16,13 +16,18 @@ pub fn on_start(config: &Config) {
     let Some(path) = state::file() else {
         return;
     };
-    let mut state = State::load(&path);
-    let arrived = state.arrived(CURRENT);
-    take_print_screen_on_start(&mut state, config, arrived);
-    if let Err(e) = state.save(&path) {
-        tracing::warn!("update state: {e}");
-        return;
-    }
+    let arrived = State::update(&path, |state| {
+        let arrived = state.arrived(CURRENT);
+        take_print_screen_on_start(state, config, arrived);
+        arrived
+    });
+    let arrived = match arrived {
+        Ok(arrived) => arrived,
+        Err(e) => {
+            tracing::warn!("update state: {e}");
+            return;
+        }
+    };
     if arrived && config.general.whats_new {
         tracing::info!("updated to {CURRENT}: what's new");
         match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--whats-new").spawn()) {
@@ -48,10 +53,11 @@ fn take_print_screen_on_start(state: &mut State, config: &Config, updated: bool)
 }
 
 fn uses_print_screen(config: &Config) -> bool {
-    vixeeny_common::actions::ActionId::ALL.iter().filter_map(|&a| config.hotkeys.get(a)).flatten().any(|combo| {
-        let lower = combo.to_ascii_lowercase();
-        lower.contains("printscreen") || lower.contains("prtsc")
-    })
+    vixeeny_common::actions::ActionId::ALL
+        .iter()
+        .filter_map(|&a| config.hotkeys.get(a))
+        .flatten()
+        .any(|combo| vixeeny_common::hotkey::Hotkey::parse(combo).is_ok_and(|h| h.code == "PrintScreen"))
 }
 
 /// Takes the Print Screen key from Windows' Snipping Tool when it has it, and records that it had it (the uninstaller
@@ -69,11 +75,11 @@ fn take_print_screen(state: &mut State) -> Result<(), vixeeny_platform::Platform
 /// `vixeeny-app --print-screen take`, run by the installer.
 pub fn take_print_screen_now() -> anyhow::Result<()> {
     let path = state::file().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
-    let mut state = State::load(&path);
-    take_print_screen(&mut state)?;
-    state.print_screen_taken = true;
-    state.save(&path)?;
-    Ok(())
+    State::update(&path, |state| {
+        take_print_screen(state)?;
+        state.print_screen_taken = true;
+        Ok(())
+    })?
 }
 
 /// `vixeeny-app --print-screen give`, run by the uninstaller: the Print Screen key opens the Snipping Tool again when
@@ -82,14 +88,11 @@ pub fn give_print_screen() -> anyhow::Result<()> {
     let Some(path) = state::file() else {
         return Ok(());
     };
-    let mut state = State::load(&path);
-    if !state.print_screen_was_on {
+    if !State::load(&path).print_screen_was_on {
         return Ok(());
     }
     vixeeny_platform::give_print_screen()?;
-    state.print_screen_was_on = false;
-    state.print_screen_taken = false;
-    state.save(&path)?;
+    State::update(&path, |state| (state.print_screen_was_on, state.print_screen_taken) = (false, false))?;
     Ok(())
 }
 

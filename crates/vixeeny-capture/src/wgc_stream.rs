@@ -31,7 +31,7 @@ use crate::wgc::{d3d_device, monitor_item, os, window_item, winrt_device};
 use crate::{CaptureError, CpuFrame};
 
 /// Frames the consumer may be behind by before new ones are dropped.
-const BACKLOG: usize = 3;
+pub const BACKLOG: usize = 3;
 
 fn pixel_format(hdr: bool) -> DirectXPixelFormat {
     if hdr { DirectXPixelFormat::R16G16B16A16Float } else { DirectXPixelFormat::B8G8R8A8UIntNormalized }

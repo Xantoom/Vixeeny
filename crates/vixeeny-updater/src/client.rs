@@ -35,15 +35,10 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 fn agent() -> ureq::Agent {
     static SHARED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    SHARED.get_or_init(|| build_agent(None)).clone()
+    SHARED.get_or_init(build_agent).clone()
 }
 
-fn download_agent() -> ureq::Agent {
-    static SHARED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    SHARED.get_or_init(|| build_agent(Some(Duration::from_secs(60)))).clone()
-}
-
-fn build_agent(recv_body: Option<Duration>) -> ureq::Agent {
+fn build_agent() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .tls_config(
@@ -53,7 +48,7 @@ fn build_agent(recv_body: Option<Duration>) -> ureq::Agent {
         // A server that takes the request and never answers must not hold the check or the download forever.
         .timeout_send_request(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_recv_body(recv_body)
+        .timeout_recv_body(Some(Duration::from_secs(60)))
         .https_only(true)
         .user_agent(concat!("Vixeeny/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -226,7 +221,7 @@ fn fetch_parallel(url: &str, path: &Path, limit: u64, progress: &mut dyn FnMut(u
     const CHUNK_SIZE: u64 = 4 << 20;
     const WORKERS: usize = 6;
 
-    let pool = download_agent();
+    let pool = agent();
     let first_range = format!("bytes=0-{}", CHUNK_SIZE - 1);
     let first_resp = pool.get(url).header("Range", &first_range).call()?;
     if first_resp.status().as_u16() != 206 {
@@ -493,22 +488,24 @@ fn latest(agent: &ureq::Agent) -> anyhow::Result<Option<Release>> {
 /// Asks GitHub for the latest release and records the answer. `Some` when it is newer than this version.
 pub fn check() -> anyhow::Result<Option<Release>> {
     let path = state_path()?;
-    let mut state = State::load(&path);
+    let known = State::load(&path);
     let pool = agent();
+    let mut new_etag = None;
     // Fast path: 0-redirect GitHub API with ETag (`304 Not Modified` costs no rate limit and avoids 2 redirects).
-    let release = match check_api(&pool, state.etag.as_deref()) {
+    let release = match check_api(&pool, known.etag.as_deref()) {
         Ok(ApiCheck::Unchanged) => {
-            state.checked_at = now();
-            // Keep previously cached `available` if still newer than CURRENT.
-            state.available = state.available.filter(|r| is_newer(CURRENT, &r.version));
-            state.save(&path)?;
-            return Ok(state.available);
+            return Ok(State::update(&path, |state| {
+                state.checked_at = now();
+                // Keep previously cached `available` if still newer than CURRENT.
+                state.available = state.available.take().filter(|r| is_newer(CURRENT, &r.version));
+                state.available.clone()
+            })?);
         }
         Ok(ApiCheck::Fresh { release: Some(api_rel), etag }) => {
-            state.etag = etag;
+            new_etag = Some(etag);
             // Fetch `latest.json` (1 redirect) only when this version is newer and not already cached with full notes.
-            let already_have = state.available.as_ref().is_some_and(|r| r.version == api_rel.version)
-                || state.installed.as_ref().is_some_and(|r| r.version == api_rel.version);
+            let already_have = known.available.as_ref().is_some_and(|r| r.version == api_rel.version)
+                || known.installed.as_ref().is_some_and(|r| r.version == api_rel.version);
             if !already_have && is_newer(CURRENT, &api_rel.version) {
                 Some(fetch_manifest(&pool, Some(&api_rel.version)).unwrap_or(api_rel))
             } else {
@@ -516,7 +513,7 @@ pub fn check() -> anyhow::Result<Option<Release>> {
             }
         }
         Ok(ApiCheck::Fresh { release: None, etag }) => {
-            state.etag = etag;
+            new_etag = Some(etag);
             None
         }
         Err(e) => {
@@ -524,15 +521,18 @@ pub fn check() -> anyhow::Result<Option<Release>> {
             latest(&pool)?
         }
     };
-    state.checked_at = now();
-    // The release of the version running: kept for what changed in it.
-    let running = |r: &Release| r.version == CURRENT;
-    if let Some(release) = release.iter().chain(&state.available).find(|r| running(r)) {
-        state.installed = Some(release.clone());
-    }
-    state.available = release.filter(|r| is_newer(CURRENT, &r.version));
-    state.save(&path)?;
-    Ok(state.available)
+    Ok(State::update(&path, |state| {
+        state.checked_at = now();
+        if let Some(etag) = new_etag {
+            state.etag = etag;
+        }
+        // The release of the version running: kept for what changed in it.
+        if let Some(release) = release.iter().chain(&state.available).find(|r| r.version == CURRENT) {
+            state.installed = Some(release.clone());
+        }
+        state.available = release.filter(|r| is_newer(CURRENT, &r.version));
+        state.available.clone()
+    })?)
 }
 
 /// What changed in `version`, as written in its release (Markdown), in `lang` when the release has it.
@@ -540,12 +540,10 @@ pub fn notes(version: &str, lang: vixeeny_common::i18n::Lang) -> anyhow::Result<
     let json = get(&agent(), &crate::release::tag_url(REPOSITORY, version), 4 << 20)?;
     let release = Release::parse(std::str::from_utf8(&json)?)?.context("no such release")?;
     // Kept for the next time.
-    if let Ok(path) = state_path() {
-        let mut state = State::load(&path);
-        if release.version == CURRENT {
-            state.installed = Some(release.clone());
-            let _ = state.save(&path);
-        }
+    if release.version == CURRENT
+        && let Ok(path) = state_path()
+    {
+        let _ = State::update(&path, |state| state.installed = Some(release.clone()));
     }
     Ok(release.notes_in(lang).to_owned())
 }
@@ -564,25 +562,18 @@ fn complete(staged: &Path) -> bool {
     staged.join(DAEMON).is_file() && swap::listed(staged).iter().all(|file| staged.join(file).is_file())
 }
 
-/// Unpacks `archive`, of `version`, into `staged`, and marks it ready in `state` (saved to `state_file`) once it is
-/// whole. The version ready before is forgotten first: from then on `staged` holds a mix of both, and an unpacking that
-/// fails would leave it ready to install.
-fn stage(
-    archive: impl Read + Seek,
-    staged: &Path,
-    state: &mut State,
-    state_file: &Path,
-    version: &str,
-) -> anyhow::Result<()> {
-    if state.ready.take().is_some() {
-        state.save(state_file)?;
-    }
+/// Unpacks `archive`, of `version`, into `staged`, and marks it ready in `state_file` once it is whole. The version
+/// ready before is forgotten first: from then on `staged` holds a mix of both, and an unpacking that fails would leave
+/// it ready to install.
+fn stage(archive: impl Read + Seek, staged: &Path, state_file: &Path, version: &str) -> anyhow::Result<()> {
+    State::update(state_file, |state| state.ready = None)?;
     let _ = std::fs::remove_dir_all(staged);
     swap::extract(archive, staged)?;
     anyhow::ensure!(complete(staged), "the archive does not have the expected layout");
-    state.ready = Some(version.to_owned());
-    state.clear_error();
-    state.save(state_file)?;
+    State::update(state_file, |state| {
+        state.ready = Some(version.to_owned());
+        state.clear_error();
+    })?;
     Ok(())
 }
 
@@ -592,7 +583,7 @@ pub fn download(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<String> {
     let path = state_path()?;
     let _turn = wait_turn(&install_dir()?.join(DOWNLOAD_TURN))?;
     // Read after the turn: a download that just ended (another window, the background update) made it ready.
-    let mut state = State::load(&path);
+    let state = State::load(&path);
     let release = state.newer_than(CURRENT).cloned().context("no update is available")?;
     if ready().as_deref() == Some(release.version.as_str()) {
         return Ok(release.version);
@@ -624,7 +615,7 @@ pub fn download(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<String> {
     // The files ready to install are replaced only while no install reads them.
     let _installing = lock(&install_dir()?).context("an update is being installed")?;
     held.seek(SeekFrom::Start(0))?;
-    stage(std::io::BufReader::new(&held), &install_dir()?.join(STAGED), &mut state, &path, &release.version)?;
+    stage(std::io::BufReader::new(&held), &install_dir()?.join(STAGED), &path, &release.version)?;
     drop(held);
     let _ = std::fs::remove_dir_all(&folder);
     log(&format!("{} is ready", release.version));
@@ -684,9 +675,16 @@ fn start_daemon(dir: &Path, stop_silent: bool) -> std::io::Result<bool> {
     std::thread::spawn(move || {
         let mut line = String::new();
         let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line);
-        let _ = said.send(line.trim() == "ready");
+        let _ = said.send(line);
     });
-    let ready = heard.recv_timeout(START_TIMEOUT).unwrap_or(false);
+    let ready = match heard.recv_timeout(START_TIMEOUT) {
+        // It left without a word: one the user started meanwhile runs already, and is not to be taken back.
+        Ok(line) if line.is_empty() => {
+            child.wait().is_ok_and(|status| status.success()) && Endpoint::current_user().connect().is_ok()
+        }
+        Ok(line) => line.trim() == "ready",
+        Err(_) => false,
+    };
     if !ready && stop_silent {
         // It must not go on running beside the version put back.
         let _ = child.kill();
@@ -801,13 +799,13 @@ pub fn install(reopen: Option<ControlRequest>) -> anyhow::Result<()> {
     let result = install_inner(reopen, &path);
     if let Err(e) = &result {
         log(&format!("update failed: {e:#}"));
-        let mut state = State::load(&path);
-        state.fail(format!("{e:#}"));
-        // Not installed again by itself: only by hand.
-        if let Some(version) = state.ready.take() {
-            state.failed = Some(version);
-        }
-        let _ = state.save(&path);
+        let _ = State::update(&path, |state| {
+            state.fail(format!("{e:#}"));
+            // Not installed again by itself: only by hand.
+            if let Some(version) = state.ready.take() {
+                state.failed = Some(version);
+            }
+        });
     } else {
         log("update done");
     }
@@ -826,9 +824,7 @@ fn install_inner(reopen: Option<ControlRequest>, state_file: &Path) -> anyhow::R
         if already_installed(&State::load(state_file)) {
             log(&format!("{CURRENT} is already installed"));
             let _ = std::fs::remove_dir_all(dir.join(STAGED));
-            let mut state = State::load(state_file);
-            state = State { ready: None, error: None, error_version: None, failed: None, ..state };
-            let _ = state.save(state_file);
+            let _ = State::update(state_file, State::settle);
             if let Some(request) = reopen {
                 let _ = control(request);
             }
@@ -857,8 +853,7 @@ fn install_inner(reopen: Option<ControlRequest>, state_file: &Path) -> anyhow::R
     }
     let _ = std::fs::remove_dir_all(&staged);
     // Clear `ready` before starting the new daemon so it does not see a stale pending update and race on `update.json`.
-    let cleared = State { ready: None, error: None, error_version: None, failed: None, ..State::load(state_file) };
-    let _ = cleared.save(state_file);
+    let _ = State::update(state_file, State::settle);
     log(&format!("starting {version}"));
     if start_daemon(&dir, true).unwrap_or(false) {
         // The old programs that still run (this one included) keep the backup busy: what cannot go now goes at the next
@@ -870,9 +865,7 @@ fn install_inner(reopen: Option<ControlRequest>, state_file: &Path) -> anyhow::R
         return Ok(());
     }
     // Restore `ready` so `install` records `version` as `failed` on rollback.
-    let mut restored = State::load(state_file);
-    restored.ready = Some(version);
-    let _ = restored.save(state_file);
+    let _ = State::update(state_file, |state| state.ready = Some(version));
     let back = swap::rollback(&dir, &backup);
     restart(&dir, reopen);
     back.context("the new version did not start, and the previous one could not be restored")?;
@@ -898,12 +891,12 @@ pub fn recover() -> anyhow::Result<bool> {
         return Ok(false);
     }
     let path = state_path()?;
-    let mut state = State::load(&path);
-    state.fail("the install was cut short".into());
-    if let Some(version) = state.ready.take() {
-        state.failed = Some(version);
-    }
-    let _ = state.save(&path);
+    let _ = State::update(&path, |state| {
+        state.fail("the install was cut short".into());
+        if let Some(version) = state.ready.take() {
+            state.failed = Some(version);
+        }
+    });
     log("-- undoing an install cut short");
     stop_daemon(None)?;
     let back = swap::rollback(&dir, &backup);
@@ -929,6 +922,15 @@ pub fn clean_up() {
         {
             let _ = swap::commit(&backup);
         }
+        // Unpacked in part, or forgotten: it would have the daemon run this at every start.
+        let staged = dir.join(STAGED);
+        let ready = || state::file().and_then(|path| State::load(&path).ready);
+        if staged.exists()
+            && let Some(_lock) = lock(&dir)
+            && ready().is_none()
+        {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
         // Files of older versions: the console updater (before 0.9.2), the daemon under its old name and FFmpeg's
         // device library (before 0.9.4).
         for old in ["vixeeny-updater.exe", "vixeeny-daemon.exe", "avdevice-63.dll"] {
@@ -937,10 +939,14 @@ pub fn clean_up() {
         remove_stale_ffmpeg_dlls(&dir);
         remove_empty_subdirs(&dir);
     }
-    // The installer that moved Vixeeny to Program Files.
+    // The installer that moved Vixeeny to Program Files, unless it downloads now.
     let setup = setup_dir();
-    let _ = std::fs::remove_dir_all(&setup);
-    let _ = std::fs::remove_file(setup.with_extension("turn"));
+    if setup.exists()
+        && let Ok(turn) = std::fs::OpenOptions::new().write(true).open(setup.with_extension("turn"))
+        && turn.try_lock().is_ok()
+    {
+        let _ = std::fs::remove_dir_all(&setup);
+    }
     state::trim_log();
 }
 
@@ -1036,17 +1042,16 @@ mod tests {
         let (staged, file) = (dir.path().join(STAGED), dir.path().join("update.json"));
         let whole =
             archive(&[("files.txt", "Vixeeny.exe\nvixeeny-app.exe\n"), (DAEMON, "1"), ("vixeeny-app.exe", "1")]);
-        let mut state = State::default();
-        stage(std::io::Cursor::new(whole), &staged, &mut state, &file, "9.0.0").unwrap();
+        stage(std::io::Cursor::new(whole), &staged, &file, "9.0.0").unwrap();
         assert_eq!(State::load(&file).ready.as_deref(), Some("9.0.0"));
         // The next version fails halfway: its daemon is there, not the rest.
         let mut cut = archive(&[("files.txt", "Vixeeny.exe\nvixeeny-app.exe\n"), (DAEMON, "2")]);
         cut.truncate(cut.len() / 2);
-        assert!(stage(std::io::Cursor::new(cut), &staged, &mut state, &file, "9.1.0").is_err());
+        assert!(stage(std::io::Cursor::new(cut), &staged, &file, "9.1.0").is_err());
         assert_eq!(State::load(&file).ready, None, "a mix of two versions would be installed");
         // Whole but for a file its list names.
         let short = archive(&[("files.txt", "Vixeeny.exe\nvixeeny-app.exe\n"), (DAEMON, "2")]);
-        assert!(stage(std::io::Cursor::new(short), &staged, &mut state, &file, "9.1.0").is_err());
+        assert!(stage(std::io::Cursor::new(short), &staged, &file, "9.1.0").is_err());
         assert!(!complete(&staged));
         assert_eq!(State::load(&file).ready, None);
     }

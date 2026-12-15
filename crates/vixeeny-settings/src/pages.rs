@@ -1853,7 +1853,7 @@ fn replay_estimate(env: &Env, config: &Config) -> Option<String> {
     let size = validate::output_size(&video.resolution, (cw, ch)).unwrap_or((cw, ch));
     let bytes = replay::expected_bytes(
         replay::profile_kbps(&video, encoder, size),
-        config.replay.duration_seconds + config.replay.after(),
+        config.replay.duration_seconds.saturating_add(config.replay.after()),
     );
     let key = match config.replay.storage.as_str() {
         "ram" | "disk" => Key::ReplayEstimate,

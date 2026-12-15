@@ -887,6 +887,8 @@ impl Recording {
             }
             Err(e) => {
                 tracing::error!("cannot start the replay buffer: {e:#}");
+                let text = toast::failure_text(&e, lang(&config.general.language));
+                toast::notify(config, &toast::Toast::Failed(toast::Failed::ReplayStart, text));
                 // Not again for this game.
                 self.declined = Some(game.pid);
                 false
@@ -1181,6 +1183,10 @@ fn run() -> anyhow::Result<()> {
     }
     // Dropped last, whatever ends the app: the replay files being written are completed first.
     let _saves = record::SavesDone;
+    // What an app that was killed left of the games it had closed: nothing else would delete it.
+    if let Some(parked) = vixeeny_common::paths::cache_dir().map(|d| d.join("parked-replay")) {
+        let _ = std::fs::remove_dir_all(parked);
+    }
     let mut recording = Recording { look: Some(look), ..Recording::default() };
     // The daemon started this process for an action: it comes on the command line, not over the connection (it is not
     // queued on the daemon's side).
