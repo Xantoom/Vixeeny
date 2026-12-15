@@ -796,18 +796,20 @@ fn plan(
         _ => Chroma::C420,
     };
     let preset = PresetName::from_setting(&profile.preset).unwrap_or(PresetName::Balanced);
+    // As the settings show it: a rate from another machine or an older list is the offered one nearest to it.
+    let fps = validate::recording_fps(profile.fps, vixeeny_platform::max_refresh_hz());
     // What the GPU's encoder has: B-frames, look-ahead, temporal AQ, its speed.
     let tools = probe.as_ref().and_then(|p| p.tools(&encoder.id));
     let mut options = if profile.preset == "custom" {
         encoder.custom_options(&profile.params)
     } else {
-        encoder.preset_options(preset, output_size, profile.fps, tools)
+        encoder.preset_options(preset, output_size, fps, tools)
     };
     encoder.fit_tools(
         &mut options,
         tools,
         profile.preset == "custom" || preset != PresetName::Performance,
-        u64::from(output_size.0) * u64::from(output_size.1) * u64::from(profile.fps.max(1)),
+        u64::from(output_size.0) * u64::from(output_size.1) * u64::from(fps),
     );
     // An SDR monitor has nothing to preserve: such a recording stays SDR.
     let hdr = keeps_hdr;
@@ -850,7 +852,7 @@ fn plan(
         output_size,
         crop,
         zone,
-        fps: Fps::whole(profile.fps.clamp(1, 240)),
+        fps: Fps::whole(fps),
         depth,
         chroma,
         hdr,

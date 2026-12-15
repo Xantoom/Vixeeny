@@ -38,14 +38,6 @@ fn remember_split(split: &mut vixeeny_common::config::Split) {
     }
 }
 
-/// The frame rates a recording can have (those above the fastest monitor are not offered).
-const FRAME_RATES: [u32; 3] = [30, 60, 120];
-
-/// The offered frame rate closest to `fps` (a setting from another machine or an older list).
-fn fps_option(fps: u32, offered: &[u32]) -> u32 {
-    offered.iter().copied().min_by_key(|f| f.abs_diff(fps)).unwrap_or(60)
-}
-
 fn hdr_on(setting: &str) -> bool {
     matches!(setting, "keep_hdr" | "hdr")
 }
@@ -864,16 +856,13 @@ fn video_settings(env: &Env, config: &Config, replay: bool) -> Vec<Row> {
         },
         |c, v| c.video.resolution = v,
     ));
-    // Above 60 fps only what a monitor shows.
-    let max = env.display.max_refresh.max(60);
-    // (A 239.76 Hz monitor reads 239: one more lets 240 through.)
-    let rates: Vec<u32> = FRAME_RATES.iter().copied().filter(|f| *f <= max + 1).collect();
-    let offered = rates.clone();
+    // Above 60 fps only what a monitor shows; the recording uses the one shown (`validate::recording_fps`).
+    let max_refresh = env.display.max_refresh;
     rows.push(choice(
         "fps",
         t(Key::SetFps),
-        rates.iter().map(|f| opt(&f.to_string(), format!("{f} fps"))).collect(),
-        move |c| fps_option(c.video.fps, &offered).to_string(),
+        validate::offered_fps(max_refresh).iter().map(|f| opt(&f.to_string(), format!("{f} fps"))).collect(),
+        move |c| validate::recording_fps(c.video.fps, max_refresh).to_string(),
         |c, v| c.video.fps = v.parse().unwrap_or(60),
     ));
     rows.push(toggle("video_cursor", t(Key::SetShowCursor), |c| c.video.show_cursor, |c, v| c.video.show_cursor = v));

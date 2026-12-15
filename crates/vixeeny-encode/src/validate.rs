@@ -358,3 +358,36 @@ pub fn pick_auto_for<'a>(
             .min_by_key(|e| (Some(e.family) != family, e.family.preference()))
     })
 }
+
+/// The frame rates a recording is offered at (those above the fastest monitor are not).
+pub const FRAME_RATES: [u32; 3] = [30, 60, 120];
+
+/// The frame rates offered on screens that refresh up to `max_refresh` Hz: up to 60 whatever they show.
+pub fn offered_fps(max_refresh: u32) -> Vec<u32> {
+    // (A 239.76 Hz monitor reads 239: one more lets 240 through.)
+    let max = max_refresh.max(60) + 1;
+    FRAME_RATES.into_iter().filter(|f| *f <= max).collect()
+}
+
+/// The frame rate recorded for a setting of `fps` (one from another machine, or an older list): the offered one nearest
+/// to it, as the settings show it.
+pub fn recording_fps(fps: u32, max_refresh: u32) -> u32 {
+    offered_fps(max_refresh).into_iter().min_by_key(|f| f.abs_diff(fps)).unwrap_or(60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The settings show the nearest offered rate: the recording uses it, not the raw value (144 from another machine).
+    #[test]
+    fn a_frame_rate_not_offered_records_at_the_one_shown() {
+        assert_eq!(offered_fps(60), [30, 60]);
+        assert_eq!(offered_fps(239), [30, 60, 120]);
+        assert_eq!(recording_fps(144, 60), 60);
+        assert_eq!(recording_fps(144, 165), 120);
+        assert_eq!(recording_fps(24, 60), 30);
+        assert_eq!(recording_fps(0, 60), 30);
+        assert_eq!(recording_fps(60, 30), 60, "up to 60 whatever the screen");
+    }
+}
