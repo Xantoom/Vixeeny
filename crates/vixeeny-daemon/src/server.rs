@@ -197,7 +197,5 @@ fn connection(stream: Stream, id: u64, tx: &EventTx, link: &AppLink) -> Result<(
 
 /// Tells a running daemon to open the settings (second launch). Returns the I/O result.
 pub fn ask_running_daemon(endpoint: &ipc::Endpoint, request: ipc::ControlRequest) -> io::Result<()> {
-    let mut stream = endpoint.connect()?;
-    ipc::write_msg(&mut stream, &Hello::Control(request)).map_err(io::Error::other)?;
-    ipc::read_msg::<_, ControlReply>(&mut stream).map(|_| ()).map_err(io::Error::other)
+    endpoint.send_control(request).map(|_| ())
 }

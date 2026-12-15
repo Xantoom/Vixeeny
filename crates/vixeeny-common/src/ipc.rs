@@ -224,6 +224,15 @@ impl Endpoint {
         (older != Self::current_user()).then_some(older)
     }
 
+    /// Sends a one-shot control request to the running daemon and returns its reply.
+    pub fn send_control(&self, request: ControlRequest) -> io::Result<ControlReply> {
+        let mut stream = self.connect()?;
+        write_msg(&mut stream, &Hello::Control(request)).map_err(io::Error::other)?;
+        read_msg::<_, ControlReply>(&mut stream)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed control connection"))
+    }
+
     /// Asks the daemon here to stop the way an update does; returns its process, which ends now or once a recording is
     /// finished. `Ok(None)`: no daemon of this user answers here.
     pub fn ask_to_quit(&self) -> Result<Option<u32>, IpcError> {

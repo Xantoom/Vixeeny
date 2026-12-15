@@ -71,16 +71,14 @@ impl Spawner for ProcessSpawner {
             let status = child.wait();
             let code = status.as_ref().ok().and_then(std::process::ExitStatus::code);
             // What a crash was (the app's own errors are in its log).
+            let crash = code.filter(|c| *c != 0).and_then(|c| vixeeny_platform::crash::describe_exit(c as u32));
             if let Some(code) = code.filter(|c| *c != 0).map(|c| c as u32) {
-                match vixeeny_platform::crash::describe_exit(code) {
-                    Some(what) => {
-                        tracing::error!("the app crashed: exception 0x{code:08x} ({what})");
-                    }
+                match crash {
+                    Some(what) => tracing::error!("the app crashed: exception 0x{code:08x} ({what})"),
                     None => tracing::warn!("the app exited with code {code}"),
                 }
             }
-            let crashed = code.is_some_and(|c| c != 0 && vixeeny_platform::crash::describe_exit(c as u32).is_some());
-            tx.send(Event::AppExited { id, crashed });
+            tx.send(Event::AppExited { id, crashed: crash.is_some() });
         })?;
         Ok(())
     }

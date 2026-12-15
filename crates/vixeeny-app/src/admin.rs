@@ -16,16 +16,11 @@ pub fn run_child(args: &[String]) -> anyhow::Result<()> {
             // The settings window shows again once Vixeeny has the rights: the one that asked must be gone by then, or
             // it would take the new one's place.
             if let Some(pid) = args.get(1).and_then(|p| p.parse().ok()) {
-                let (ended, end) = std::sync::mpsc::channel();
-                if vixeeny_platform::on_process_exit(pid, move || {
-                    let _ = ended.send(());
-                }) {
-                    let _ = end.recv_timeout(Duration::from_secs(10));
-                }
+                let _ = vixeeny_platform::wait_process_exit(pid, Some(Duration::from_secs(10)));
             }
             if let Err(e) = register() {
                 // Vixeeny goes on as it was; the settings show that nothing changed.
-                let _ = vixeeny_updater::client::tell_daemon(ControlRequest::OpenSettings);
+                let _ = vixeeny_common::ipc::Endpoint::current_user().send_control(ControlRequest::OpenSettings);
                 return Err(e);
             }
             // Started again from here, with the rights.

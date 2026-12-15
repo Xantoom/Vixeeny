@@ -41,11 +41,7 @@ fn stop_older_daemon() {
         }
     };
     tracing::info!("stopping the daemon of an older version (process {pid})");
-    let (ended, end) = std::sync::mpsc::channel();
-    if vixeeny_platform::on_process_exit(pid, move || {
-        let _ = ended.send(());
-    }) && end.recv_timeout(std::time::Duration::from_secs(30)).is_err()
-    {
+    if vixeeny_platform::wait_process_exit(pid, Some(std::time::Duration::from_secs(30))) == Some(false) {
         tracing::warn!("the daemon of an older version is still running");
     }
 }

@@ -599,28 +599,10 @@ fn format_seconds(t: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// Lower case, without accents: what a search compares.
-fn fold(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'ö' | 'õ' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            c => c,
-        })
-        .collect()
-}
-
 /// How well `name` (and its `keywords`) answers `query` (folded): its start first, then a word's start, then anywhere;
 /// `None`: not at all.
 fn rank(name: &str, keywords: &str, query: &str) -> Option<u8> {
-    let name = fold(name);
+    let name = vixeeny_settings::folded(name);
     if name.starts_with(query) {
         return Some(0);
     }
@@ -652,7 +634,7 @@ fn preset_items(options: &ExportOptions, choice: &ExportChoice, custom: &str, se
         rows.push((Item { key: CUSTOM.into(), label: custom.into(), detail, mark, group: String::new() }, ""));
     }
     rows.extend(presets.map(|p| (item(p), p.keywords.as_str())));
-    let query = fold(search.trim());
+    let query = vixeeny_settings::folded(search.trim());
     if query.is_empty() {
         return rows.into_iter().map(|(i, _)| i).collect();
     }
@@ -2661,7 +2643,7 @@ mod tests {
         assert_eq!(keys(&preset_items(&o, &choice, "Custom", "t"))[..3], ["tiktok", "threads", "telegram"]);
         assert_eq!(keys(&preset_items(&o, &choice, "Custom", "orîg")), [ORIGINAL]);
         assert!(preset_items(&o, &choice, "Custom", "myspace").is_empty());
-        assert_eq!(fold("Équilibré"), "equilibre");
+        assert_eq!(vixeeny_settings::folded("Équilibré"), "equilibre");
     }
 
     #[test]

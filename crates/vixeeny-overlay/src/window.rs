@@ -130,6 +130,11 @@ pub fn create_popup(proc: WndProc, geometry: PhysicalRect, focus: Focus, capture
         Focus::Never => WS_EX_NOACTIVATE,
     };
     let hwnd = popup_window(POPUP_CLASS, ex, geometry)?;
+    apply_capture(hwnd, capture);
+    Ok(hwnd)
+}
+
+fn apply_capture(hwnd: HWND, capture: Capture) {
     match capture {
         Capture::Shown => {}
         Capture::Hidden => {
@@ -144,17 +149,13 @@ pub fn create_popup(proc: WndProc, geometry: PhysicalRect, focus: Focus, capture
             }
         }
     }
-    Ok(hwnd)
 }
 
 /// A cloaked, hidden window of its own over `rect` (physical pixels): in the taskbar and Alt+Tab, under the windows
 /// that come after it, with rounded corners on Windows 11.
 pub fn create_app_window(proc: WndProc, rect: PhysicalRect, title: &str) -> Result<HWND> {
     use windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON,
-        SM_CXSMICON, SendMessageW, WM_SETICON, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_SYSMENU,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_SYSMENU};
     if !register(POPUP_CLASS, proc, &POPUP_DONE) {
         return Err(windows::core::Error::from_thread());
     }
@@ -166,17 +167,9 @@ pub fn create_app_window(proc: WndProc, rect: PhysicalRect, title: &str) -> Resu
         PCWSTR(title.as_ptr()),
         rect,
     )?;
-    // SAFETY: attributes are set on the window just created.
+    vixeeny_platform::set_exe_icon(vixeeny_platform::WindowId(hwnd.0 as usize as u64));
+    // SAFETY: attribute set on the window just created.
     unsafe {
-        // The executable's icon, for the taskbar and Alt+Tab (the class has none): shared, loaded once per size.
-        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
-            let size = GetSystemMetrics(metric);
-            // MAKEINTRESOURCE(1).
-            let name = PCWSTR(std::ptr::without_provenance(1));
-            if let Ok(icon) = LoadImageW(Some(instance()), name, IMAGE_ICON, size, size, LR_DEFAULTCOLOR | LR_SHARED) {
-                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
-            }
-        }
         // DWMWCP_ROUND.
         let round = 2_i32;
         let _ = DwmSetWindowAttribute(
@@ -213,20 +206,7 @@ pub fn create_titled_window(
     vixeeny_platform::set_exe_icon(id);
     let _ = vixeeny_platform::style_window(id, look.dark, look.caption());
     let mica = vixeeny_platform::transparency_effects() && vixeeny_platform::mica(id);
-    match capture {
-        Capture::Shown => {}
-        Capture::Hidden => {
-            // SAFETY: plain call on the window just created.
-            if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
-                tracing::error!("a window cannot be excluded from the capture: {e}");
-            }
-        }
-        Capture::Own => {
-            if !vixeeny_platform::own_windows::mark(hwnd.0 as isize) {
-                tracing::error!("a window cannot be excluded from the capture");
-            }
-        }
-    }
+    apply_capture(hwnd, capture);
     Ok((hwnd, mica))
 }
 

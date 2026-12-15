@@ -77,11 +77,7 @@ impl Drop for Widget {
         let _ = self.stdin.write_all(ToWidget::Quit.to_line().as_bytes());
         let _ = self.stdin.flush();
         // It exits by itself (Windows tells when); do not leave a pill on screen if it does not within a second.
-        let (tx, rx) = std::sync::mpsc::channel();
-        if vixeeny_platform::on_process_exit(self.child.id(), move || {
-            let _ = tx.send(());
-        }) && rx.recv_timeout(Duration::from_secs(1)).is_ok()
-        {
+        if vixeeny_platform::wait_process_exit(self.child.id(), Some(Duration::from_secs(1))) == Some(true) {
             let _ = self.child.wait();
             return;
         }

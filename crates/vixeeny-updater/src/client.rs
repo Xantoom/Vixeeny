@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use vixeeny_common::ipc::{self, ControlReply, ControlRequest, Endpoint, Hello};
+use vixeeny_common::ipc::{ControlRequest, Endpoint};
 
 use crate::release::{Manifest, manifest_url};
 use crate::state::{self, State, log};
@@ -623,9 +623,7 @@ pub fn download(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<String> {
 }
 
 fn control(request: ControlRequest) -> std::io::Result<()> {
-    let mut stream = Endpoint::current_user().connect()?;
-    ipc::write_msg(&mut stream, &Hello::Control(request)).map_err(std::io::Error::other)?;
-    ipc::read_msg::<_, ControlReply>(&mut stream).map(|_| ()).map_err(std::io::Error::other)
+    Endpoint::current_user().send_control(request).map(|_| ())
 }
 
 /// Asks the daemon to quit, then waits until its process is gone: at once, or at the end of a recording (the update
@@ -641,20 +639,11 @@ pub fn stop_daemon(limit: Option<Duration>) -> anyhow::Result<()> {
 }
 
 fn wait_for_exit(pid: u32, limit: Option<Duration>) -> anyhow::Result<()> {
-    let (ended, end) = std::sync::mpsc::channel();
-    anyhow::ensure!(
-        vixeeny_platform::on_process_exit(pid, move || {
-            let _ = ended.send(());
-        }),
-        "cannot wait for Vixeeny to stop"
-    );
-    match limit {
-        Some(limit) => anyhow::ensure!(end.recv_timeout(limit).is_ok(), "Vixeeny is still running"),
-        None => {
-            let _ = end.recv();
-        }
+    match vixeeny_platform::wait_process_exit(pid, limit) {
+        Some(true) => Ok(()),
+        Some(false) => anyhow::bail!("Vixeeny is still running"),
+        None => anyhow::bail!("cannot wait for Vixeeny to stop"),
     }
-    Ok(())
 }
 
 /// Starts the daemon in `dir` and waits until it says it runs (`Ok(true)`), it ends, or it stays silent for

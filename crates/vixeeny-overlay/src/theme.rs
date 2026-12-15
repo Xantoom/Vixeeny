@@ -27,6 +27,16 @@ impl Rgba {
         Self([r, g, b, a])
     }
 
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self([
+            self.0[0] + (other.0[0] - self.0[0]) * t,
+            self.0[1] + (other.0[1] - self.0[1]) * t,
+            self.0[2] + (other.0[2] - self.0[2]) * t,
+            self.0[3] + (other.0[3] - self.0[3]) * t,
+        ])
+    }
+
     /// Adjusts lightness in HSL (matches Windows 11 `AccentLight2` / `AccentDark1` pastel accent shading).
     fn with_lightness(self, l: f32) -> Self {
         let [r, g, b, a] = self.0;

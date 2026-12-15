@@ -178,14 +178,6 @@ pub fn paint_button(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'
 pub fn paint_toggle_anim(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, progress: f32, state: ControlState) -> Result<()> {
     let p = progress.clamp(0.0, 1.0);
     let radius = b.h * 0.5;
-    let lerp = |a: Rgba, b: Rgba, k: f32| {
-        Rgba([
-            a.0[0] + (b.0[0] - a.0[0]) * k,
-            a.0[1] + (b.0[1] - a.0[1]) * k,
-            a.0[2] + (b.0[2] - a.0[2]) * k,
-            a.0[3] + (b.0[3] - a.0[3]) * k,
-        ])
-    };
     let (track, border, knob) = if state == ControlState::Disabled {
         (t.control, Some(t.control_stroke), t.text_off)
     } else {
@@ -199,9 +191,9 @@ pub fn paint_toggle_anim(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, progress: f
             ControlState::Hover => t.accent_hover,
             _ => t.accent,
         };
-        let track = lerp(off_fill, on_fill, p);
+        let track = off_fill.lerp(on_fill, p);
         let border = (p < 0.99).then_some(t.stroke_strong.with_alpha(t.stroke_strong.0[3] * (1.0 - p)));
-        let knob = lerp(t.text_2, t.on_accent, p);
+        let knob = t.text_2.lerp(t.on_accent, p);
         (track, border, knob)
     };
     c.fill_round(b.d2d(), radius, track)?;

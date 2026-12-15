@@ -1013,6 +1013,26 @@ pub fn on_game_windows(pid: u32, changed: impl Fn() + Send + 'static) -> Option<
 
 /// Calls `ended` on a thread of its own when process `pid` ends (at once if it already has). `false` when it cannot be
 /// watched: no thread, or a process that runs but may not be opened (a protected one) — `ended` is then never called.
+/// Blocks the calling thread until process `pid` exits or `timeout` elapses. Returns `Some(true)` if the process ended
+/// (or was already gone), `Some(false)` on timeout, and `None` if the process could not be opened.
+pub fn wait_process_exit(pid: u32, timeout: Option<std::time::Duration>) -> Option<bool> {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{INFINITE, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: `OpenProcess` returns an owned handle closed below.
+    let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(h) => h,
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Some(true),
+        Err(_) => return None,
+    };
+    let ms = timeout.map_or(INFINITE, |d| u32::try_from(d.as_millis()).unwrap_or(INFINITE - 1));
+    // SAFETY: `handle` is a live process handle owned by this function.
+    let waited = unsafe { WaitForSingleObject(handle, ms) };
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { CloseHandle(handle) };
+    Some(waited == WAIT_OBJECT_0)
+}
+
+/// Calls `ended` on a background thread once process `pid` exits. Returns `false` if the process cannot be opened.
 pub fn on_process_exit(pid: u32, ended: impl FnOnce() + Send + 'static) -> bool {
     use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
     use windows::Win32::System::Threading::{INFINITE, PROCESS_SYNCHRONIZE, WaitForSingleObject};

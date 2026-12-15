@@ -10,7 +10,6 @@ use std::sync::mpsc::channel;
 
 use anyhow::{Context, bail};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
@@ -28,7 +27,6 @@ use crate::server::{self, EventTx, Waker};
 use crate::supervisor::ProcessSpawner;
 
 const WM_WAKE: u32 = WM_APP;
-const LOCALE_NAME_MAX_LENGTH: usize = 85;
 
 type DaemonRuntime = Runtime<Tray, ProcessSpawner>;
 
@@ -79,14 +77,6 @@ impl Games for ForegroundGames {
     fn same_game(&self, pid: u32, game: u32) -> bool {
         vixeeny_platform::games::part_of_game(pid, game)
     }
-}
-
-fn os_locale() -> Option<String> {
-    let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
-    // SAFETY: the buffer is valid for writes and its length is passed to the call.
-    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
-    let len = usize::try_from(len).ok()?.checked_sub(1)?; // drop the NUL
-    String::from_utf16(buf.get(..len)?).ok()
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -146,7 +136,7 @@ pub fn run(startup: Startup) -> anyhow::Result<()> {
     let (sender, receiver) = channel();
     let tx = EventTx::new(sender, waker);
 
-    let os_locale = os_locale();
+    let os_locale = vixeeny_platform::user_locale();
     let lang = vixeeny_common::i18n::Lang::resolve(&config.general.language, os_locale.as_deref());
     let tray = Tray::new(lang, &tx)?;
     let hotkeys = Hotkeys::new(&tx)?;

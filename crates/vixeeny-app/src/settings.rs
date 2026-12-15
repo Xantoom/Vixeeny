@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use anyhow::Context;
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::{Key, Lang, tr};
-use vixeeny_common::ipc::{self, ControlRequest, Endpoint, Hello};
+use vixeeny_common::ipc::{ControlRequest, Endpoint};
 use vixeeny_overlay::settings::{Bell, Line, PanelHandle, SettingsPanel, UpdateStage, UpdateView};
 use vixeeny_settings::Section;
 use vixeeny_updater::client;
@@ -124,15 +124,8 @@ fn reload_worker() -> &'static std::sync::mpsc::Sender<Option<std::sync::mpsc::S
                         }
                     }
                 }
-                if need_reload {
-                    let result = Endpoint::current_user().connect().and_then(|mut stream| {
-                        ipc::write_msg(&mut stream, &Hello::Control(ControlRequest::ReloadConfig))
-                            .map_err(std::io::Error::other)?;
-                        ipc::read_msg::<_, ipc::ControlReply>(&mut stream).map(|_| ()).map_err(std::io::Error::other)
-                    });
-                    if let Err(e) = result {
-                        tracing::debug!("the daemon was not told about the new settings: {e}");
-                    }
+                if need_reload && let Err(e) = Endpoint::current_user().send_control(ControlRequest::ReloadConfig) {
+                    tracing::debug!("the daemon was not told about the new settings: {e}");
                 }
                 if let Some(done) = flush {
                     let _ = done.send(());
@@ -941,12 +934,7 @@ fn pause_hotkeys(paused: bool) {
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
         let thread = std::thread::spawn(move || {
             for paused in rx {
-                let told = Endpoint::current_user().connect().and_then(|mut stream| {
-                    ipc::write_msg(&mut stream, &Hello::Control(ControlRequest::PauseHotkeys(paused)))
-                        .map_err(std::io::Error::other)?;
-                    ipc::read_msg::<_, ipc::ControlReply>(&mut stream).map(|_| ()).map_err(std::io::Error::other)
-                });
-                if let Err(e) = told {
+                if let Err(e) = Endpoint::current_user().send_control(ControlRequest::PauseHotkeys(paused)) {
                     tracing::debug!("the daemon was not told about the shortcuts: {e}");
                 }
             }

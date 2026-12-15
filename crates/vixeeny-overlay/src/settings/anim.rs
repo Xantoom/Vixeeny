@@ -47,13 +47,7 @@ fn cubic_bezier_y(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
 
 /// Linearly interpolates two colours.
 pub fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let t = t.clamp(0.0, 1.0);
-    Rgba([
-        a.0[0] + (b.0[0] - a.0[0]) * t,
-        a.0[1] + (b.0[1] - a.0[1]) * t,
-        a.0[2] + (b.0[2] - a.0[2]) * t,
-        a.0[3] + (b.0[3] - a.0[3]) * t,
-    ])
+    a.lerp(b, t)
 }
 
 struct Track {
