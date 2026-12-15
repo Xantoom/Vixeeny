@@ -133,7 +133,7 @@ impl State {
         } else {
             Some(self.gfx.paragraph(&self.texts.message, 13.0 * u, false, text_w)?)
         };
-        let msg_h = msg_p.as_ref().map_or(0.0, |p| p.height + 8.0 * u);
+        let msg_h = msg_p.as_ref().map_or(0.0, |p| p.height.ceil() + (8.0 * u).round());
         let notes_h = measure_notes(&self.gfx, u, &self.texts.notes, text_w)?;
         let total_h = inner_pad * 2.0 + msg_h + notes_h;
         self.max_scroll = (total_h - card_box.h).max(0.0);
@@ -172,11 +172,11 @@ impl State {
 
             paint_card(c, &t, u, card_box)?;
             c.push_round_clip(card_box.inset(1.0, 1.0).d2d(), (7.0 * u).round())?;
-            let mut y = card_box.y + inner_pad - scroll_y;
+            let mut y = (card_box.y + inner_pad - scroll_y).round();
             let x = card_box.x + inner_pad;
             if let Some(mp) = &msg_p {
                 c.text_layout(&mp.layout, x, y, t.text_2)?;
-                y += mp.height + 8.0 * u;
+                y += mp.height.ceil() + (8.0 * u).round();
             }
             paint_notes(c, &t, u, notes, x, y, text_w)?;
             c.pop_layer();

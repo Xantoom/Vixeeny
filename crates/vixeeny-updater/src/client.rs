@@ -485,6 +485,12 @@ fn latest(agent: &ureq::Agent) -> anyhow::Result<Option<Release>> {
     }
 }
 
+/// Whether `api_rel` from GitHub's REST API is missing the archive signature or French release notes and therefore
+/// still needs `latest.json` (which costs an extra `github.com` → CDN redirect round-trip).
+fn needs_manifest(release: &Release) -> bool {
+    release.files(PLATFORM).is_none() || release.notes_fr.is_empty()
+}
+
 /// Asks GitHub for the latest release and records the answer. `Some` when it is newer than this version.
 pub fn check() -> anyhow::Result<Option<Release>> {
     let path = state_path()?;
@@ -503,10 +509,10 @@ pub fn check() -> anyhow::Result<Option<Release>> {
         }
         Ok(ApiCheck::Fresh { release: Some(api_rel), etag }) => {
             new_etag = Some(etag);
-            // Fetch `latest.json` (1 redirect) only when this version is newer and not already cached with full notes.
+            // Fetch `latest.json` only when the API body does not already carry the signature and localized notes.
             let already_have = known.available.as_ref().is_some_and(|r| r.version == api_rel.version)
                 || known.installed.as_ref().is_some_and(|r| r.version == api_rel.version);
-            if !already_have && is_newer(CURRENT, &api_rel.version) {
+            if !already_have && is_newer(CURRENT, &api_rel.version) && needs_manifest(&api_rel) {
                 Some(fetch_manifest(&pool, Some(&api_rel.version)).unwrap_or(api_rel))
             } else {
                 Some(api_rel)
@@ -605,8 +611,12 @@ pub fn download(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<String> {
     // Nothing is unpacked before the checks pass; a file that fails them is downloaded anew. The file is held read only
     // from the check to the unpacking, so what is unpacked is what was checked.
     let mut held = read_only(&part)?;
-    let checked =
-        verify::check(std::io::BufReader::new(&held), &files.archive.name, files.signature, verify::PUBLIC_KEY);
+    let checked = verify::check(
+        std::io::BufReader::with_capacity(256 * 1024, &held),
+        &files.archive.name,
+        files.signature,
+        verify::PUBLIC_KEY,
+    );
     if let Err(e) = checked {
         drop(held);
         let _ = std::fs::remove_file(&part);
@@ -615,7 +625,7 @@ pub fn download(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<String> {
     // The files ready to install are replaced only while no install reads them.
     let _installing = lock(&install_dir()?).context("an update is being installed")?;
     held.seek(SeekFrom::Start(0))?;
-    stage(std::io::BufReader::new(&held), &install_dir()?.join(STAGED), &path, &release.version)?;
+    stage(std::io::BufReader::with_capacity(256 * 1024, &held), &install_dir()?.join(STAGED), &path, &release.version)?;
     drop(held);
     let _ = std::fs::remove_dir_all(&folder);
     log(&format!("{} is ready", release.version));
@@ -734,7 +744,8 @@ pub fn download_setup(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<Setu
     fetch_file(&agent, &setup.url, &path, 300 << 20, setup.size, progress)?;
     // Read only from now on, by everyone (Windows starts it all the same).
     let held = read_only(&path)?;
-    let checked = verify::check(std::io::BufReader::new(&held), &setup.name, signature, verify::PUBLIC_KEY);
+    let checked =
+        verify::check(std::io::BufReader::with_capacity(256 * 1024, &held), &setup.name, signature, verify::PUBLIC_KEY);
     if let Err(e) = checked {
         drop(held);
         let _ = std::fs::remove_dir_all(&folder);
@@ -1043,6 +1054,24 @@ mod tests {
         assert!(stage(std::io::Cursor::new(short), &staged, &file, "9.1.0").is_err());
         assert!(!complete(&staged));
         assert_eq!(State::load(&file).ready, None);
+    }
+
+    #[test]
+    fn complete_api_release_skips_redundant_manifest_fetch() {
+        let name = crate::release::portable_name("9.0.0", PLATFORM);
+        let mut complete = Release {
+            version: "9.0.0".into(),
+            assets: vec![crate::release::Asset { name: name.clone(), url: "https://x/a.zip".into(), size: 10 }],
+            signatures: [(name, "SIG".into())].into(),
+            notes: "- Fix".into(),
+            notes_fr: "- Correction".into(),
+        };
+        assert!(!needs_manifest(&complete));
+        complete.notes_fr.clear();
+        assert!(needs_manifest(&complete));
+        complete.notes_fr = "- Correction".into();
+        complete.signatures.clear();
+        assert!(needs_manifest(&complete));
     }
 
     #[test]

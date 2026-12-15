@@ -49,6 +49,7 @@ const PORTABLE_FLAG: &str = "portable.flag";
 /// returns: the version is then marked ready, and a power cut must not leave it ready but half written.
 pub fn extract(zip: impl io::Read + io::Seek, dest: &Path) -> io::Result<()> {
     let mut archive = zip::ZipArchive::new(zip).map_err(io::Error::other)?;
+    let mut extracted = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(io::Error::other)?;
         let Some(relative) = entry.enclosed_name() else {
@@ -72,9 +73,39 @@ pub fn extract(zip: impl io::Read + io::Seek, dest: &Path) -> io::Result<()> {
         let file = std::fs::File::create(&out)?;
         let mut writer = io::BufWriter::with_capacity(256 * 1024, file);
         io::copy(&mut entry, &mut writer)?;
-        writer.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+        extracted.push(writer.into_inner().map_err(io::IntoInnerError::into_error)?);
     }
-    Ok(())
+    sync_all_files(&extracted)
+}
+
+/// Flushes every extracted file to stable storage concurrently so Windows NTFS does not serialize one full journal
+/// barrier per file.
+fn sync_all_files(files: &[std::fs::File]) -> io::Result<()> {
+    if files.len() <= 1 {
+        for file in files {
+            file.sync_all()?;
+        }
+        return Ok(());
+    }
+    let workers = files.len().min(8);
+    let chunk = files.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|slice| {
+                s.spawn(move || -> io::Result<()> {
+                    for file in slice {
+                        file.sync_all()?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().map_err(|_| io::Error::other("file sync worker panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 fn files_under(root: &Path) -> io::Result<Vec<PathBuf>> {

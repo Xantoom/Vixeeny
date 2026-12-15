@@ -134,6 +134,7 @@ fn renders_settings_pages_headless() {
             shortcut_error: None,
             mic_level: 0.0,
             update: &update,
+            indeterminate_phase: 0.5,
             notes_open: true,
             about_lines: &about_lines,
             extra: "",
@@ -144,5 +145,35 @@ fn renders_settings_pages_headless() {
         if let Some(d) = &dir {
             save_bgra_png(&d.join(name), w, h, &bgra);
         }
+    }
+}
+
+#[test]
+fn changelog_notes_snap_to_integer_pixels_and_match_measured_height() {
+    use crate::controls::{NoteKind, NoteLine, measure_notes, paint_notes};
+
+    let gfx = Gfx::shared().expect("gfx");
+    let t = Theme::new(Look::new(true, Some([0, 120, 212]), false));
+    let notes = vec![
+        NoteLine { kind: NoteKind::Heading, text: "Fixes".into() },
+        NoteLine {
+            kind: NoteKind::Item { level: 0 },
+            text: "A long changelog entry that wraps across multiple lines to test DirectWrite layout height.".into(),
+        },
+        NoteLine { kind: NoteKind::Item { level: 1 }, text: "Nested item".into() },
+        NoteLine { kind: NoteKind::Text, text: "Plain paragraph line.".into() },
+    ];
+    for u in [1.0_f32, 1.25, 1.5] {
+        let measured = measure_notes(&gfx, u, &notes, 320.0 * u).expect("measure");
+        assert_eq!(measured, measured.round(), "measured height must be an integer pixel at scale {u}");
+        let mut painted_h = 0.0;
+        let start_y = 12.4;
+        gfx.render(500, 400, |c| {
+            let end_y = paint_notes(c, &t, u, &notes, 20.0, start_y, 320.0 * u)?;
+            painted_h = end_y - start_y.round();
+            Ok(())
+        })
+        .expect("paint notes");
+        assert_eq!(painted_h, measured, "painted height must match measured height at scale {u}");
     }
 }

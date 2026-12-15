@@ -17,7 +17,7 @@ use windows::core::Result;
 use crate::controls::{
     Box2, ButtonProps, ButtonStyle, ControlState, ScrollMetrics, SliderProps, TextBoxProps, measure_button,
     measure_notes, paint_button, paint_button_danger, paint_card, paint_combo_box, paint_notes, paint_progress_bar,
-    paint_scrollbar, paint_slider_anim, paint_text_box_anim, paint_toggle_anim,
+    paint_progress_indeterminate, paint_scrollbar, paint_slider_anim, paint_text_box_anim, paint_toggle_anim,
 };
 use crate::gfx::{Align, Canvas, Font, Gfx, rect};
 use crate::theme::{Rgba, Theme};
@@ -127,6 +127,7 @@ pub(super) struct PaintInput<'a> {
     pub shortcut_error: Option<(ActionId, usize, &'a str)>,
     pub mic_level: f32,
     pub update: &'a UpdateView,
+    pub indeterminate_phase: f32,
     pub notes_open: bool,
     pub about_lines: &'a [Line],
     pub extra: &'a str,
@@ -248,7 +249,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
     let body_hits_start = hits.len();
     let body_tips_start = tip_zones.len();
     let view_y = (body_top, hf);
-    let page_y = body_top + page_y_off - inp.scroll_y;
+    let page_y = (body_top + page_y_off - inp.scroll_y).round();
     let mut y = page_y;
     let mut rows_top = 0.0;
 
@@ -294,7 +295,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         }
     }
 
-    let content_h = (y - body_top + inp.scroll_y + 32.0 * u).max(view_h);
+    let content_h = (y - page_y + (32.0 * u).round()).max(view_h);
     c.pop_clip();
 
     // Clip body hit targets and tooltip zones to the visible scroll viewport so scrolled-out rows cannot steal clicks
@@ -1680,7 +1681,8 @@ fn paint_update_card(
     };
     c.icon(icon, x + pad, y + (card_h - 20.0 * u) * 0.5, 20.0 * u, icon_col)?;
 
-    let has_progress = matches!(v.stage, UpdateStage::Downloading | UpdateStage::Restarting);
+    let indeterminate = v.stage == UpdateStage::Checking || (v.stage == UpdateStage::Downloading && v.progress <= 0.0);
+    let has_progress = indeterminate || matches!(v.stage, UpdateStage::Downloading | UpdateStage::Restarting);
     let show_btn = !v.action.is_empty()
         && !matches!(v.stage, UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::Restarting);
     let btn_size = if show_btn { Some(measure_button(c.gfx, u, &v.action, false)?) } else { None };
@@ -1699,9 +1701,14 @@ fn paint_update_card(
     c.pop_clip();
 
     if has_progress {
-        let target_p = if v.stage == UpdateStage::Restarting { 1.0 } else { v.progress };
-        let p = anim.target("upd:prog", target_p, 260, Ease::Out, inp.now);
-        paint_progress_bar(c, t, Box2::new(x + w - pad - right_w, y + (card_h - 4.0 * u) * 0.5, right_w, 4.0 * u), p)?;
+        let bar = Box2::new(x + w - pad - right_w, y + (card_h - 4.0 * u) * 0.5, right_w, 4.0 * u);
+        if indeterminate {
+            paint_progress_indeterminate(c, t, bar, inp.indeterminate_phase)?;
+        } else {
+            let target_p = if v.stage == UpdateStage::Restarting { 1.0 } else { v.progress };
+            let p = anim.target("upd:prog", target_p, 260, Ease::Out, inp.now);
+            paint_progress_bar(c, t, bar, p)?;
+        }
     } else if let Some((_, bh)) = btn_size {
         let bb = Box2::new(x + w - pad - right_w, y + (card_h - bh) * 0.5, right_w, bh);
         let style = if matches!(v.stage, UpdateStage::Available | UpdateStage::Ready) {
@@ -1766,7 +1773,15 @@ fn paint_notes_fold(
 
     if body_h > 2.0 {
         c.push_clip(rect(x, y + hdr_h, w, body_h));
-        paint_notes(c, t, u, &inp.update.notes, x + 52.0 * u, y + hdr_h + 2.0 * u, (w - 52.0 * u - pad).max(60.0))?;
+        paint_notes(
+            c,
+            t,
+            u,
+            &inp.update.notes,
+            x + 52.0 * u,
+            y + hdr_h + (2.0 * u).round(),
+            (w - 52.0 * u - pad).max(60.0),
+        )?;
         c.pop_clip();
     }
     Ok(y + card_h)

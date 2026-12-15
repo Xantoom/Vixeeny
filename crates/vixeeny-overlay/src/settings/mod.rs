@@ -280,6 +280,7 @@ struct Inner {
     scroll_y: f32,
     scroll_target: f32,
     scroll_pending: Option<f32>,
+    started: Instant,
     last_frame: Instant,
     max_scroll: f32,
     hits: Vec<Hit>,
@@ -342,9 +343,16 @@ impl Inner {
         self.scroll_target = target;
     }
 
+    fn update_indeterminate(&self) -> bool {
+        self.section == Section::Updates
+            && self.anim.enabled
+            && (self.update.stage == UpdateStage::Checking
+                || (self.update.stage == UpdateStage::Downloading && self.update.progress <= 0.0))
+    }
+
     /// Asks for the next frame while something moves.
     fn request_frame(&self, now: Instant) {
-        if self.anim.is_active(now) || self.scrolling() {
+        if self.anim.is_active(now) || self.scrolling() || self.update_indeterminate() {
             self.clock.request();
         }
     }
@@ -567,6 +575,11 @@ impl Inner {
             shortcut_error: self.shortcut_error.as_ref().map(|(a, s, m)| (*a, *s, m.as_str())),
             mic_level: self.mic_level,
             update: &self.update,
+            indeterminate_phase: if self.anim.enabled {
+                (now.saturating_duration_since(self.started).as_secs_f32() / 1.4).fract()
+            } else {
+                0.5
+            },
             notes_open: self.notes_open,
             about_lines: &self.about_lines,
             extra: if self.extra.0 == self.section { &self.extra.1 } else { "" },
@@ -1460,6 +1473,7 @@ impl SettingsPanel {
             scroll_y: 0.0,
             scroll_target: 0.0,
             scroll_pending: None,
+            started: Instant::now(),
             last_frame: Instant::now(),
             max_scroll: 0.0,
             hits: Vec::new(),

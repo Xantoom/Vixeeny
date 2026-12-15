@@ -230,6 +230,21 @@ pub fn paint_progress_bar(c: &Canvas<'_>, t: &Theme, b: Box2, fraction: f32) -> 
     Ok(())
 }
 
+/// Paints an indeterminate horizontal progress bar with a sliding highlight (`phase` in `0.0..1.0`).
+pub fn paint_progress_indeterminate(c: &Canvas<'_>, t: &Theme, b: Box2, phase: f32) -> Result<()> {
+    let r = b.h * 0.5;
+    c.fill_round(b.d2d(), r, t.control)?;
+    let seg_w = (b.w * 0.35).max(b.h);
+    let p = phase.rem_euclid(1.0);
+    // Smooth cubic ease-in-out so the bar glides gently across the track.
+    let eased = if p < 0.5 { 4.0 * p * p * p } else { 1.0 - (-2.0 * p + 2.0).powi(3) * 0.5 };
+    let sx = b.x - seg_w + (b.w + seg_w) * eased;
+    c.push_clip(b.d2d());
+    c.fill_round(rect(sx, b.y, seg_w, b.h), r, t.accent)?;
+    c.pop_clip();
+    Ok(())
+}
+
 /// Parameters for [`paint_slider_anim`].
 pub struct SliderProps {
     pub fraction: f32,
@@ -315,25 +330,31 @@ pub fn paint_scrollbar(c: &Canvas<'_>, t: &Theme, u: f32, track: Box2, m: Scroll
 }
 
 /// Measures the total height of `lines` laid out in `width` physical pixels.
+///
+/// Every vertical step is snapped to integer pixels so `paint_notes` places every paragraph at an integer `y` offset
+/// relative to the start of the notes, preventing Direct2D baseline snapping from wobbling lines during smooth scroll.
 pub fn measure_notes(gfx: &Gfx, u: f32, lines: &[NoteLine], width: f32) -> Result<f32> {
     let mut y = 0.0_f32;
+    let heading_before = (12.0 * u).round();
+    let para_gap = (6.0 * u).round();
+    let item_gap = (4.0 * u).round();
     for (i, line) in lines.iter().enumerate() {
         match line.kind {
             NoteKind::Heading => {
                 if i > 0 {
-                    y += 12.0 * u;
+                    y += heading_before;
                 }
                 let p = gfx.paragraph(&line.text, 14.0 * u, true, width.max(20.0))?;
-                y += p.height + 6.0 * u;
+                y += p.height.ceil() + para_gap;
             }
             NoteKind::Text => {
                 let p = gfx.paragraph(&line.text, 13.0 * u, false, width.max(20.0))?;
-                y += p.height + 6.0 * u;
+                y += p.height.ceil() + para_gap;
             }
             NoteKind::Item { level } => {
                 let indent = (14.0 + f32::from(level) * 14.0) * u;
                 let p = gfx.paragraph(&line.text, 13.0 * u, false, (width - indent).max(20.0))?;
-                y += p.height + 4.0 * u;
+                y += p.height.ceil() + item_gap;
             }
         }
     }
@@ -341,37 +362,34 @@ pub fn measure_notes(gfx: &Gfx, u: f32, lines: &[NoteLine], width: f32) -> Resul
 }
 
 /// Paints release notes starting at `(x, y)` in `width` physical pixels; returns final `y`.
-pub fn paint_notes(
-    c: &Canvas<'_>,
-    t: &Theme,
-    u: f32,
-    lines: &[NoteLine],
-    x: f32,
-    mut y: f32,
-    width: f32,
-) -> Result<f32> {
+pub fn paint_notes(c: &Canvas<'_>, t: &Theme, u: f32, lines: &[NoteLine], x: f32, y: f32, width: f32) -> Result<f32> {
+    let mut y = y.round();
+    let heading_before = (12.0 * u).round();
+    let para_gap = (6.0 * u).round();
+    let item_gap = (4.0 * u).round();
+    let bullet_dy = (8.5 * u).round();
     for (i, line) in lines.iter().enumerate() {
         match line.kind {
             NoteKind::Heading => {
                 if i > 0 {
-                    y += 12.0 * u;
+                    y += heading_before;
                 }
                 let p = c.gfx.paragraph(&line.text, 14.0 * u, true, width.max(20.0))?;
                 c.text_layout(&p.layout, x, y, t.text)?;
-                y += p.height + 6.0 * u;
+                y += p.height.ceil() + para_gap;
             }
             NoteKind::Text => {
                 let p = c.gfx.paragraph(&line.text, 13.0 * u, false, width.max(20.0))?;
                 c.text_layout(&p.layout, x, y, t.text_2)?;
-                y += p.height + 6.0 * u;
+                y += p.height.ceil() + para_gap;
             }
             NoteKind::Item { level } => {
                 let indent = (14.0 + f32::from(level) * 14.0) * u;
                 let bullet_x = x + (4.0 + f32::from(level) * 14.0) * u;
                 let p = c.gfx.paragraph(&line.text, 13.0 * u, false, (width - indent).max(20.0))?;
-                c.fill_circle(bullet_x, y + 8.5 * u, 2.0 * u, t.text_3)?;
+                c.fill_circle(bullet_x, y + bullet_dy, 2.0 * u, t.text_3)?;
                 c.text_layout(&p.layout, x + indent, y, t.text)?;
-                y += p.height + 4.0 * u;
+                y += p.height.ceil() + item_gap;
             }
         }
     }
