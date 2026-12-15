@@ -85,6 +85,12 @@ pub fn is_game(exe: &str, facts: Facts, lists: Lists<'_>) -> bool {
     if facts.full_screen { facts.exclusive || facts.installed_game || facts.protected } else { facts.installed_game }
 }
 
+/// Whether a protected process (its path hidden) is worth the walk of every process for its name: a window that is not
+/// full screen is a game only when the user listed it, so not when the list is empty.
+fn named_by_process(full_screen: bool, lists: Lists<'_>) -> bool {
+    full_screen || !lists.always.is_empty()
+}
+
 /// Whether `exe` (the executable's file name, lower case) is a launcher, not a game.
 pub fn is_launcher(exe: &str) -> bool {
     LAUNCHERS.contains(&exe)
@@ -231,9 +237,7 @@ impl Detector {
         }
         let protected = window.exe_path.is_none();
         if protected {
-            // Skip system-wide process walk for elevated non-fullscreen apps (they are never treated as games without
-            // full-screen + anti-cheat).
-            if !full_screen {
+            if !named_by_process(full_screen, lists) {
                 return None;
             }
             window.exe_path = Some(crate::process_name(window.pid)?);
@@ -541,6 +545,19 @@ fn subkey_strings(root: HKEY, key: &str, value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A game behind an anti-cheat in a window is found when the user listed it.
+    #[test]
+    fn a_protected_window_is_named_when_it_may_be_a_listed_game() {
+        let listed = ["game.exe".to_owned()];
+        let lists = |always: &'static [String]| Lists { always, never: &[] };
+        assert!(named_by_process(true, lists(&[])));
+        assert!(!named_by_process(false, lists(&[])), "no list: the walk of every process is spared");
+        let always = Lists { always: &listed, never: &[] };
+        assert!(named_by_process(false, always));
+        let facts = Facts { full_screen: false, exclusive: false, installed_game: false, protected: true };
+        assert!(is_game("game.exe", facts, always));
+    }
 
     #[test]
     fn a_program_installed_with_the_game_is_part_of_it() {
