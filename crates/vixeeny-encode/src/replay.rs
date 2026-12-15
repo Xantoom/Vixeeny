@@ -51,7 +51,7 @@ pub fn expected_kbps(family: Family, (width, height): (u32, u32), fps: u32, shar
         f64::from,
     );
     // The sound, a few tracks at most.
-    video as u32 + 512
+    (video as u32).saturating_add(512)
 }
 
 /// The bitrate `profile` is expected to reach with `encoder` at `size` (see [`expected_kbps`]).
@@ -60,10 +60,13 @@ pub fn profile_kbps(
     encoder: &crate::registry::Encoder,
     size: (u32, u32),
 ) -> u32 {
-    use crate::registry::rate_keys;
+    use crate::registry::{BITRATE_RANGE, rate_keys};
     let custom = profile.preset == "custom";
     let rated = custom && encoder.rate_mode(&profile.params).has_bitrate();
-    let bitrate = rated.then(|| profile.params.get(rate_keys::BITRATE)?.parse().ok()).flatten();
+    let bitrate = rated
+        .then(|| profile.params.get(rate_keys::BITRATE)?.parse::<u32>().ok())
+        .flatten()
+        .map(|rate| rate.clamp(BITRATE_RANGE.0 as u32, BITRATE_RANGE.1 as u32));
     expected_kbps(
         encoder.family,
         size,
@@ -270,7 +273,15 @@ fn delete_channel() -> &'static std::sync::mpsc::Sender<DeleteJob> {
                         // Close both handles before unlinking so Windows removes the directory entry immediately.
                         drop(reader);
                         drop(writer);
-                        let _ = std::fs::remove_file(p);
+                        let _ = std::fs::remove_file(&p);
+                        // The last file of a ring that is gone (a save held it) takes the folder along; while others
+                        // are left, the folder stays.
+                        if let Some(dir) = p.parent()
+                            && dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ring-"))
+                            && !live_rings().contains(dir)
+                        {
+                            let _ = std::fs::remove_dir(dir);
+                        }
                     }
                     DeleteJob::RemoveDir(dir) => {
                         let _ = std::fs::remove_dir(dir);
@@ -374,6 +385,13 @@ impl Held {
     }
 }
 
+/// The folders of this program's rings: an empty one is still to be filled.
+fn live_rings() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static LIVE: std::sync::LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The folder and the current segment of a ring that keeps its packets on disk.
 struct DiskStore {
     dir: PathBuf,
@@ -398,7 +416,8 @@ impl DiskStore {
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age.as_secs() > 24 * 3600);
-                if old {
+                // (A replay that has run for days is still writing to its own.)
+                if old && !live_rings().contains(&entry.path()) {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
             }
@@ -407,6 +426,7 @@ impl DiskStore {
         let n = RINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = base.join(format!("ring-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
+        live_rings().insert(dir.clone());
         Ok(Self { dir, current: None, next_id: 0 })
     }
 
@@ -438,6 +458,7 @@ impl Drop for DiskStore {
         self.current = None;
         // Enqueued after segment drops so `replay-rm` removes the directory right after unlinking its files.
         let dir = std::mem::take(&mut self.dir);
+        live_rings().remove(&dir);
         if !dir.as_os_str().is_empty() && delete_channel().send(DeleteJob::RemoveDir(dir.clone())).is_err() {
             let _ = std::fs::remove_dir(&dir);
         }
@@ -811,6 +832,12 @@ mod tests {
         let snap = ring.snapshot(5).unwrap();
         drop(ring);
         assert!(snap.video.iter().all(|(_, p)| p.load().is_ok()));
+        // Once it is done, the folder of the ring goes with its last file.
+        drop(snap);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = delete_channel().send(DeleteJob::Drain(tx));
+        let _ = rx.recv();
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(base);
     }
 

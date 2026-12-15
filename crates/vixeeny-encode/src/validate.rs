@@ -267,7 +267,7 @@ pub fn validate(profile: &Video, ctx: &Context<'_>) -> Vec<Issue> {
     if let Some((w, h)) = size
         && profile.fps > 0
     {
-        let rate = u64::from(w) * u64::from(h) * u64::from(profile.fps);
+        let rate = (u64::from(w) * u64::from(h)).saturating_mul(u64::from(profile.fps));
         let max = max_sample_rate(encoder.family);
         if rate > max {
             let max_fps = (max / (u64::from(w) * u64::from(h)).max(1)) as u32;

@@ -907,7 +907,7 @@ impl Sound {
             // silent from there, rather than the whole rest of the file read into memory waiting for it.
             let most = self.tracks.iter().map(|t| t.pending.len()).max().unwrap_or(0);
             if most >= TRACK_ENDED_SAMPLES {
-                for track in &mut self.tracks {
+                for track in self.tracks.iter_mut().filter(|t| t.pending.is_empty()) {
                     track.pending.resize(most, 0.0);
                 }
                 continue;
@@ -1508,13 +1508,14 @@ fn write_cut(
                 }
             }
         } else {
-            // Audio: the packets that start within the part.
+            // Audio: the packets heard within the part. The one that reaches its start is kept, as a recording does at
+            // a cut: the container leaves its time before zero out of playback.
             let tb = s.time_base();
             let Some(pts) = packet.pts() else {
                 continue;
             };
             let t = seconds(pts, tb);
-            if t < start_s || t >= end_s {
+            if t + seconds(packet.duration().max(0), tb) <= start_s || t >= end_s {
                 if t >= end_s {
                     if let Some(done_slot) = audio_done.get_mut(index) {
                         *done_slot = true;

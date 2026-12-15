@@ -693,6 +693,42 @@ fn audio_and_video_agree_on_time_zero_when_the_first_frame_is_late() {
 }
 
 #[test]
+fn a_pause_before_the_first_frame_keeps_the_sound_in_step() {
+    // Paused from the start to 1 s (the sound leaves that second out), then 2 s of both.
+    let registry = Registry::builtin().unwrap();
+    for vfr in [false, true] {
+        let dir = scratch("early-pause");
+        let mut cfg = config(&registry, "libx264", OutputContainer::Mkv, 30);
+        cfg.vfr = vfr;
+        cfg.audio = vec![audio_track("Micro", AudioCodec::Flac)];
+        let rec = Recorder::start(cfg, namer(&dir, "mkv")).unwrap();
+        rec.pause(0);
+        // A frame that comes during the pause is not time zero.
+        rec.push_frame(500 * MS, frame(320, 180, 0));
+        rec.resume(1_000 * MS);
+        for (k, block) in tone_blocks(2, 0).into_iter().enumerate() {
+            rec.push_audio(0, block);
+            if k % 2 == 0 {
+                rec.push_frame((1_000 + k as i64 * 20) * MS, frame(320, 180, k));
+            }
+        }
+        let summary = rec.stop(3_000 * MS).unwrap();
+        let (_, first, last, _) = demux_audio(&summary.files[0]).streams[0];
+        assert!(first.abs() <= 25 && (1_950..=2_050).contains(&last), "vfr {vfr}: sound from {first} to {last} ms");
+    }
+}
+
+#[test]
+fn a_recording_that_cannot_start_leaves_no_file() {
+    let registry = Registry::builtin().unwrap();
+    let dir = scratch("no-start");
+    let mut cfg = config(&registry, "libx264", OutputContainer::Mp4Hybrid, 30);
+    cfg.vfr = true;
+    assert!(Recorder::start(cfg, namer(&dir, "mp4")).is_err());
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
+}
+
+#[test]
 fn splitting_keeps_audio_in_every_part() {
     let registry = Registry::builtin().unwrap();
     let dir = scratch("audio-split");

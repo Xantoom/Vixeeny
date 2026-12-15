@@ -770,10 +770,10 @@ fn plan(
     let needs = validate::Needs::of(profile, keeps_hdr);
     let encoder = choose_encoder(&registry, profile, probe.as_ref(), output_size, needs)?.clone();
     // The GPU the probe found able to do it: with two of one vendor, not always the first.
-    let index = probe
+    let on_gpu = probe
         .as_ref()
-        .and_then(|p| p.adapter_of(&encoder.id, if keeps_hdr { 10 } else { 8 }, needs.chroma, keeps_hdr))
-        .unwrap_or(0);
+        .and_then(|p| p.best(&encoder.id, (if keeps_hdr { 10 } else { 8 }, needs.chroma, keeps_hdr), output_size));
+    let index = on_gpu.and_then(|e| e.adapter).unwrap_or(0);
     let gpu_at = vendor_of(&encoder).map(|vendor| (vendor, index as usize));
     // The replay runs beside a game: without a hardware encoder, none.
     if replay && encoder.kind == Kind::Software {
@@ -798,8 +798,8 @@ fn plan(
     let preset = PresetName::from_setting(&profile.preset).unwrap_or(PresetName::Balanced);
     // As the settings show it: a rate from another machine or an older list is the offered one nearest to it.
     let fps = validate::recording_fps(profile.fps, vixeeny_platform::max_refresh_hz());
-    // What the GPU's encoder has: B-frames, look-ahead, temporal AQ, its speed.
-    let tools = probe.as_ref().and_then(|p| p.tools(&encoder.id));
+    // What that GPU's encoder has: B-frames, look-ahead, temporal AQ, its speed.
+    let tools = on_gpu.and_then(|e| e.tools);
     let mut options = if profile.preset == "custom" {
         encoder.custom_options(&profile.params)
     } else {
@@ -1721,6 +1721,9 @@ fn record_loop(
             if let Some(away) = slept(began, now(), paused) {
                 leave_out(away, pacer, &recorder, &mut rig);
                 paused_ns += away.1 - away.0;
+                if let Some(w) = &mut widget {
+                    w.state(false, elapsed(false, now(), paused_ns, paused_since));
+                }
             }
             match woke {
                 Ok(Some((time_ns, frame, _slot))) => {
@@ -1745,6 +1748,9 @@ fn record_loop(
         if let Some(away) = slept(began, now(), paused) {
             leave_out(away, pacer, &recorder, &mut rig);
             paused_ns += away.1 - away.0;
+            if let Some(w) = &mut widget {
+                w.state(false, elapsed(false, now(), paused_ns, paused_since));
+            }
         }
         match woke {
             Ok(Some(captured)) => {

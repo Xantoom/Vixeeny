@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use vixeeny_common::config::Video;
 
 use crate::probe::{
-    Adapter, DriverCaps, EncoderProbe, FormatProbe, ProbeResult, Prober, cache_key, cached_or_probe, from_toml, probe,
-    to_toml, vendor_from_pci,
+    Adapter, DriverCaps, EncoderProbe, FormatProbe, Partial, ProbeResult, Prober, cache_key, cached_or_probe,
+    from_toml, probe, to_toml, vendor_from_pci,
 };
 use crate::registry::{Chroma, Container, Encoder, Family, Registry, Vendor};
 use crate::validate::{Context, IssueKind, Severity, output_size, pick_auto, validate};
@@ -526,20 +526,73 @@ fn the_cache_is_reused_until_the_key_changes() {
         *runs.borrow_mut() += 1;
         Ok(probe(&registry(), &multi_gpu(), "0.1"))
     };
-    let first = cached_or_probe(&path, &adapters, "0.1", run).unwrap();
-    let second = cached_or_probe(&path, &adapters, "0.1", run).unwrap();
+    let first = cached_or_probe(&path, &adapters, "0.1", Partial::Use, run).unwrap();
+    let second = cached_or_probe(&path, &adapters, "0.1", Partial::Use, run).unwrap();
     assert_eq!(*runs.borrow(), 1, "second call is served by the cache");
     assert_eq!(first, second);
     // A driver update invalidates it.
     let mut updated = adapters;
     updated[0].driver_version = "99".into();
-    cached_or_probe(&path, &updated, "0.1", run).unwrap();
+    cached_or_probe(&path, &updated, "0.1", Partial::Use, run).unwrap();
     assert_eq!(*runs.borrow(), 2);
     // A corrupt file is ignored.
     std::fs::write(&path, "garbage {{{").unwrap();
-    cached_or_probe(&path, &updated, "0.1", run).unwrap();
+    cached_or_probe(&path, &updated, "0.1", Partial::Use, run).unwrap();
     assert_eq!(*runs.borrow(), 3);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_probe_a_gpu_did_not_answer_serves_until_it_is_asked_again() {
+    let dir = scratch("partial");
+    let path = dir.join("hw_cache.toml");
+    let adapters = multi_gpu().adapters;
+    let whole = probe(&registry(), &multi_gpu(), "0.1");
+    let late = ProbeResult { partial: true, ..whole.clone() };
+    let get = |partial, fresh: &ProbeResult| {
+        cached_or_probe(&path, &adapters, "0.1", partial, || Ok(fresh.clone())).unwrap().partial
+    };
+    assert!(get(Partial::Use, &late));
+    assert!(get(Partial::Use, &whole), "a recording does not wait for another probe");
+    assert!(!get(Partial::Retry, &whole), "the GPUs are asked again");
+    assert!(!get(Partial::Retry, &late), "a whole answer stays");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The GPU that records is one that takes the size and the format, and its tools are its own.
+#[test]
+fn of_two_gpus_of_a_vendor_the_one_that_can_records() {
+    let of = |index, max, hdr| EncoderProbe {
+        id: "amf_hevc".into(),
+        adapter: Some(index),
+        formats: vec![FormatProbe { depth: 10, chroma: Chroma::C420, uhd: true, hdr }],
+        tools: None,
+        max: Some(max),
+    };
+    let result = ProbeResult {
+        encoders: vec![of(0, (4096, 2176), true), of(1, (8192, 4352), true), of(2, (8192, 4352), false)],
+        ..ProbeResult::default()
+    };
+    let on = |format, size| result.best("amf_hevc", format, size).and_then(|e| e.adapter);
+    let hdr = (10, Chroma::C420, true);
+    assert_eq!(on(hdr, (3840, 2160)), Some(0));
+    assert_eq!(on(hdr, (5120, 1440)), Some(1));
+    assert_eq!(on(hdr, (16384, 1440)), Some(0), "none takes it: the first with the format");
+}
+
+#[test]
+fn values_out_of_this_world_in_the_settings_do_no_harm() {
+    let r = registry();
+    let e = r.get("libx264").unwrap();
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("rc.bitrate".to_owned(), "NaN".to_owned());
+    for value in e.custom_options(&params).values() {
+        assert!(!value.contains("NaN"), "{value}");
+    }
+    let _ = e.preset_options(crate::registry::PresetName::Balanced, (u32::MAX, u32::MAX), u32::MAX, None);
+    let huge = crate::replay::expected_kbps(Family::H264, (1920, 1080), 60, 1.0, Some(u32::MAX));
+    assert_eq!(huge, u32::MAX);
+    assert!(crate::hdr::scrgb_half_to_pq(&[], 0, 0, 0, &mut Vec::new()).is_none());
 }
 
 #[test]

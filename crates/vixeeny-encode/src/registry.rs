@@ -317,7 +317,7 @@ impl Param {
     fn parse(&self, raw: &str) -> Option<String> {
         match self.kind {
             ParamType::Enum => self.values.iter().any(|v| v == raw).then(|| raw.to_owned()),
-            ParamType::Int => raw.parse::<f64>().ok().map(|v| {
+            ParamType::Int => raw.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| {
                 let v = v.round() as i64;
                 let lo = self.min.map_or(i64::MIN, |m| m as i64);
                 let hi = self.max.map_or(i64::MAX, |m| m as i64);
@@ -326,6 +326,7 @@ impl Param {
             ParamType::Float => raw
                 .parse::<f64>()
                 .ok()
+                .filter(|v| v.is_finite())
                 .map(|v| v.clamp(self.min.unwrap_or(f64::MIN), self.max.unwrap_or(f64::MAX)).to_string()),
             ParamType::Bool => match raw {
                 "1" | "true" | "on" => Some("1".into()),
@@ -521,7 +522,7 @@ impl Encoder {
     ) -> BTreeMap<String, String> {
         let mut options: BTreeMap<String, String> =
             self.presets.get(preset).iter().map(|(k, v)| (k.clone(), v.to_ffmpeg())).collect();
-        let rate = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
+        let rate = (u64::from(width) * u64::from(height)).saturating_mul(u64::from(fps.max(1)));
         // The performance preset of a software encoder keeps its own speed (there, the speed is the tools).
         if (preset != PresetName::Performance || self.kind == Kind::Hardware)
             && let Some((key, _)) = self.speed_for(rate, tools)

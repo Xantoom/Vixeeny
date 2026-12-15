@@ -67,6 +67,13 @@ pub struct EncoderProbe {
     pub max: Option<(u32, u32)>,
 }
 
+impl EncoderProbe {
+    /// Whether it takes pictures of this size (always when its driver does not say how large).
+    fn takes(&self, (width, height): (u32, u32)) -> bool {
+        self.max.is_none_or(|(w, h)| width <= w && height <= h)
+    }
+}
+
 /// The coding tools a GPU's encoder has for one codec, as its driver describes them (NVENC's and AMF's capability
 /// queries; oneVPL describes none of them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +125,10 @@ pub const NOT_DESCRIBED: u32 = u32::MAX;
 pub struct ProbeResult {
     /// What the result is valid for: see [`cache_key`].
     pub key: String,
+    /// A GPU did not answer in time: its encoders may be missing, though it has some. Looked at again at the next start
+    /// of the daemon ([`cached_or_probe`]).
+    #[serde(default)]
+    pub partial: bool,
     pub adapters: Vec<Adapter>,
     pub encoders: Vec<EncoderProbe>,
 }
@@ -131,22 +142,23 @@ impl ProbeResult {
             .any(|e| e.formats.iter().any(|f| f.depth == depth && f.chroma == chroma && (!hdr || f.hdr)))
     }
 
-    /// The GPU (its index among those of its vendor) where `encoder` writes `depth`-bit `chroma` pictures (HDR when
-    /// `hdr`): the first that can, else the first that has it.
-    pub fn adapter_of(&self, encoder: &str, depth: u8, chroma: Chroma, hdr: bool) -> Option<u32> {
+    /// `encoder` on the GPU to record `size` with in `depth`-bit `chroma` (HDR when `hdr`): the first that takes both,
+    /// else the first with the format, else the first that has it.
+    pub fn best(
+        &self,
+        encoder: &str,
+        (depth, chroma, hdr): (u8, Chroma, bool),
+        size: (u32, u32),
+    ) -> Option<&EncoderProbe> {
         let mine = || self.encoders.iter().filter(|e| e.id == encoder);
-        mine()
-            .find(|e| e.formats.iter().any(|f| f.depth == depth && f.chroma == chroma && (!hdr || f.hdr)))
-            .or_else(|| mine().next())
-            .and_then(|e| e.adapter)
+        let format =
+            |e: &&EncoderProbe| e.formats.iter().any(|f| f.depth == depth && f.chroma == chroma && (!hdr || f.hdr));
+        mine().filter(format).find(|e| e.takes(size)).or_else(|| mine().find(format)).or_else(|| mine().next())
     }
 
     /// Whether `encoder` takes pictures of `size` on a GPU that has it (always when its driver does not say how large).
-    pub fn fits(&self, encoder: &str, (width, height): (u32, u32)) -> bool {
-        self.encoders
-            .iter()
-            .filter(|e| e.id == encoder && !e.formats.is_empty())
-            .any(|e| e.max.is_none_or(|(w, h)| width <= w && height <= h))
+    pub fn fits(&self, encoder: &str, size: (u32, u32)) -> bool {
+        self.encoders.iter().filter(|e| e.id == encoder && !e.formats.is_empty()).any(|e| e.takes(size))
     }
 
     /// The tools of `encoder` on the first GPU that has it, when its driver describes them.
@@ -333,16 +345,18 @@ pub fn probe_scope(registry: &Registry, prober: &dyn Prober, version: &str, scop
             }
         }
     }
-    ProbeResult { key: cache_key(&adapters, version), adapters, encoders }
+    ProbeResult { key: cache_key(&adapters, version), adapters, encoders, partial: false }
 }
 
 /// Combines per-adapter and software-only [`ProbeResult`] parts into one complete result for `adapters`.
 pub fn merge_results(adapters: Vec<Adapter>, version: &str, parts: Vec<ProbeResult>) -> ProbeResult {
     let mut encoders = Vec::new();
+    let mut partial = false;
     for part in parts {
         encoders.extend(part.encoders);
+        partial |= part.partial;
     }
-    ProbeResult { key: cache_key(&adapters, version), adapters, encoders }
+    ProbeResult { key: cache_key(&adapters, version), adapters, encoders, partial }
 }
 
 /// The set {GPU, driver version, [`identity`]}: a new key means a new probe.
@@ -421,17 +435,24 @@ pub fn run_isolated(
         Err(ProbeError::Spawn(e)) => Err(ProbeError::Spawn(e)),
         Err(first_err) => {
             tracing::warn!("hardware probe failed ({first_err}); isolating each GPU in its own process");
-            let mut parts: Vec<ProbeResult> = std::thread::scope(|scope| {
+            // A GPU too slow to answer (Windows starting, a busy machine) may answer later; a driver that crashes the
+            // probe crashes it every time.
+            let late = std::sync::atomic::AtomicBool::new(false);
+            let parts: Vec<ProbeResult> = std::thread::scope(|scope| {
                 let hw_handles: Vec<_> = adapters
                     .iter()
                     .enumerate()
                     .filter(|(_, a)| !a.software && a.vendor != Vendor::None)
                     .map(|(i, a)| {
+                        let late = &late;
                         scope.spawn(move || {
                             let idx = i.to_string();
                             match run_child_args(exe, &["--probe", "--adapter", &idx], timeout) {
                                 Ok(part) => Some(part),
                                 Err(e) => {
+                                    if matches!(e, ProbeError::Timeout) {
+                                        late.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     tracing::warn!(
                                         "{}: hardware encoder probe failed ({e}); skipping this GPU",
                                         a.name
@@ -457,9 +478,9 @@ pub fn run_isolated(
             if parts.is_empty() {
                 return Err(first_err);
             }
-            // Keep deterministic ordering across parallel child runs (registry order within each part, adapters first).
-            parts.shrink_to_fit();
-            Ok(merge_results(adapters.to_vec(), version, parts))
+            let mut result = merge_results(adapters.to_vec(), version, parts);
+            result.partial |= late.into_inner();
+            Ok(result)
         }
     }
 }
@@ -477,15 +498,27 @@ pub fn save_cache(path: &Path, result: &ProbeResult) -> Result<(), ProbeError> {
     vixeeny_common::paths::write_atomic(path, to_toml(result)?.as_bytes()).map_err(|e| ProbeError::Cache(e.to_string()))
 }
 
+/// What a probe in the cache that a GPU did not answer is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Partial {
+    /// It serves: somebody is waiting to record.
+    Use,
+    /// The GPUs are asked again: nobody is waiting.
+    Retry,
+}
+
 /// The cache when it is current, else a fresh probe (`run`) which is then cached. `adapters` are the GPUs present now.
 pub fn cached_or_probe(
     path: &Path,
     adapters: &[Adapter],
     version: &str,
+    partial: Partial,
     run: impl FnOnce() -> Result<ProbeResult, ProbeError>,
 ) -> Result<ProbeResult, ProbeError> {
     let key = cache_key(adapters, version);
-    if let Some(hit) = load_cache(path, &key) {
+    if let Some(hit) = load_cache(path, &key)
+        && (partial == Partial::Use || !hit.partial)
+    {
         return Ok(hit);
     }
     let fresh = run()?;

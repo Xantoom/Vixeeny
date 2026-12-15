@@ -6,7 +6,9 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use vixeeny_encode::probe::{Adapter, ProbeResult, ProbeScope, cached_or_probe, run_isolated, vendor_from_pci};
+use vixeeny_encode::probe::{
+    Adapter, Partial, ProbeResult, ProbeScope, cached_or_probe, run_isolated, vendor_from_pci,
+};
 use vixeeny_encode::registry::Registry;
 
 /// How long the child may take before it is killed (the target is under 5 s).
@@ -58,12 +60,17 @@ pub fn child(args: &[String]) -> anyhow::Result<()> {
 /// The probe result: cached while the GPUs and drivers are the same, else a fresh child run. Concurrent callers share
 /// one probe through a named lock so `--warm-probe` and a game launch never probe the GPU drivers at the same time.
 pub fn current(force: bool) -> anyhow::Result<ProbeResult> {
+    probe(force, Partial::Use)
+}
+
+fn probe(force: bool, partial: Partial) -> anyhow::Result<ProbeResult> {
     let path = vixeeny_common::paths::hw_cache_file().context("no cache folder")?;
     let adapters = adapters();
     let identity = vixeeny_encode::probe::identity();
     if !force
         && let Some(hit) =
             vixeeny_encode::probe::load_cache(&path, &vixeeny_encode::probe::cache_key(&adapters, &identity))
+        && (partial == Partial::Use || !hit.partial)
     {
         return Ok(hit);
     }
@@ -72,7 +79,7 @@ pub fn current(force: bool) -> anyhow::Result<ProbeResult> {
         let _ = std::fs::remove_file(&path);
     }
     let exe = std::env::current_exe()?;
-    Ok(cached_or_probe(&path, &adapters, &identity, || run_isolated(&exe, &adapters, &identity, TIMEOUT))?)
+    Ok(cached_or_probe(&path, &adapters, &identity, partial, || run_isolated(&exe, &adapters, &identity, TIMEOUT))?)
 }
 
 /// The probe result if the cache already holds it (no process is started).
@@ -83,9 +90,9 @@ pub fn cached() -> Option<ProbeResult> {
 }
 
 /// `--warm-probe`: fills the cache when it is missing, so the first recording and the settings find the answer ready.
-/// The daemon starts it in the background at launch.
+/// The daemon starts it in the background at launch: the GPUs that did not answer the last time are asked again.
 pub fn warm() -> anyhow::Result<()> {
-    current(false).map(|_| ())
+    probe(false, Partial::Retry).map(|_| ())
 }
 
 /// `--probe-report [--force]`: a readable summary.

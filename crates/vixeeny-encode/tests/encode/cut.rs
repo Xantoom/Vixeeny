@@ -352,6 +352,26 @@ fn a_part_from_a_key_frame_is_copied_and_another_one_encoded_again() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The packet of sound that reaches the cut is copied too: without it, the part began with up to one packet of silence.
+#[test]
+fn a_copied_part_has_its_sound_from_its_first_frame() {
+    use vixeeny_encode::ffmpeg::{format, media};
+    let dir = scratch("copied-sound");
+    let clip = Clip::open(&recording(&dir, 3)).unwrap();
+    let copied = dir.join("copied.mkv");
+    export(&clip, (30, 59), &copied, None, &|_| {}, &AtomicBool::new(false)).unwrap();
+    let mut input = format::input(&copied).unwrap();
+    let mut first = std::collections::HashMap::new();
+    for (s, packet) in input.packets() {
+        let tb = s.time_base();
+        let ms = packet.pts().unwrap() as f64 * 1000.0 * f64::from(tb.0) / f64::from(tb.1);
+        let picture = s.parameters().medium() == media::Type::Video;
+        let t = first.entry(picture).or_insert(ms);
+        *t = t.min(ms);
+    }
+    assert!(first[&false] <= first[&true] + 1.0, "sound from {} ms, picture from {} ms", first[&false], first[&true]);
+}
+
 #[test]
 fn a_copy_for_a_network_is_smaller_with_fewer_frames_and_one_sound() {
     let dir = scratch("share");

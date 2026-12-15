@@ -322,13 +322,18 @@ impl Recorder {
             .spawn(move || {
                 let _ = ffmpeg_next::init();
                 crate::ffmpeg_log::install();
-                let worker = match Worker::open(config, namer, worker_stats) {
+                let mut made = None;
+                let worker = match Worker::open(config, namer, worker_stats, &mut made) {
                     Ok(w) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let _ = ready_tx.send(true);
                         w
                     }
                     Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
+                        // No empty file where the recording would have been.
+                        if let Some(path) = made {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        let _ = ready_tx.send(false);
                         return Err(e);
                     }
                 };
@@ -336,12 +341,11 @@ impl Recorder {
             })
             .map_err(|e| RecordError::Io(e.to_string()))?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx, audio_tx, join, stats, buffers }),
-            Ok(Err(message)) => {
-                let _ = join.join();
-                Err(RecordError::Config(message))
-            }
-            Err(_) => Err(RecordError::Worker),
+            Ok(true) => Ok(Self { tx, audio_tx, join, stats, buffers }),
+            Ok(false) | Err(_) => match join.join() {
+                Ok(Err(e)) => Err(e),
+                _ => Err(RecordError::Worker),
+            },
         }
     }
 
@@ -378,8 +382,8 @@ impl Recorder {
 
     /// Appends samples (48 kHz, interleaved f32, in the track's channel count) to audio track `track`. The track is one
     /// gapless stream starting at the recording's time zero (the origin of the video timestamps):
-    /// `vixeeny_audio::Mixer` produces exactly that. Blocks when the encoder is behind, so no audio is ever dropped (a
-    /// dropped block would shift the track).
+    /// `vixeeny_audio::Mixer` produces exactly that. Never blocks and never drops a block (that would shift the track):
+    /// the samples wait in memory while the encoder is behind. Once it stopped ([`ended`](Self::ended)), they go.
     pub fn push_audio(&self, track: usize, samples: Vec<f32>) {
         if self.audio_tx.send((track, samples)).is_ok() {
             let _ = self.tx.try_send(Cmd::AudioWake);
@@ -591,6 +595,7 @@ struct Worker {
     audio: Vec<AudioTrack>,
     /// Time zero of the media: the first video frame; `None` until it arrives.
     anchored: bool,
+    lead: Lead,
     /// Latest video pts written, in audio samples.
     horizon: i64,
     part: u32,
@@ -598,8 +603,39 @@ struct Worker {
     ring: Option<Ring>,
 }
 
+/// The time paused before the first frame: the sound leaves it out (its track is gapless), the clocks of the video do
+/// not see it.
+#[derive(Debug, Default)]
+struct Lead {
+    paused_at: Option<i64>,
+    paused: i64,
+}
+
+impl Lead {
+    fn pause(&mut self, t: i64) {
+        self.paused_at.get_or_insert(t);
+    }
+
+    fn resume(&mut self, t: i64) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused += (t - at).max(0);
+        }
+    }
+
+    /// Where capture time `t` is in the sound.
+    fn in_sound(&self, t: i64) -> i64 {
+        (t - self.paused).max(0)
+    }
+}
+
 impl Worker {
-    fn open(cfg: RecordConfig, mut namer: Namer, stats: Arc<Stats>) -> Result<Self, RecordError> {
+    /// Opens the encoders and the first file, whose path goes into `made` once it exists.
+    fn open(
+        cfg: RecordConfig,
+        mut namer: Namer,
+        stats: Arc<Stats>,
+        made: &mut Option<PathBuf>,
+    ) -> Result<Self, RecordError> {
         let pix = pixel_format(&cfg.encoder, cfg.depth, cfg.chroma)?;
         let codec = encoder::find_by_name(&cfg.encoder.ffmpeg_encoder)
             .ok_or_else(|| RecordError::Config(format!("{} is not built in", cfg.encoder.ffmpeg_encoder)))?;
@@ -612,7 +648,9 @@ impl Worker {
             if let Some(dir) = path0.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| RecordError::Io(e.to_string()))?;
             }
-            Some((format::output_as(&path0, cfg.container.muxer())?, path0))
+            let octx = format::output_as(&path0, cfg.container.muxer())?;
+            *made = Some(path0.clone());
+            Some((octx, path0))
         } else {
             None
         };
@@ -681,6 +719,7 @@ impl Worker {
             closing: Vec::new(),
             audio: Vec::new(),
             anchored: false,
+            lead: Lead::default(),
             horizon: i64::MIN,
             part: 0,
             files: Vec::new(),
@@ -713,7 +752,7 @@ impl Worker {
             return Ok(());
         }
         self.anchored = true;
-        let skip = (i128::from(t.max(0)) * i128::from(SAMPLE_RATE) + 500_000_000) / 1_000_000_000;
+        let skip = (i128::from(self.lead.in_sound(t)) * i128::from(SAMPLE_RATE) + 500_000_000) / 1_000_000_000;
         for i in 0..self.audio.len() {
             self.audio[i].to_skip = skip as usize;
             let pending = std::mem::take(&mut self.audio[i].pending);
@@ -863,8 +902,20 @@ impl Worker {
         let mut stop_at = None;
         while let Ok(cmd) = rx.recv() {
             self.drain_audio(audio_rx)?;
+            if !self.anchored {
+                match &cmd {
+                    Cmd::Pause(t) => self.lead.pause(*t),
+                    Cmd::Resume(t) => self.lead.resume(*t),
+                    _ => {}
+                }
+            }
             let emits = match cmd {
                 Cmd::AudioWake => continue,
+                // Paused before the first frame: this one is not recorded, so it is not time zero.
+                Cmd::Frame(_, frame) if !self.anchored && self.lead.paused_at.is_some() => {
+                    (*frame).recycle(&self.cfg.buffers);
+                    continue;
+                }
                 Cmd::Frame(t, frame) if self.cfg.vfr => {
                     self.anchor(t)?;
                     if let Some(pts) = self.vfr.stamp(t) {

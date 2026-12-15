@@ -12,10 +12,11 @@ use rayon::prelude::*;
 use vixeeny_common::colour;
 
 /// `src`: `width × height` pixels of RGBA half floats (little endian, rows `stride` bytes apart). Writes into `out`
-/// tightly packed 16-bit RGB (`RGB48LE`), PQ-coded, BT.2020 primaries, full range; `None` when `src` is too short.
+/// tightly packed 16-bit RGB (`RGB48LE`), PQ-coded, BT.2020 primaries, full range; `None` when `src` is too short or
+/// has no pixel.
 pub fn scrgb_half_to_pq(src: &[u8], width: u32, height: u32, stride: usize, out: &mut Vec<u8>) -> Option<()> {
     let (w, h) = (width as usize, height as usize);
-    if stride < w * 8 || src.len() < stride * h.saturating_sub(1) + w * 8 {
+    if w == 0 || h == 0 || stride < w * 8 || src.len() < stride * h.saturating_sub(1) + w * 8 {
         return None;
     }
     // Half → f32 table: one lookup per channel instead of a bit shuffle.
