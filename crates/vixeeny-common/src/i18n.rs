@@ -109,12 +109,10 @@ keys! {
     SrcMic => "Windows default", "Par défaut (Windows)";
     SrcAbsent => "absent", "absent";
     UiPressKeys => "Press keys…", "Appuyez…";
-    UiKeysHelp => "Hold the keys, then release. Esc cancels.", "Maintenez les touches, puis relâchez. Échap annule.";
     SetReplayStart => "Replay", "Replay";
     SetReplayDuration => "Duration", "Durée";
     SetTemplate => "File name", "Nom de fichier";
     SetCheckNow => "Check now", "Vérifier maintenant";
-    SetProblems => "Problems with these settings", "Problèmes avec ces réglages";
     UiGithub => "GitHub page", "Page GitHub";
     UiLogs => "Open the logs folder", "Ouvrir le dossier des logs";
     ActCaptureRegion => "Capture a region", "Capturer une zone";
@@ -200,7 +198,6 @@ keys! {
     SetSubfolder => "Subfolder per application", "Sous-dossier par application";
     UiChange => "Change", "Modifier";
     UiShow => "Open", "Ouvrir";
-    UiRemove => "Remove", "Retirer";
     UiAddShortcut => "Add a shortcut", "Ajouter un raccourci";
     SetQuality => "Quality", "Qualité";
     SetPngCompression => "Compression", "Compression";

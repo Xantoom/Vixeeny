@@ -3,7 +3,7 @@
 //! answer a capability query. Nothing is encoded and no encoder is set up, so the probe does not disturb the GPU (a few
 //! seconds of trial sessions made the screen flicker on a VRR monitor).
 //!
-//! The structures below mirror the vendors' C headers (`nvEncodeAPI.h` 13.1, AMF 1.5 `public/include`, oneVPL 2.x
+//! The structures below mirror the vendors' C headers (`nvEncodeAPI.h` 13.0, AMF 1.5 `public/include`, oneVPL 2.x
 //! `mfxcommon.h`); only the parts that are read are spelled out.
 
 use std::ffi::c_void;
@@ -83,7 +83,6 @@ unsafe fn symbol<F>(module: HMODULE, name: PCSTR) -> Result<F, CapsError> {
 
 /// A D3D11 device on the `index`-th GPU of `vendor_id` (the order of DXGI, like [`Adapter::index`]).
 fn device(adapter: &Adapter) -> Result<ID3D11Device, CapsError> {
-    // SAFETY: plain DXGI enumeration; every call is checked.
     let gpu = vixeeny_platform::d3d::adapter(adapter.vendor_id, adapter.index as usize)
         .ok_or_else(|| CapsError::Runtime(format!("{} is gone", adapter.name)))?;
     vixeeny_platform::d3d::device(Some(&gpu), D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)

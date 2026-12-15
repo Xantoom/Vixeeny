@@ -618,7 +618,7 @@ impl Shared {
         // Once the card is gone (dropped with the message), unless `done` showed another: the process waits for the
         // next one with as little as it can hold.
         if self.trim_due.take() && self.current.borrow().is_none() {
-            self.gfx().trim();
+            self.gfx().release();
         }
         result
     }

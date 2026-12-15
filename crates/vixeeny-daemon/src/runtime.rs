@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use vixeeny_common::config::{Config, ImageKind};
 use vixeeny_common::hotkey::{self, Hotkey, ProblemKind};
 use vixeeny_common::i18n::{Key, Lang, tr};
-use vixeeny_common::ipc::{ActionId, ControlRequest, DaemonToApp, Frozen, RecState};
+use vixeeny_common::ipc::{ActionId, DaemonToApp, Frozen, RecState};
 
 use crate::autostart;
 use crate::core::{Core, Effect, Event, SpawnId};
@@ -292,7 +292,7 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
             return Flow::Continue;
         }
         let event = match event {
-            Event::Action(action) | Event::Control(ControlRequest::Action(action)) if action.is_capture() => {
+            Event::Action(action) if action.is_capture() => {
                 let seconds = self.config.image.get(ImageKind::for_action(action)).delay_seconds;
                 match self.delays.press(action, seconds) {
                     Press::Now => event,
@@ -331,7 +331,7 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
             self.freezer.app_gone();
         }
         match *event {
-            Event::Action(action) | Event::Control(ControlRequest::Action(action)) if action.holds_screen() => {
+            Event::Action(action) if action.holds_screen() => {
                 // Screens of an earlier press no action took: not this one's.
                 if self.frozen.is_some() && self.frozen_for.is_none() {
                     self.thaw();
@@ -341,7 +341,7 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
                     self.frozen_for = None;
                 }
             }
-            Event::Action(action) | Event::Control(ControlRequest::Action(action)) if action.freezes_screen() => {
+            Event::Action(action) if action.freezes_screen() => {
                 // `None` while earlier frozen screens are still up: they serve this press.
                 if let Some(frozen) = self.freezer.freeze(Grab::of(&self.config.image.for_action(action))) {
                     self.frozen = Some(frozen);

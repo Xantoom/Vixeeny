@@ -579,13 +579,8 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     let browse_lang = Rc::clone(&file);
     panel.on_browse(move |current| {
         let old_dir = vixeeny_common::paths::expand_user_dir(current);
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = old_dir.as_deref()
-            && let Some(existing) = dir.ancestors().find(|a| a.is_dir())
-        {
-            dialog = dialog.set_directory(existing);
-        }
-        let picked = dialog.pick_folder()?;
+        let initial = old_dir.as_deref().and_then(|dir| dir.ancestors().find(|a| a.is_dir()));
+        let picked = vixeeny_platform::dialog::pick_folder(initial)?;
         if let Some(old) = old_dir
             && old.is_dir()
             && !vixeeny_common::paths::is_protected_user_root(&old)
@@ -597,25 +592,14 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                 let body = tr(Key::FolderMoveBody, lang)
                     .replace("{from}", &old.display().to_string())
                     .replace("{to}", &picked.display().to_string());
-                let answer = rfd::MessageDialog::new()
-                    .set_level(rfd::MessageLevel::Info)
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .set_title(title)
-                    .set_description(body)
-                    .show();
-                if answer == rfd::MessageDialogResult::Yes
+                if vixeeny_platform::dialog::confirm(title, &body)
                     && let Err(e) = vixeeny_common::paths::move_folder_contents(&old, &picked)
                 {
                     tracing::warn!("moving folder contents {} -> {}: {e}", old.display(), picked.display());
-                    rfd::MessageDialog::new()
-                        .set_level(rfd::MessageLevel::Warning)
-                        .set_title(title)
-                        .set_description(
-                            tr(Key::FolderMoveFailed, lang)
-                                .replace("{from}", &old.display().to_string())
-                                .replace("{error}", &e.to_string()),
-                        )
-                        .show();
+                    let msg = tr(Key::FolderMoveFailed, lang)
+                        .replace("{from}", &old.display().to_string())
+                        .replace("{error}", &e.to_string());
+                    vixeeny_platform::dialog::warn(title, &msg);
                 }
             } else {
                 vixeeny_common::paths::remove_if_empty(&old);

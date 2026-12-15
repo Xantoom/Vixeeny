@@ -354,17 +354,16 @@ pub fn save_bgra(
 }
 
 fn save_as_dialog(config: &Config) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_title("Vixeeny");
-    if let Some(dir) = vixeeny_common::paths::ready_dir(&config.paths.images, vixeeny_common::paths::DEFAULT_IMAGES) {
-        dialog = dialog.set_directory(dir);
-    }
-    for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Avif, ImageFormat::Jxl] {
-        if format.available() {
-            dialog = dialog.add_filter(format.extension().to_uppercase(), &[format.extension()]);
-        }
-    }
+    let dir = vixeeny_common::paths::ready_dir(&config.paths.images, vixeeny_common::paths::DEFAULT_IMAGES);
+    let owned: Vec<(String, &'static str)> =
+        [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Avif, ImageFormat::Jxl]
+            .into_iter()
+            .filter(|f| f.available())
+            .map(|f| (f.extension().to_uppercase(), f.extension()))
+            .collect();
+    let filters: Vec<(&str, &str)> = owned.iter().map(|(l, e)| (l.as_str(), *e)).collect();
     // The overlay lowers its windows for the time of the dialog.
-    dialog.save_file()
+    vixeeny_platform::dialog::save_file("Vixeeny", dir.as_deref(), None, &filters)
 }
 
 /// What the zone is for.

@@ -119,7 +119,7 @@ impl Core {
             Event::Control(ControlRequest::OpenSettings) => {
                 self.run(ActionId::OpenSettings, &mut fx);
             }
-            Event::Control(ControlRequest::Quit) | Event::TrayQuit => self.quit(&mut fx),
+            Event::TrayQuit => self.quit(&mut fx),
             Event::Control(ControlRequest::ReloadConfig) => fx.push(Effect::ReloadConfig),
             Event::Control(ControlRequest::QuitForUpdate) => {
                 self.update_waiting = true;
@@ -137,8 +137,6 @@ impl Core {
                 fx.push(Effect::PauseHotkeys(false));
             }
             Event::PauserExited => {}
-            Event::Control(ControlRequest::Ping) => {}
-            Event::Control(ControlRequest::Action(action)) => self.run(action, &mut fx),
             Event::Action(action) => self.run(action, &mut fx),
             Event::AppConnected => self.connected = true,
             Event::App(msg) => self.on_app_message(msg, &mut fx),
@@ -200,7 +198,6 @@ impl Core {
                 self.exit_expected = true;
                 self.ready = false;
             }
-            AppToDaemon::ConfigChanged => fx.push(Effect::ReloadConfig),
         }
     }
 
@@ -377,10 +374,9 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_window_or_the_app_has_the_config_reloaded() {
+    fn the_settings_window_has_the_config_reloaded() {
         let mut core = Core::new();
         assert_eq!(core.handle(Event::Control(ControlRequest::ReloadConfig)), vec![Effect::ReloadConfig]);
-        assert_eq!(core.handle(Event::App(AppToDaemon::ConfigChanged)), vec![Effect::ReloadConfig]);
     }
 
     #[test]
@@ -401,19 +397,9 @@ mod tests {
 
     #[test]
     fn quit_tells_a_connected_app_to_shut_down() {
-        assert_eq!(Core::new().handle(Event::Control(ControlRequest::Quit)), vec![Effect::Quit]);
+        assert_eq!(Core::new().handle(Event::TrayQuit), vec![Effect::Quit]);
         let mut core = ready_app();
         assert_eq!(core.handle(Event::TrayQuit), vec![Effect::SendToApp(DaemonToApp::Shutdown), Effect::Quit]);
-    }
-
-    #[test]
-    fn ctl_action_runs_like_its_shortcut() {
-        let mut a = Core::new();
-        let mut b = Core::new();
-        assert_eq!(
-            a.handle(Event::Control(ControlRequest::Action(ActionId::CaptureRegion))),
-            b.handle(Event::Action(ActionId::CaptureRegion)),
-        );
     }
 
     #[test]

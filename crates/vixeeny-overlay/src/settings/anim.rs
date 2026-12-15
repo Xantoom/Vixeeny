@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::theme::Rgba;
 
-/// Easing curves matching the Vixeeny design system (`theme.slint` / `controls.slint`).
+/// Easing curves for the settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ease {
     /// `cubic-bezier(0.2, 0, 0, 1)` — fast deceleration for toggles, flyouts, folds, sliders.

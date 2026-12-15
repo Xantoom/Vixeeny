@@ -891,24 +891,21 @@ impl Host {
 
     fn save_as(&mut self, cutter: &Cutter) {
         let ext = self.extension(cutter);
-        let mut dialog = rfd::FileDialog::new()
-            .set_title(tr(Key::CutSaveAs, self.lang).trim_end_matches('…'))
-            .add_filter(ext.to_uppercase(), &[ext.as_str()]);
+        let title = tr(Key::CutSaveAs, self.lang).trim_end_matches('…');
+        let mut owned = vec![(ext.to_uppercase(), ext.as_str())];
         // The part as an animated picture, to drop in a message or a ticket.
         let animated = tr(Key::CutAnimated, self.lang);
         for format in AnimFormat::ALL {
             let name = format.extension().to_uppercase();
             let label = if format == AnimFormat::Gif { name } else { format!("{name} ({animated})") };
-            dialog = dialog.add_filter(label, &[format.extension()]);
+            owned.push((label, format.extension()));
         }
+        let filters: Vec<(&str, &str)> = owned.iter().map(|(l, e)| (l.as_str(), *e)).collect();
         let suggested = cut_name(&self.clip.path, &ext);
-        if let Some(dir) = suggested.parent() {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(name) = suggested.file_name() {
-            dialog = dialog.set_file_name(name.to_string_lossy());
-        }
-        if let Some(mut dest) = dialog.save_file() {
+        let name = suggested.file_name().map(|n| n.to_string_lossy());
+        if let Some(mut dest) =
+            vixeeny_platform::dialog::save_file(title, suggested.parent(), name.as_deref(), &filters)
+        {
             if dest.extension().is_none() {
                 dest.set_extension(&ext);
             }

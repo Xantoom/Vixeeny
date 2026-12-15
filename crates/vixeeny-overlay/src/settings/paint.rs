@@ -705,7 +705,7 @@ fn paint_pc_tile(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, tile: &Tile) -> Res
     c.text(&tile.title, rect(tx, b.y + 10.0 * u, tw, 18.0 * u), 13.5 * u, t.text, Align::Leading)?;
     c.text(&tile.detail, rect(tx, b.y + 30.0 * u, tw, 16.0 * u), 12.0 * u, t.text_2, Align::Leading)?;
     if let Some(used) = tile.used {
-        paint_progress_bar(c, t, u, Box2::new(tx, b.y + b.h - 12.0 * u, tw, 4.0 * u), used)?;
+        paint_progress_bar(c, t, Box2::new(tx, b.y + b.h - 12.0 * u, tw, 4.0 * u), used)?;
     }
     c.pop_clip();
     Ok(())
@@ -874,7 +874,7 @@ fn paint_row(
         }
     }
 
-    // Nested right-angle tree connector (`controls.slint:1203-1219`).
+    // Nested right-angle tree connector.
     if row.nested {
         let vx = b.x + pad + (6.0 * u).round();
         let mid_y = b.y + b.h * 0.5;
@@ -1005,7 +1005,7 @@ fn paint_row(
                     }
                 }
                 Picker::Edge => {
-                    // Monitor bezel + stand (`controls.slint` `ScreenPicker`).
+                    // Monitor bezel + stand.
                     let sw = (180.0 * u).round();
                     let sh = (104.0 * u).round();
                     let total_h = sh + (14.0 * u).round();
@@ -1166,7 +1166,7 @@ fn paint_row(
             if row.meter {
                 let lv = anim.target("mic:level", inp.mic_level, 80, Ease::Out, inp.now);
                 let mb = Box2::new(val_x, sy + ch + 6.0 * u, val_w, 6.0 * u);
-                paint_progress_bar(c, t, u, mb, lv)?;
+                paint_progress_bar(c, t, mb, lv)?;
             }
             if enabled {
                 hits.push(Hit { rect: sb, target, slider_range: Some((*min, *max, *step, row.mark)) });
@@ -1429,7 +1429,7 @@ fn paint_row(
         Kind::Header => {}
     }
 
-    // Preview eye button sits 12 logical px directly left of the actual control (`controls.slint:1299`).
+    // Preview eye button sits 12 logical px directly left of the actual control.
     if !row.preview.is_empty() {
         let psz = (32.0 * u).round();
         let pb = Box2::new(ctl_left - 12.0 * u - psz, b.y + (b.h - psz) * 0.5, psz, psz);
@@ -1701,13 +1701,7 @@ fn paint_update_card(
     if has_progress {
         let target_p = if v.stage == UpdateStage::Restarting { 1.0 } else { v.progress };
         let p = anim.target("upd:prog", target_p, 260, Ease::Out, inp.now);
-        paint_progress_bar(
-            c,
-            t,
-            u,
-            Box2::new(x + w - pad - right_w, y + (card_h - 4.0 * u) * 0.5, right_w, 4.0 * u),
-            p,
-        )?;
+        paint_progress_bar(c, t, Box2::new(x + w - pad - right_w, y + (card_h - 4.0 * u) * 0.5, right_w, 4.0 * u), p)?;
     } else if let Some((_, bh)) = btn_size {
         let bb = Box2::new(x + w - pad - right_w, y + (card_h - bh) * 0.5, right_w, bh);
         let style = if matches!(v.stage, UpdateStage::Available | UpdateStage::Ready) {
@@ -1875,7 +1869,7 @@ fn paint_about(c: &Canvas<'_>, inp: &PaintInput<'_>, x: f32, mut y: f32, w: f32,
         y += ep.height + 12.0 * u;
     }
 
-    // This computer (`PcSheet`, matches `settings.slint:1058-1074`).
+    // This computer (`PcSheet`).
     if !inp.overview.system.is_empty()
         || !inp.overview.gpus.is_empty()
         || !inp.overview.screens.is_empty()

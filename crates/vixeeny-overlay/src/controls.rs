@@ -76,7 +76,7 @@ pub struct NoteLine {
     pub text: String,
 }
 
-/// Paints a card container matching `controls.slint`'s `Card`.
+/// Paints a card container.
 pub fn paint_card(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2) -> Result<()> {
     let r = (8.0 * u).round();
     c.fill_round(b.d2d(), r, t.card)?;
@@ -100,7 +100,7 @@ pub struct ButtonProps<'a> {
     pub state: ControlState,
 }
 
-/// Paints a push button matching `controls.slint`'s `Button`, with optional danger styling.
+/// Paints a push button, with optional danger styling.
 pub fn paint_button_danger(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'_>, danger: bool) -> Result<()> {
     let ButtonProps { label, icon, style, state } = p;
     let radius = (6.0 * u).round();
@@ -169,7 +169,7 @@ pub fn paint_button_danger(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: Button
     Ok(())
 }
 
-/// Paints a push button matching `controls.slint`'s `Button`.
+/// Paints a push button.
 pub fn paint_button(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, p: ButtonProps<'_>) -> Result<()> {
     paint_button_danger(c, t, u, b, p, false)
 }
@@ -222,20 +222,19 @@ pub fn paint_toggle_anim(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, progress: f
     c.fill_round(rect(kx, ky, knob_w, knob_h), knob_h * 0.5, knob)
 }
 
-/// Paints a Windows 11-style pill toggle (40×20 logical px) matching `controls.slint`'s `Toggle`.
+/// Paints a Windows 11-style pill toggle (40×20 logical px).
 pub fn paint_toggle(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, on: bool, state: ControlState) -> Result<()> {
     paint_toggle_anim(c, t, u, b, if on { 1.0 } else { 0.0 }, state)
 }
 
 /// Paints a horizontal progress bar (4 logical px high).
-pub fn paint_progress_bar(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, fraction: f32) -> Result<()> {
+pub fn paint_progress_bar(c: &Canvas<'_>, t: &Theme, b: Box2, fraction: f32) -> Result<()> {
     let r = b.h * 0.5;
     c.fill_round(b.d2d(), r, t.control)?;
     let w = (b.w * fraction.clamp(0.0, 1.0)).max(if fraction > 0.0 { b.h } else { 0.0 });
     if w > 0.0 {
         c.fill_round(rect(b.x, b.y, w, b.h), r, t.accent)?;
     }
-    let _ = u;
     Ok(())
 }
 

@@ -240,12 +240,6 @@ impl Gfx {
         }
     }
 
-    /// [`release`](Self::release) for a helper process that waits (keeps CPU code pages hot to avoid page-fault spikes
-    /// on the next notification).
-    pub fn trim(&self) {
-        self.release();
-    }
-
     fn alive(&self) -> bool {
         // SAFETY: plain call.
         unsafe { self.d3d.GetDeviceRemovedReason() }.is_ok()
@@ -755,7 +749,7 @@ impl Canvas<'_> {
         Ok(())
     }
 
-    /// A border of `width` inside `r` (as CSS and Slint draw borders).
+    /// A border of `width` inside `r`.
     pub fn stroke_round(&self, r: D2D_RECT_F, radius: f32, width: f32, c: Rgba) -> Result<()> {
         let brush = self.set_brush(c);
         let half = width / 2.0;

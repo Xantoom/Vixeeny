@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What Vixeeny draws natively (its README says why): the zone editor of Print Screen, the side strip, the
-//! notifications and the recording widget.
+//! Native Direct2D and DirectComposition windows: zone editor, side strip, notifications, recording widget, screen and
+//! window picker, pinned screenshots, video trimmer, settings and What's New.
 
 pub mod backdrop;
 pub mod brands;
@@ -9,10 +9,7 @@ pub mod cutter;
 mod drawing;
 mod frame_clock;
 pub mod gfx;
-pub mod icons {
-    //! The icons of `icons.slint`, as SVG path data (20×20).
-    include!(concat!(env!("OUT_DIR"), "/icons.rs"));
-}
+pub mod icons;
 pub mod layout;
 mod overlay;
 mod pace;

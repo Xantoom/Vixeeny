@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod clipboard;
 pub mod crash;
 pub mod d3d;
+pub mod dialog;
 pub mod elevation;
 pub mod games;
 mod geometry;

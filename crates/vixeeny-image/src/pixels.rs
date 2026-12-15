@@ -37,6 +37,7 @@ impl<'a> Bgra<'a> {
     }
 
     /// Tightly packed RGB.
+    #[cfg(any(feature = "native-codecs", test))]
     pub(crate) fn to_rgb(self) -> Vec<u8> {
         use rayon::prelude::*;
         let (w, h, stride, data) = (self.width as usize, self.height as usize, self.stride, self.data);

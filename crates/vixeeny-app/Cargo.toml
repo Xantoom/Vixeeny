@@ -22,11 +22,10 @@ vixeeny-overlay = { path = "../vixeeny-overlay" }
 vixeeny-settings = { path = "../vixeeny-settings" }
 vixeeny-stitch = { path = "../vixeeny-stitch" }
 vixeeny-updater = { path = "../vixeeny-updater" }
-rfd = { version = "0.18.0", default-features = false }
-png.workspace = true
 
 [dev-dependencies]
 gif = "0.14.2"
+png.workspace = true
 
 [features]
 # JPEG and JPEG XL output; needs the natively built libraries (see vixeeny-image).

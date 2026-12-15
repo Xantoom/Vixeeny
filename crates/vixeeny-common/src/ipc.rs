@@ -97,7 +97,6 @@ pub enum RecState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonToApp {
     RunAction { action: ActionId, frozen: Option<Frozen> },
-    ConfigChanged,
     Shutdown,
 }
 
@@ -107,8 +106,6 @@ pub enum AppToDaemon {
     RecordingStateChanged(RecState),
     /// The app is about to exit.
     Idle,
-    /// The UI saved the config; the daemon re-reads it.
-    ConfigChanged,
 }
 
 /// One-shot requests from short-lived processes, e.g. a second launch of Vixeeny.
@@ -117,12 +114,8 @@ pub enum ControlRequest {
     OpenSettings,
     /// The settings changed on disk (the settings window is a process of its own).
     ReloadConfig,
-    Quit,
-    Ping,
-    /// Like `Quit`, but ignored while a recording runs; the update asks again until it works.
+    /// Stops the daemon when idle; ignored while a recording runs until it ends.
     QuitForUpdate,
-    /// Runs an action, like its shortcut would.
-    Action(ActionId),
     /// `true` while the settings window records a shortcut: the global shortcuts are released so that pressing one does
     /// not run it. `false` (or any reload of the settings) gives them back.
     PauseHotkeys(bool),
@@ -418,7 +411,7 @@ mod tests {
     #[test]
     fn a_cut_or_garbled_message_is_an_error() {
         let mut buf = Vec::new();
-        write_msg(&mut buf, &Hello::Control(ControlRequest::Ping)).unwrap();
+        write_msg(&mut buf, &Hello::Control(ControlRequest::ReloadConfig)).unwrap();
         buf.pop();
         assert!(read_msg::<_, Hello>(&mut Cursor::new(buf)).is_err());
         let mut buf = 3u32.to_le_bytes().to_vec();

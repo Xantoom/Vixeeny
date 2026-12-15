@@ -1234,7 +1234,6 @@ fn run() -> anyhow::Result<()> {
                     recording.watch(&config);
                 }
             }
-            Ok(Wake::Daemon(DaemonToApp::ConfigChanged)) => {}
             // The daemon asked us to stop, or went away.
             Ok(Wake::Daemon(DaemonToApp::Shutdown) | Wake::DaemonGone) | Err(RecvTimeoutError::Disconnected) => {
                 return Ok(());
