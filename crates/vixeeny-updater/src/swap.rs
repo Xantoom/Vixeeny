@@ -111,6 +111,11 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 /// is undone before the error is returned. The journal, every move it plans, is on the disk before the first move: an
 /// install cut short (power cut, process killed) can be undone later by [`rollback`].
 pub fn install(staged: &Path, target: &Path, backup: &Path) -> io::Result<Journal> {
+    // Files an earlier update left there (still in use when it ended) would be taken, on failure, for the ones this
+    // install moved, and put back over the version in place.
+    if files_under(backup).is_ok_and(|files| !files.is_empty()) {
+        return Err(io::Error::other("files of an earlier update are still in use"));
+    }
     std::fs::create_dir_all(backup)?;
     let files = files_under(staged)?;
     // Read before the new manifest replaces it. Names compared as Windows does, without case: a file whose name only
@@ -274,6 +279,17 @@ mod tests {
         assert_eq!(read(&target, "vixeeny-daemon.exe").as_deref(), Some("old daemon"));
         // Undone already: the next start has nothing to undo.
         assert!(!unconfirmed(&backup));
+    }
+
+    #[test]
+    fn files_an_earlier_update_left_stop_the_install_before_it_moves_anything() {
+        let (_dir, staged, target, backup) = setup();
+        // Still in use when that update ended: a version older than the one in place.
+        put(&backup, "vixeeny-daemon.exe", "older daemon");
+        put(&target, "licenses", "in the way");
+        assert!(install(&staged, &target, &backup).is_err());
+        assert_eq!(read(&target, "vixeeny-daemon.exe").as_deref(), Some("old daemon"));
+        assert_eq!(read(&backup, "vixeeny-daemon.exe").as_deref(), Some("older daemon"));
     }
 
     #[test]
