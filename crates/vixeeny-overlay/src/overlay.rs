@@ -814,6 +814,13 @@ impl Shared {
             }
             _ => {}
         }
+        // The pointer left while a command ran (a modal dialog pumping the messages): the leave must still be asked for
+        // again, or the hover and its tooltip stay stuck.
+        if msg == WM_MOUSELEAVE
+            && let Some(t) = self.ui.borrow_mut().tracking.get_mut(i)
+        {
+            *t = false;
+        }
         if self.busy.get() || self.closing.get() {
             return None;
         }
@@ -826,9 +833,6 @@ impl Shared {
             WM_RBUTTONDOWN => self.right_click(i, x, y),
             WM_MOUSELEAVE => {
                 let mut ui = self.ui.borrow_mut();
-                if let Some(t) = ui.tracking.get_mut(i) {
-                    *t = false;
-                }
                 if ui.press.is_none() && ui.pointer_pane == Some(i) {
                     ui.hover = None;
                     ui.tip = None;
@@ -1027,12 +1031,12 @@ impl Shared {
         let Button::Tool(kit) = layout::button(k).button else {
             return;
         };
-        let mut ui = self.ui.borrow_mut();
-        let Some(tool) = layout::other_tool(kit, &ui.picks) else {
+        let Some(tool) = layout::other_tool(kit, &self.ui.borrow().picks) else {
             return;
         };
-        ui.picks.remember(tool);
-        drop(ui);
+        // As a left click does: the text being typed is kept, not dropped with its tool.
+        self.commit_text();
+        self.ui.borrow_mut().picks.remember(tool);
         self.session.borrow_mut().choose_tool(Some(tool));
         self.refresh();
     }
@@ -1784,4 +1788,26 @@ pub fn post(hwnd: u64, msg: u32, wparam: usize, lparam: isize) {
             LPARAM(lparam),
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_that_left_during_a_command_is_tracked_again() {
+        let screen = Screen { position: (0, 0), size: (400, 300), area: Rect::new(0.0, 0.0, 400.0, 300.0) };
+        let session = Session::new(
+            vixeeny_editor::RgbaImage::new(400, 300, vec![0; 400 * 300 * 4]).expect("an image"),
+            Vec::new(),
+        );
+        let overlay =
+            Overlay::on_screens(session, 1.0, &[screen], Look::default(), |_, _| true).expect("overlay").headless();
+        let shared = &overlay.shared;
+        shared.track_leave(0);
+        shared.busy.set(true);
+        shared.message(0, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        shared.busy.set(false);
+        assert_eq!(shared.ui.borrow().tracking.first(), Some(&false));
+    }
 }

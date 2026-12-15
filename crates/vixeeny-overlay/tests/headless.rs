@@ -446,6 +446,29 @@ fn a_right_click_switches_a_button_to_its_other_tool() {
 }
 
 #[test]
+fn a_right_click_on_a_tool_keeps_the_text_being_typed() {
+    let count = after(
+        |hwnd| {
+            click_button(hwnd, TEXT);
+            post(hwnd, WM_MOUSEMOVE, 0, at(200, 200));
+            post(hwnd, WM_LBUTTONDOWN, 1, at(200, 200));
+            post(hwnd, WM_LBUTTONUP, 0, at(200, 200));
+            for c in "abc".encode_utf16() {
+                post(hwnd, WM_CHAR, usize::from(c), 0);
+            }
+            let bar = bar_place();
+            let (bx, by) = layout::button_xy(SHAPE, bar.side.upright());
+            let (x, y) = ((bar.at.x + bx + 15.0) as i32, (bar.at.y + by + 15.0) as i32);
+            post(hwnd, WM_MOUSEMOVE, 0, at(x, y));
+            post(hwnd, WM_RBUTTONDOWN, 2, at(x, y));
+            post(hwnd, WM_RBUTTONUP, 0, at(x, y));
+        },
+        |s| s.editor().doc.items.len(),
+    );
+    assert_eq!(count, Some(1));
+}
+
+#[test]
 fn the_clear_button_takes_every_annotation_away() {
     let counts = after(
         |hwnd| {
