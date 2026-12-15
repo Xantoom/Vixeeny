@@ -1577,7 +1577,7 @@ pub fn replay(env: &Env, config: &Config) -> Vec<Row> {
             // The amount stays, in the new unit.
             let amount = replay_amount(c);
             c.replay.duration_unit = v;
-            c.replay.duration_seconds = amount * if in_minutes(c) { 60 } else { 1 };
+            set_replay_amount(c, amount);
         },
     );
     rows.push(Row {
@@ -1585,9 +1585,9 @@ pub fn replay(env: &Env, config: &Config) -> Vec<Row> {
         ..number(
             "replay_duration",
             t(Key::SetReplayDuration),
-            (1, 60, 1),
+            replay_bounds(config),
             |c| i64::from(replay_amount(c)),
-            |c, v| c.replay.duration_seconds = v as u32 * if in_minutes(c) { 60 } else { 1 },
+            |c, v| set_replay_amount(c, u32::try_from(v).unwrap_or(0)),
         )
     });
     rows.push(toggle(
@@ -1654,11 +1654,25 @@ fn in_minutes(c: &Config) -> bool {
     c.replay.duration_unit == "minutes"
 }
 
-/// The replay's duration in its unit, 1 to 60.
+/// The durations the replay keeps, in its unit: 5 to 60 seconds in steps of 5, or 1 to 30 minutes (what
+/// [`replay::clamp_seconds`] allows).
+fn replay_bounds(c: &Config) -> (i64, i64, i64) {
+    if in_minutes(c) { (1, 30, 1) } else { (5, 60, 5) }
+}
+
+/// The replay's duration in its unit, as the recorder keeps it.
 fn replay_amount(c: &Config) -> u32 {
-    let seconds = c.replay.duration_seconds;
+    let seconds = replay::clamp_seconds(c.replay.duration_seconds);
+    let (min, max, _) = replay_bounds(c);
     let amount = if in_minutes(c) { (seconds + 30) / 60 } else { seconds };
-    amount.clamp(1, 60)
+    amount.clamp(min as u32, max as u32)
+}
+
+/// Sets the replay's duration to `amount` in its unit, brought to one the recorder keeps.
+fn set_replay_amount(c: &mut Config, amount: u32) {
+    let (min, max, _) = replay_bounds(c);
+    let amount = amount.clamp(min as u32, max as u32);
+    c.replay.duration_seconds = replay::clamp_seconds(if in_minutes(c) { amount * 60 } else { amount });
 }
 
 /// What the replay's rows are prefixed with, beside those of the videos they repeat.

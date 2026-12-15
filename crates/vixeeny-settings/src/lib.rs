@@ -1205,14 +1205,24 @@ mod tests {
         let duration = row(&replay, "replay_duration");
         let unit = duration.unit_choice.as_deref().unwrap();
         assert_eq!((duration.value(&c), unit.value(&c)), (Value::Int(3), Value::Text("minutes".into())));
-        duration.apply(&mut c, Value::Int(90)).unwrap();
-        assert_eq!(c.replay.duration_seconds, 3600);
-        // The amount stays in the new unit.
+        // What the recorder keeps, no more: 30 minutes, or 5 to 60 seconds in steps of 5.
+        duration.apply(&mut c, Value::Int(45)).unwrap();
+        assert_eq!(c.replay.duration_seconds, 1800);
+        assert_eq!(duration.value(&c), Value::Int(30));
+        // The amount stays in the new unit, as far as it may.
         unit.apply(&mut c, Value::Text("seconds".into())).unwrap();
-        assert_eq!(c.replay.duration_seconds, 60);
+        assert_eq!(c.replay.duration_seconds, 30);
         let replay = rows(Section::Replay, &env(), &c);
-        row(&replay, "replay_duration").apply(&mut c, Value::Int(5)).unwrap();
-        assert_eq!(c.replay.duration_seconds, 5);
+        let duration = row(&replay, "replay_duration");
+        for (asked, kept) in [(6, 5), (8, 10), (33, 35), (1, 5), (60, 60)] {
+            duration.apply(&mut c, Value::Int(asked)).unwrap();
+            assert_eq!(c.replay.duration_seconds, kept, "{asked} s");
+            assert_eq!(duration.value(&c), Value::Int(i64::from(kept)), "{asked} s");
+        }
+        // A duration the settings file holds that the recorder does not keep is shown as it records.
+        c.replay.duration_seconds = 7;
+        assert_eq!(duration.value(&c), Value::Int(5));
+        c.replay.duration_seconds = 5;
         row(&replay, "replay_storage").apply(&mut c, Value::Text("disk".into())).unwrap();
         assert_eq!(c.replay.storage, "disk");
         // No game open: said in the list.
