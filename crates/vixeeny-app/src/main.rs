@@ -591,6 +591,14 @@ fn overlay(config: &Config, recording: &Recording) -> Option<ActionId> {
     outcome.action
 }
 
+/// A replay that ends by itself this soon after it started failed at once: started again, it would fail again.
+const REPLAY_FAILS_AT_ONCE: Duration = Duration::from_secs(30);
+
+/// Whether a replay that started at `since` and ended by itself at `now` is given up for its game.
+fn gave_up(since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    since.is_some_and(|since| now.saturating_duration_since(since) < REPLAY_FAILS_AT_ONCE)
+}
+
 /// How long a closed or crashed game's replay buffer is kept on disk (zero RAM), for the replay save shortcut.
 const PARK_DURATION: Duration = Duration::from_secs(5 * 60);
 
@@ -619,6 +627,8 @@ struct Recording {
     replay: Option<record::Handle>,
     /// The game (its process, executable and window) the replay was started for: the replay stops when it closes.
     replay_game: Option<(u32, String, vixeeny_platform::WindowId)>,
+    /// When the replay started: one that ends by itself soon after is not started again for its game.
+    replay_since: Option<std::time::Instant>,
     /// Replay buffer spilled to disk when the last game closed/crashed, kept up to 5 min for the same game.
     parked: Option<ParkedReplay>,
     /// Watches the replay's game for its own windows over it (an in-game web page), and whether the replay films the
@@ -672,11 +682,16 @@ impl Recording {
     /// the replay was turned off). Tells about each game in a notification, the replay on or off.
     fn watch(&mut self, config: &Config) {
         self.expire_parked();
-        // The capture ended by itself (it failed): the replay starts again with the game in front.
+        // The capture ended by itself (it failed): the replay starts again with the game in front, unless it failed as
+        // soon as it started (it would fail again, each time with a notification).
         if self.replay.as_ref().is_some_and(record::Handle::finished) {
             tracing::info!("the replay's capture ended");
             self.replay = None;
-            self.replay_game = None;
+            let game = self.replay_game.take();
+            if gave_up(self.replay_since.take(), std::time::Instant::now()) {
+                tracing::warn!("the replay failed right after it started: not started again for this game");
+                self.declined = game.map(|(pid, ..)| pid);
+            }
             self.pages = None;
         }
         // A recording runs: the replay waits for its end (see `handle`).
@@ -802,6 +817,7 @@ impl Recording {
                 let exe = game.exe_path.as_deref().and_then(vixeeny_platform::games::exe_name).unwrap_or_default();
                 tracing::info!("full-screen game ({exe}): replay started");
                 self.replay = Some(handle);
+                self.replay_since = Some(std::time::Instant::now());
                 self.replay_game = Some((game.pid, exe, game.id));
                 self.declined = None;
                 // The game's web pages are windows of their own: the replay films the screen while one shows.
@@ -881,6 +897,11 @@ impl Recording {
         match action {
             // During a game only: stops the replay (it stays off for that game), or starts it again.
             ActionId::ReplayToggle => {
+                // A recording runs: the replay waits for its end (one capture and one encoder at a time).
+                if self.handle.is_some() {
+                    tracing::debug!("replay toggle ignored: a recording runs");
+                    return;
+                }
                 if self.replay.is_some() {
                     let game = self.replay_game.take();
                     self.declined = game.as_ref().map(|(pid, ..)| *pid);
@@ -1246,6 +1267,15 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replay that fails as soon as it starts is not started again and again, a notification each time.
+    #[test]
+    fn a_replay_that_fails_at_once_is_given_up() {
+        let start = std::time::Instant::now();
+        assert!(gave_up(Some(start), start + Duration::from_secs(2)));
+        assert!(!gave_up(Some(start), start + Duration::from_secs(600)), "after a while: a passing failure");
+        assert!(!gave_up(None, start));
+    }
     use vixeeny_image::{Chroma, ImageFormat};
 
     #[test]
