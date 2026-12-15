@@ -281,8 +281,10 @@ impl ScrollPanel {
         {
             let mut s = self.state.borrow_mut();
             s.on_event = Some(Rc::new(on_event));
-            let st = Rc::clone(&self.state);
+            // Weak: the window holds its handler, and the state the window; a strong one would keep both for ever.
+            let st = Rc::downgrade(&self.state);
             s.popup.on_message(move |msg, wparam, lparam| {
+                let st = st.upgrade()?;
                 let Ok(mut s) = st.try_borrow_mut() else {
                     return None;
                 };
@@ -409,6 +411,29 @@ impl ScrollPanel {
         // Show outside `borrow_mut`: `ShowWindow` / `SetFocus` synchronously dispatch `WM_ACTIVATE` and `WM_SIZE`.
         self.state.borrow().popup.show(&gfx)?;
         popup::pump_while(|| true);
+        // The window goes with the state, once the mailbox, the other holder, goes too (as `self` is dropped).
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn hwnd(&self) -> windows::Win32::Foundation::HWND {
+        self.state.borrow().popup.hwnd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finished or cancelled, the panel is gone: it stayed on screen, topmost, until the app ended.
+    #[test]
+    fn the_panel_window_is_destroyed_once_it_ran() {
+        let at = PhysicalRect { x: -32000, y: -32000, width: 400, height: 400 };
+        let panel = ScrollPanel::new(&ScrollTexts::default(), at, 1.0, Look::default()).expect("the panel");
+        let hwnd = panel.hwnd();
+        panel.handle().close();
+        panel.run(|_| {}).expect("the panel runs");
+        // SAFETY: a plain query; a destroyed window answers false.
+        assert!(!unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool());
     }
 }
