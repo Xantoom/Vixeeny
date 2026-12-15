@@ -279,7 +279,12 @@ impl Stitcher {
             if from > to {
                 continue;
             }
+            let exact = |from: isize, to: isize| -> Vec<(isize, Score)> {
+                (from..=to).filter_map(|p| self.score(seen, p).map(|s| (p, s))).collect()
+            };
+            let mut coarse_scan = false;
             let scores: Vec<(isize, Score)> = if !narrow && to - from > 512 {
+                coarse_scan = true;
                 // Coarse-to-fine scan for very wide searches (e.g. `Lost` on tall canvases): step by 4 first, then
                 // evaluate exact positions around the best coarse candidates.
                 const STEP: usize = 4;
@@ -302,9 +307,14 @@ impl Stitcher {
                 }
                 refined
             } else {
-                (from..=to).filter_map(|p| self.score(seen, p).map(|s| (p, s))).collect()
+                exact(from, to)
             };
-            if let Some(p) = best(&scores, guess, self.enough(seen), SAME_SHARE) {
+            let found = best(&scores, guess, self.enough(seen), SAME_SHARE).or_else(|| {
+                // Detailed content (dense text, noise) agrees at its exact place only: one off the coarse grid has no
+                // coarse neighbour among the best, and is found only by looking at every place.
+                coarse_scan.then(|| best(&exact(from, to), guess, self.enough(seen), SAME_SHARE)).flatten()
+            });
+            if let Some(p) = found {
                 // At the edge of a narrow search, a better place may lie beyond it.
                 if !narrow || (p > from || from == first) && (p < to || to == last) {
                     return Some(p);

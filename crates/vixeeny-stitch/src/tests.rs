@@ -335,3 +335,26 @@ fn fast_scrolls_over_text_keep_the_page_and_nothing_that_floats() {
         assert!(out.row(y)[..cols] == page[y * rb..y * rb + cols], "row {y}");
     }
 }
+
+/// Detailed content agrees at its exact place only: the wide searches (after a frame that was lost, or back up past the
+/// last frame) must still find a place that is not on their coarse grid.
+#[test]
+fn wide_searches_find_places_off_the_coarse_grid() {
+    let p = page(6000, &[]);
+    for height in [601, 602, 603] {
+        let s = screen(&p, height, 0, 0);
+        let mut st = Stitcher::new(Config::default());
+        for o in [0, 200, 400] {
+            st.push(&s.frame(o)).unwrap();
+        }
+        assert_eq!(st.push(&s.frame(5000)).unwrap(), Push::Lost, "{height}");
+        assert_eq!(st.push(&s.frame(600)).unwrap(), Push::Added { rows: 200, direction: Direction::Down }, "{height}");
+        assert_eq!(st.height() as usize, 600 + height, "{height}");
+
+        let mut st = Stitcher::new(Config::default());
+        for o in [0, 200, 400, 600, 800, 1000] {
+            st.push(&s.frame(o)).unwrap();
+        }
+        assert_eq!(st.push(&s.frame(300)).unwrap(), Push::Unchanged, "{height}");
+    }
+}
