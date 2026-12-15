@@ -53,8 +53,7 @@ impl OnDisk {
         Some((meta.modified().ok()?, meta.len()))
     }
 
-    fn read() -> Self {
-        let config = Config::current();
+    fn from_config(config: Config) -> Self {
         Self { stamp: Self::stamp(), shown: config.clone(), config }
     }
 
@@ -100,31 +99,62 @@ pub fn save(config: &Config) -> bool {
     if config.replay.enabled {
         vixeeny_common::paths::ready_dir(&config.paths.replays, vixeeny_common::paths::DEFAULT_REPLAYS);
     }
-    let telling = std::thread::spawn(|| {
-        let result = Endpoint::current_user().connect().and_then(|mut stream| {
-            ipc::write_msg(&mut stream, &Hello::Control(ControlRequest::ReloadConfig))
-                .map_err(std::io::Error::other)?;
-            ipc::read_msg::<_, ipc::ControlReply>(&mut stream).map(|_| ()).map_err(std::io::Error::other)
-        });
-        if let Err(e) = result {
-            tracing::debug!("the daemon was not told about the new settings: {e}");
-        }
-    });
-    // The last one is enough to wait for: the daemon reads the file as it is then.
-    if let Ok(mut last) = TELLING.lock() {
-        *last = Some(telling);
-    }
+    notify_daemon_reload();
     true
 }
 
-/// The thread telling the daemon about the last save.
-static TELLING: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+/// Single worker telling the daemon to reload settings: avoids spawning an OS thread per save.
+static RELOAD_WORKER: std::sync::OnceLock<std::sync::mpsc::Sender<Option<std::sync::mpsc::Sender<()>>>> =
+    std::sync::OnceLock::new();
+
+fn reload_worker() -> &'static std::sync::mpsc::Sender<Option<std::sync::mpsc::Sender<()>>> {
+    RELOAD_WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<std::sync::mpsc::Sender<()>>>();
+        let _ = std::thread::Builder::new().name("settings-reload".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut flush = first;
+                let mut need_reload = flush.is_none();
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        None => need_reload = true,
+                        Some(done) => {
+                            if let Some(prev) = flush.replace(done) {
+                                let _ = prev.send(());
+                            }
+                        }
+                    }
+                }
+                if need_reload {
+                    let result = Endpoint::current_user().connect().and_then(|mut stream| {
+                        ipc::write_msg(&mut stream, &Hello::Control(ControlRequest::ReloadConfig))
+                            .map_err(std::io::Error::other)?;
+                        ipc::read_msg::<_, ipc::ControlReply>(&mut stream).map(|_| ()).map_err(std::io::Error::other)
+                    });
+                    if let Err(e) = result {
+                        tracing::debug!("the daemon was not told about the new settings: {e}");
+                    }
+                }
+                if let Some(done) = flush {
+                    let _ = done.send(());
+                }
+            }
+        });
+        tx
+    })
+}
+
+fn notify_daemon_reload() {
+    let _ = reload_worker().send(None);
+}
 
 /// Waits until the daemon has been told about the last save (before the process ends).
 pub fn finish_saving() {
-    let telling = TELLING.lock().ok().and_then(|mut t| t.take());
-    if let Some(telling) = telling {
-        let _ = telling.join();
+    let Some(tx) = RELOAD_WORKER.get() else {
+        return;
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if tx.send(Some(done_tx)).is_ok() {
+        let _ = done_rx.recv();
     }
 }
 
@@ -471,7 +501,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     };
     let look = look_of(&config);
     let panel = Rc::new(
-        SettingsPanel::new(config, vixeeny_platform::user_locale(), env!("CARGO_PKG_VERSION"), look)
+        SettingsPanel::new(config.clone(), vixeeny_platform::user_locale(), env!("CARGO_PKG_VERSION"), look)
             .map_err(|e| anyhow::anyhow!("{e}"))?,
     );
     panel.set_audio_source(audio_devices);
@@ -541,7 +571,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
     let unsaved = Rc::new(RefCell::new(None::<Config>));
     let pending = Rc::clone(&unsaved);
     // Others may write the file too: the window shows what they wrote and keeps it when it saves.
-    let file = Rc::new(RefCell::new(OnDisk::read()));
+    let file = Rc::new(RefCell::new(OnDisk::from_config(config)));
     panel.watch_config(
         {
             let (file, pending) = (Rc::clone(&file), Rc::clone(&unsaved));

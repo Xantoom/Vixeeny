@@ -1299,6 +1299,13 @@ impl Config {
 
     /// The config, and whether some values could not be read.
     fn parse(text: &str) -> Result<(Self, bool), ConfigError> {
+        // Fast path: current schema with no errors avoids building and cloning an intermediate `toml::Table`.
+        if let Ok(header) = toml::from_str::<VersionOnly>(text)
+            && header.schema_version == Some(SCHEMA_VERSION)
+            && let Ok(config) = toml::from_str::<Self>(text)
+        {
+            return Ok((config, false));
+        }
         let mut table: toml::Table = toml::from_str(text)?;
         migrate_with(&mut table, SCHEMA_VERSION, MIGRATIONS)?;
         match table.clone().try_into() {
@@ -1377,10 +1384,14 @@ impl Config {
     }
 }
 
+#[derive(Deserialize)]
+struct VersionOnly {
+    schema_version: Option<u32>,
+}
+
 /// The schema of a settings file `text`, when it is newer than this build's.
 fn newer_schema(text: &str) -> Option<u32> {
-    let table: toml::Table = toml::from_str(text).ok()?;
-    let found = u32::try_from(table.get("schema_version")?.as_integer()?).ok()?;
+    let found = toml::from_str::<VersionOnly>(text).ok()?.schema_version?;
     (found > SCHEMA_VERSION).then_some(found)
 }
 

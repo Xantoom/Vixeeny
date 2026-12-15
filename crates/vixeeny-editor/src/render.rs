@@ -524,19 +524,24 @@ pub fn untouched_region<'a>(
     let (dx, dy) = (-(r.x as f32), -(r.y as f32));
     let moved: Vec<Annotation> = annotations.map(|a| a.translated(dx, dy)).collect();
     let (w, h) = (r.w, r.h);
+    let hash_px = |x: usize, y: usize| -> [u8; 4] {
+        // A hash of the position: neighbours differ, so a blur or a pixelation changes every pixel.
+        let v = ((x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35);
+        let [a, b, c, _] = v.to_le_bytes();
+        [a, b, c, 255]
+    };
     let mut data = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         for x in 0..w {
-            // A hash of the position: neighbours differ, so a blur or a pixelation changes every pixel.
-            let v =
-                ((x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35);
-            let [a, b, c, _] = v.to_le_bytes();
-            data.extend_from_slice(&[a, b, c, 255]);
+            data.extend_from_slice(&hash_px(x, y));
         }
     }
-    let pattern = RgbaImage { width: w as u32, height: h as u32, data, bgra: false };
-    let drawn = flatten(pattern.clone(), moved.iter());
-    Some(drawn.data.as_chunks::<4>().0.iter().zip(pattern.data.as_chunks::<4>().0).map(|(d, p)| d == p).collect())
+    let drawn = flatten(RgbaImage { width: w as u32, height: h as u32, data, bgra: false }, moved.iter());
+    let mut out = Vec::with_capacity(w * h);
+    for (idx, px) in drawn.data.as_chunks::<4>().0.iter().enumerate() {
+        out.push(*px == hash_px(idx % w, idx / w));
+    }
+    Some(out)
 }
 
 /// Renders the document over `base`: annotations bottom to top.

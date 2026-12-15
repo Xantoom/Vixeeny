@@ -100,6 +100,7 @@ pub struct Gfx {
     >,
     icons: RefCell<HashMap<usize, Option<ID2D1PathGeometry>>>,
     formats: RefCell<HashMap<FormatKey, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>>,
+    tabular: RefCell<Option<windows::Win32::Graphics::DirectWrite::IDWriteTypography>>,
 }
 
 pub(crate) fn d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
@@ -266,6 +267,7 @@ impl Gfx {
             inter: RefCell::new(None),
             icons: RefCell::default(),
             formats: RefCell::default(),
+            tabular: RefCell::new(None),
         })
     }
 
@@ -513,14 +515,27 @@ impl Gfx {
     /// [`Gfx::paragraph`] with digits all as wide (a counting number keeps its width).
     pub fn paragraph_tabular(&self, text: &str, size: f32, bold: bool, width: f32) -> Result<Paragraph> {
         let mut p = self.paragraph(text, size, bold, width)?;
+        let typography = {
+            let mut slot = self.tabular.borrow_mut();
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                // SAFETY: plain COM creation on a live DirectWrite factory.
+                let created = unsafe {
+                    let t = self.dwrite.CreateTypography()?;
+                    t.AddFontFeature(DWRITE_FONT_FEATURE {
+                        nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                        parameter: 1,
+                    })?;
+                    t
+                };
+                *slot = Some(created.clone());
+                created
+            }
+        };
         let mut m = DWRITE_TEXT_METRICS::default();
         // SAFETY: plain calls on live objects; the out-pointer is valid.
         unsafe {
-            let typography = self.dwrite.CreateTypography()?;
-            typography.AddFontFeature(DWRITE_FONT_FEATURE {
-                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                parameter: 1,
-            })?;
             p.layout.SetTypography(&typography, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
             p.layout.GetMetrics(&mut m)?;
         }

@@ -96,8 +96,7 @@ impl Animator {
     /// current interpolated value at `now`.
     pub fn target(&mut self, key: &str, target: f32, duration_ms: u64, ease: Ease, now: Instant) -> f32 {
         if !self.enabled || duration_ms == 0 {
-            self.tracks
-                .insert(key.to_owned(), Track { from: target, to: target, start: now, duration: Duration::ZERO, ease });
+            self.tracks.remove(key);
             return target;
         }
         if let Some(tr) = self.tracks.get_mut(key) {

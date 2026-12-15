@@ -1114,8 +1114,6 @@ fn run() -> anyhow::Result<()> {
         Some("--probe-report") => return probe::report(args.iter().any(|a| a == "--force")),
         _ => {}
     }
-    let mut config_read_at =
-        vixeeny_common::paths::config_file().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
     let mut config = Config::current();
     match args.first().map(String::as_str) {
         // The recording widget, a process of its own (see `widget`).
@@ -1140,6 +1138,8 @@ fn run() -> anyhow::Result<()> {
         }
         _ => {}
     }
+    let mut config_read_at =
+        vixeeny_common::paths::config_file().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
     let (first_action, first_frozen) = parse_action()?;
     // What the first action needs from the graphics card is made while the app starts: the device reading the frozen
     // screens, the capture device. The editor draws with the device reading the frozen screens; without them it makes
@@ -1184,15 +1184,17 @@ fn run() -> anyhow::Result<()> {
     }
     // Dropped last, whatever ends the app: the replay files being written are completed first.
     let _saves = record::SavesDone;
-    // What an app that was killed left of the games it had closed: nothing else would delete it.
-    if let Some(parked) = vixeeny_common::paths::cache_dir().map(|d| d.join("parked-replay")) {
-        let _ = std::fs::remove_dir_all(parked);
-    }
     let mut recording = Recording { look: Some(look), ..Recording::default() };
     // The daemon started this process for an action: it comes on the command line, not over the connection (it is not
     // queued on the daemon's side).
     let mut actions = Actions { config: &mut config, recording: &mut recording, send: &mut send };
     actions.run(first_action, first_frozen)?;
+    // What an app that was killed left of the games it had closed: cleaned off the shortcut hot path.
+    if let Some(parked) = vixeeny_common::paths::cache_dir().map(|d| d.join("parked-replay")) {
+        let _ = std::thread::Builder::new().name("clean-parked".into()).spawn(move || {
+            let _ = std::fs::remove_dir_all(parked);
+        });
+    }
     let mut idle_from = std::time::Instant::now();
     loop {
         // While recording, or while the replay runs with a game, the app stays: it sleeps until it is told something
