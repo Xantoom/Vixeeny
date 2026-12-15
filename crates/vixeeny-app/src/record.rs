@@ -1440,16 +1440,13 @@ fn save_replay(recorder: &Recorder, namer: &Arc<Mutex<SaveNamer>>, notice: &Conf
             let take = take.recv().map_err(|_| anyhow::anyhow!("the recording stopped"))??;
             // Reserve the destination path under the lock, then release it before the slow remux so concurrent saves
             // never collide and never wait on each other's disk I/O.
-            let path = {
+            let (path, reserved) = {
                 let mut namer = namer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let path = namer()?;
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::OpenOptions::new().create_new(true).write(true).open(&path);
-                path
+                let reserved = reserve(&path);
+                (path, reserved)
             };
-            take.write(&path)?;
+            written_or_removed(&path, reserved, || take.write(&path).map_err(anyhow::Error::from))?;
             Ok((path, take.seconds()))
         })();
         // The file is complete: the app may end from now on (it is told to look again).
@@ -1473,6 +1470,28 @@ fn save_replay(recorder: &Recorder, namer: &Arc<Mutex<SaveNamer>>, notice: &Conf
     if let Err(e) = spawned {
         replay_failed(notice, &anyhow::anyhow!("{e}"));
     }
+}
+
+/// Takes `path` for a file about to be written (an empty one, so that no other save picks the name meanwhile): whether
+/// it was free.
+fn reserve(path: &std::path::Path) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new().create_new(true).write(true).open(path).is_ok()
+}
+
+/// Runs `write`, which writes `path`; a failure leaves no file there, empty or cut short, when `reserved` made it.
+fn written_or_removed(
+    path: &std::path::Path,
+    reserved: bool,
+    write: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    write().inspect_err(|_| {
+        if reserved {
+            let _ = std::fs::remove_file(path);
+        }
+    })
 }
 
 fn replay_failed(notice: &Config, e: &anyhow::Error) {
@@ -1831,6 +1850,26 @@ fn replay_storage(config: &Config, encoder: &Encoder, size: (u32, u32)) -> repla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replay save that fails leaves no empty or half-written file under the replay's name.
+    #[test]
+    fn a_failed_replay_save_leaves_no_file() {
+        let dir = scratch("failed-save");
+        let path = dir.join("Replays").join("Game.mp4");
+        assert!(reserve(&path));
+        assert!(!reserve(&path), "taken");
+        let failed = written_or_removed(&path, true, || {
+            std::fs::write(&path, b"half")?;
+            anyhow::bail!("disk full")
+        });
+        assert!(failed.is_err());
+        assert!(!path.exists());
+        // A file it did not make stays.
+        std::fs::write(&path, b"someone's").unwrap();
+        assert!(written_or_removed(&path, false, || anyhow::bail!("disk full")).is_err());
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// An empty folder of its own for test `name`.
     fn scratch(name: &str) -> PathBuf {
