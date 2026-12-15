@@ -33,8 +33,33 @@ use vixeeny_capture::{CaptureError, VideoStream as Video};
 
 /// How often a still screen gets its frame repeated (in batches: the encoder writes every slot since the last).
 const TICK: Duration = Duration::from_millis(100);
-/// Longer than this between two turns of the recording loop (which turns every [`TICK`]): the machine slept.
+/// Longer than this in a wait of the recording loop (which waits a [`TICK`] at most): the machine slept.
 const SLEPT_NS: i64 = 5_000_000_000;
+
+/// The time to leave out of a recording, `(from, to)`, when its loop's wait from `began` to `ended` lasted through a
+/// sleep. Asked as soon as the wait ends, before what woke the loop goes to the recording: a frame or a tick told first
+/// would fill the time away with repeated frames, then the pause would count it a second time and drop as long of what
+/// follows.
+fn slept(began: i64, ended: i64, paused: bool) -> Option<(i64, i64)> {
+    (!paused && ended - began > SLEPT_NS).then_some((began, ended))
+}
+
+/// Leaves `(from, to)` out of the recording, as a pause would: pictures, sound and the frame pacing.
+fn leave_out((from, to): (i64, i64), pacer: Option<&Pacer>, recorder: &Recorder, rig: &mut Option<Rig>) {
+    tracing::info!("back after {} s away: left out of the recording", (to - from) / 1_000_000_000);
+    if let Some(pacer) = pacer {
+        pacer.pause(from);
+        pacer.resume(to);
+    }
+    recorder.pause(from);
+    if let Some(rig) = rig {
+        rig.pause(from);
+    }
+    recorder.resume(to);
+    if let Some(rig) = rig {
+        rig.resume(to, recorder);
+    }
+}
 
 enum Ctl {
     /// Writes the replay; `true`: then opens it in the video editor.
@@ -1396,29 +1421,7 @@ fn record_loop(
     // A replay films its game's screen, not its window (see `Ctl::Screen`).
     let mut on_screen = false;
     let buffers = stream.buffers();
-    // When the loop last turned: it turns at least every `TICK`, so a much longer time away is the machine asleep.
-    let mut last_turn = now();
     loop {
-        // Back from sleep: the time away is left out, as a pause would leave it, rather than written at once as hours
-        // of repeated frames and silence.
-        let turn = now();
-        if !paused && turn - last_turn > SLEPT_NS {
-            tracing::info!("back after {} s away: left out of the recording", (turn - last_turn) / 1_000_000_000);
-            if let Some(pacer) = pacer {
-                pacer.pause(last_turn);
-                pacer.resume(turn);
-            }
-            recorder.pause(last_turn);
-            if let Some(rig) = &mut rig {
-                rig.pause(last_turn);
-            }
-            recorder.resume(turn);
-            if let Some(rig) = &mut rig {
-                rig.resume(turn, &recorder);
-            }
-            paused_ns += turn - last_turn;
-        }
-        last_turn = turn;
         if let Some((at, edit)) = save_at
             && std::time::Instant::now() >= at
         {
@@ -1572,7 +1575,15 @@ fn record_loop(
                 }
                 Ok(_) => {}
             }
-            match frames.recv_timeout(wait) {
+            let began = now();
+            let woke = frames.recv_timeout(wait);
+            // Back from sleep: the time away is left out, as a pause would leave it, rather than written as hours of
+            // repeated frames and silence.
+            if let Some(away) = slept(began, now(), paused) {
+                leave_out(away, pacer, &recorder, &mut rig);
+                paused_ns += away.1 - away.0;
+            }
+            match woke {
                 Ok(Some((time_ns, frame, _slot))) => {
                     if !paused && !recorder.push_hw((time_ns - origin).max(0), frame) && recorder.ended() {
                         break;
@@ -1590,7 +1601,13 @@ fn record_loop(
             }
             continue;
         }
-        match stream.recv(wait) {
+        let began = now();
+        let woke = stream.recv(wait);
+        if let Some(away) = slept(began, now(), paused) {
+            leave_out(away, pacer, &recorder, &mut rig);
+            paused_ns += away.1 - away.0;
+        }
+        match woke {
             Ok(Some(captured)) => {
                 if !paused {
                     let f = captured.frame;
@@ -1694,6 +1711,30 @@ fn replay_storage(config: &Config, encoder: &Encoder, size: (u32, u32)) -> repla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait of the loop that lasted through a sleep, the first frame after it, then a second of 60 fps: left out at
+    /// once, the sleep costs neither repeated frames nor the frames that follow it.
+    #[test]
+    fn a_sleep_is_left_out_before_what_woke_the_loop() {
+        use vixeeny_encode::clock::{Cfr, Emit, Fps};
+        const S: i64 = 1_000_000_000;
+        let frame = 1_000_000_000 / 60;
+        let mut clock = Cfr::new(Fps::whole(60));
+        for i in 0..60 {
+            clock.on_frame(i * frame);
+        }
+        let (began, ended) = (S, 101 * S);
+        assert_eq!(slept(began, began + S / 10, false), None);
+        assert_eq!(slept(began, ended, true), None, "a paused recording has nothing to leave out");
+        let away = slept(began, ended, false).expect("asleep");
+        // What `leave_out` tells the recording, before the frame that woke the loop.
+        clock.pause(away.0);
+        clock.resume(away.1);
+        let emitted: Vec<Emit> = (0..60).flat_map(|i| clock.on_frame(ended + i * frame)).collect();
+        let new = emitted.iter().filter(|e| matches!(e, Emit::New(_))).count();
+        assert_eq!(new, 60, "the frames after the sleep are kept");
+        assert!(clock.repeated < 5, "{} repeats", clock.repeated);
+    }
 
     #[test]
     fn a_split_of_nothing_or_of_too_much_is_read_safely() {
