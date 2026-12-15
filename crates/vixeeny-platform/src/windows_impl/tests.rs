@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Vixeeny's own windows are tool windows: they show, though a capture of a window leaves them out.
+#[test]
+fn a_tool_window_shows_though_it_is_not_capturable() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+    // SAFETY: a window of a system class, off the screens, destroyed below.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            None,
+            WS_POPUP | WS_VISIBLE,
+            -32000,
+            -32000,
+            10,
+            10,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("a window");
+    let (shown, capturable) = (super::is_shown(hwnd), super::is_capturable(hwnd));
+    // SAFETY: the window made above, on this thread.
+    let _ = unsafe { DestroyWindow(hwnd) };
+    assert!(shown);
+    assert!(!capturable);
+    assert!(!super::is_shown(hwnd), "gone");
+}
+
+/// A window that is gone is left as it is asked; a window among others, the desktop's, shows as it is.
+#[test]
+fn a_window_gone_or_among_others_is_captured_as_seen() {
+    assert!(super::captured_as_seen(crate::WindowId(0x7fff_fff0)));
+    // SAFETY: no arguments.
+    let shell = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow() };
+    assert!(super::captured_as_seen(crate::WindowId(shell.0 as usize as u64)));
+}
+
+/// A window that is gone does not show; the one in front does.
+#[test]
+fn a_window_shows_while_it_is_there() {
+    assert!(!super::window_shown(crate::WindowId(0x7fff_fff0)));
+    if let Ok(Some(front)) = super::foreground_window() {
+        assert!(super::window_shown(front.id), "{}", front.title);
+    }
+}
+
+#[test]
+fn a_window_is_full_screen_when_it_covers_its_whole_monitor() {
+    let r = |left, top, right, bottom| super::RECT { left, top, right, bottom };
+    let monitor = r(1920, 0, 4480, 1440);
+    assert!(super::covers(&r(1920, 0, 4480, 1440), &monitor));
+    // Borderless windows often overhang by a few pixels.
+    assert!(super::covers(&r(1912, -8, 4488, 1448), &monitor));
+    // Maximised, the taskbar still shows: not full screen.
+    assert!(!super::covers(&r(1920, 0, 4480, 1392), &monitor));
+    assert!(!super::covers(&r(0, 0, 1920, 1080), &monitor));
+}
+
+#[test]
+fn the_end_of_a_process_is_reported() {
+    use std::time::Duration;
+    let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 2 127.0.0.1 >nul"]).spawn().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(super::on_process_exit(child.id(), move || tx.send(()).unwrap()));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "still running");
+    child.wait().unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // A process already gone: at once.
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(super::on_process_exit(child.id(), move || tx.send(()).unwrap()));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_program_icon_is_read_with_its_transparency() {
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let (w, h, rgba) = super::exe_icon(&format!(r"{windir}\explorer.exe"), 48).expect("explorer.exe has an icon");
+    assert_eq!((w, h), (48, 48));
+    assert_eq!(rgba.len(), 48 * 48 * 4);
+    // Drawn on a transparent ground: some pixels clear, some solid.
+    assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+    assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+    assert!(super::exe_icon(r"C:\nowhere\nothing.exe", 48).is_none());
+}
+
+#[test]
+fn acquire_lock_serializes_access_and_times_out_when_held() {
+    use std::time::Duration;
+    let name = format!("Vixeeny.TestLock.{}", std::process::id());
+    let guard = super::acquire_lock(&name, Duration::from_secs(1)).expect("initial lock");
+    let name2 = name.clone();
+    let blocked =
+        std::thread::spawn(move || super::acquire_lock(&name2, Duration::from_millis(50)).is_some()).join().unwrap();
+    assert!(!blocked, "second thread must time out while held");
+    drop(guard);
+    let acquired =
+        std::thread::spawn(move || super::acquire_lock(&name, Duration::from_secs(1)).is_some()).join().unwrap();
+    assert!(acquired, "lock is available once dropped");
+}
