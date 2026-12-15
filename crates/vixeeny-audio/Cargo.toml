@@ -16,7 +16,7 @@ vixeeny-common = { path = "../vixeeny-common" }
 tracing.workspace = true
 # WASAPI: system loopback, microphones, per-application loopback.
 # The `implement` macro refers to this crate by name.
-windows-core = "0.62.2"
+windows-core = "0.101.0"
 windows = { workspace = true, features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",

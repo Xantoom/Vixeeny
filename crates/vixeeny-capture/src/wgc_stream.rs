@@ -314,7 +314,7 @@ fn open_session(
         let _ = out.session.SetIncludeSecondaryWindows(true);
     }
     if let Some(ticks) = settings.min_interval {
-        let _ = out.session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ticks });
+        let _ = out.session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: ticks });
     }
     out.session.StartCapture().map_err(os("StartCapture"))?;
     Ok(out)
@@ -583,7 +583,7 @@ fn deliver(
     let Some(raw) = frame.get() else {
         return Ok(());
     };
-    let time_ns = raw.SystemRelativeTime()?.Duration.saturating_mul(100);
+    let time_ns = raw.SystemRelativeTime()?.duration.saturating_mul(100);
     if shared.paused.load(Ordering::Acquire) {
         return Ok(());
     }

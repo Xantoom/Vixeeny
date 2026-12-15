@@ -229,7 +229,7 @@ fn task_program(service: &ITaskService, sid: &str) -> Option<PathBuf> {
         let action: IExecAction = task.Definition().ok()?.Actions().ok()?.get_Item(1).ok()?.cast().ok()?;
         let mut path = BSTR::new();
         action.Path(&raw mut path).ok()?;
-        Some(PathBuf::from(path.to_string().trim_matches('"')))
+        Some(PathBuf::from(path.display().to_string().trim_matches('"')))
     }
 }
 

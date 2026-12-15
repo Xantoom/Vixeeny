@@ -219,7 +219,7 @@ fn on_network() {
     }
     let mut handle = HANDLE::default();
     // SAFETY: a callback that lives as long as the process; the registration is never undone.
-    let status = unsafe { NotifyUnicastIpAddressChange(AF_UNSPEC, Some(changed), None, false, &raw mut handle) };
+    let status = unsafe { NotifyUnicastIpAddressChange(AF_UNSPEC, Some(changed), None, 0, &raw mut handle) };
     if status != NO_ERROR {
         tracing::warn!("no network notifications: the update check runs at start and wake only");
     }

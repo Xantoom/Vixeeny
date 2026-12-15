@@ -118,7 +118,7 @@ fn next_version() -> u64 {
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
-    Vector2 { X: x, Y: y }
+    Vector2 { x, y }
 }
 
 fn colour(c: Color) -> D2D1_COLOR_F {

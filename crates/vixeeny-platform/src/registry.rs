@@ -44,22 +44,22 @@ pub(crate) fn dword(root: HKEY, key: &str, value: &str) -> Option<u32> {
 
 /// Writes a `REG_DWORD` value, making its key when needed.
 pub(crate) fn set_dword(root: HKEY, key: &str, value: &str, data: u32) -> Result<(), String> {
-    let (key, value) = (HSTRING::from(key), HSTRING::from(value));
+    let (key_w, value_w) = (HSTRING::from(key), HSTRING::from(value));
     // SAFETY: `data` holds the 4 bytes given.
     let status = unsafe {
-        RegSetKeyValueW(root, &key, &value, REG_DWORD.0, Some((&raw const data).cast()), size_of::<u32>() as u32)
+        RegSetKeyValueW(root, &key_w, &value_w, REG_DWORD.0, Some((&raw const data).cast()), size_of::<u32>() as u32)
     };
-    if status == ERROR_SUCCESS { Ok(()) } else { Err(format!("cannot write {}\\{}: {status:?}", key, value)) }
+    if status == ERROR_SUCCESS { Ok(()) } else { Err(format!("cannot write {key}\\{value}: {status:?}")) }
 }
 
 /// Writes a `REG_SZ` value, making its key when needed.
 pub(crate) fn set_string(root: HKEY, key: &str, value: &str, data: &str) -> Result<(), String> {
-    let (key, value) = (HSTRING::from(key), HSTRING::from(value));
+    let (key_w, value_w) = (HSTRING::from(key), HSTRING::from(value));
     let wide: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = u32::try_from(wide.len() * 2).map_err(|_| "the value is too long".to_owned())?;
     // SAFETY: `wide` holds `bytes` bytes, its terminating zero included.
-    let status = unsafe { RegSetKeyValueW(root, &key, &value, REG_SZ.0, Some(wide.as_ptr().cast()), bytes) };
-    if status == ERROR_SUCCESS { Ok(()) } else { Err(format!("cannot write {}\\{}: {status:?}", key, value)) }
+    let status = unsafe { RegSetKeyValueW(root, &key_w, &value_w, REG_SZ.0, Some(wide.as_ptr().cast()), bytes) };
+    if status == ERROR_SUCCESS { Ok(()) } else { Err(format!("cannot write {key}\\{value}: {status:?}")) }
 }
 
 /// Removes a value; a value already gone is not an error.

@@ -67,7 +67,7 @@ pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
-    Vector2 { X: x, Y: y }
+    Vector2 { x, y }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

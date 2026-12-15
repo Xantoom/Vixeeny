@@ -24,7 +24,7 @@ interprocess = "2.4.11"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 tray-icon = { version = "0.28.0", default-features = false }
 global-hotkey = { version = "0.11.0", default-features = false }
-windows = "0.62.2"
+windows = "0.101.0"
 tiny-skia = "0.12.0"
 fontdue = "0.9.5"
 rayon = "1.12.0"
