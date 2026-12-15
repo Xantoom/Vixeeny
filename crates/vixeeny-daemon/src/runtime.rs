@@ -371,7 +371,11 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
 
     /// The frozen screens, for the app that runs `action`.
     fn take_frozen(&mut self, action: ActionId, receiver: FrozenFor) -> Option<Frozen> {
-        let frozen = self.frozen.take().filter(|_| action.freezes_screen() || action.holds_screen());
+        // Left for the capture they were made for, which may come next (queued while the app starts).
+        if !action.freezes_screen() && !action.holds_screen() {
+            return None;
+        }
+        let frozen = self.frozen.take();
         if frozen.is_some() {
             self.frozen_for = Some(receiver);
         }
@@ -818,6 +822,19 @@ mod tests {
         rt.pump();
         assert_eq!(*freezer.log.lock().unwrap(), vec!["freeze", "thaw"]);
         assert!(rt.frozen.is_none());
+    }
+
+    #[test]
+    fn an_action_without_screens_leaves_the_frozen_ones_to_its_capture() {
+        let (rt, _, _, _) = runtime(false, Config::default());
+        let freezer = FakeFreezer::default();
+        let mut rt = rt.with_freezer(Box::new(freezer.clone()));
+        rt.frozen = Some(Frozen { adapter: 1, screens: Vec::new() });
+        assert!(rt.take_frozen(ActionId::OpenSettings, FrozenFor::Link).is_none());
+        assert!(rt.frozen.is_some(), "the screens stay for the zone capture queued behind");
+        assert!(rt.take_frozen(ActionId::CaptureRegion, FrozenFor::Link).is_some());
+        assert_eq!(rt.frozen_for, Some(FrozenFor::Link));
+        assert!(freezer.log.lock().unwrap().is_empty());
     }
 
     #[test]
