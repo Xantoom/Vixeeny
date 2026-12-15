@@ -510,3 +510,49 @@ fn a_command_that_fails_after_stepping_aside_leaves_the_editor_open() {
     assert_eq!(commands, [Command::Copy, Command::Close]);
     assert!(hidden.get());
 }
+
+/// Closes the cutter from a `tick` once another thread says so and wakes it (a save that ended), notes when, then asks
+/// to sleep until a message comes.
+struct ClosingHost {
+    told: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    closed_at: Option<Instant>,
+}
+
+impl vixeeny_overlay::cutter::CutterHost for ClosingHost {
+    fn event(&mut self, _: &vixeeny_overlay::cutter::Cutter, _: vixeeny_overlay::cutter::CutterEvent) {}
+
+    fn tick(&mut self, cutter: &vixeeny_overlay::cutter::Cutter) -> Option<Duration> {
+        if self.told.load(std::sync::atomic::Ordering::SeqCst) && self.closed_at.is_none() {
+            cutter.close();
+            self.closed_at = Some(Instant::now());
+        }
+        None
+    }
+}
+
+#[test]
+fn the_cutter_closes_when_its_host_closes_it_on_a_tick() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Not joined: a cutter that never closes stays in its thread, and the test fails instead of waiting for it.
+    std::thread::spawn(move || {
+        let frames = vixeeny_overlay::cutter::Frames { times: vec![0.0, 0.5], keys: vec![0], rate: 2.0, aspect: 1.0 };
+        let geometry = vixeeny_platform::PhysicalRect { x: -32000, y: -32000, width: 800, height: 600 };
+        let cutter = vixeeny_overlay::cutter::Cutter::new(geometry, 96, Look::default(), frames, Default::default())
+            .expect("cutter");
+        let told = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (waker, written) = (cutter.waker(), std::sync::Arc::clone(&told));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            written.store(true, std::sync::atomic::Ordering::SeqCst);
+            waker.wake();
+        });
+        let mut host = ClosingHost { told, closed_at: None };
+        let ran = cutter.run(&mut host);
+        let _ = tx.send((ran.is_ok(), host.closed_at.map(|at| at.elapsed())));
+    });
+    let (ran, since_close) = rx.recv_timeout(Duration::from_secs(10)).expect("the cutter closed");
+    assert!(ran);
+    // At once, not at the next message Windows happens to send the window (some 50 ms later here, or never).
+    let since_close = since_close.expect("closed by the host");
+    assert!(since_close < Duration::from_millis(25), "{since_close:?}");
+}

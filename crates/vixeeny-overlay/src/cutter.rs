@@ -2356,6 +2356,10 @@ impl Cutter {
                 break;
             }
             let wait = host.tick(self);
+            // Closed by the turn itself (a save that ended): no message may come to end the wait.
+            if inner.closed.get() {
+                break;
+            }
             if !inner.events.borrow().is_empty() {
                 continue;
             }
