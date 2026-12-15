@@ -457,6 +457,8 @@ Merci d’envoyer le contenu des dossiers « logs » et « crashes » à Xantoom
     SetReplayMultiGame => "When several games are open", "Quand plusieurs jeux sont ouverts";
     OptMultiGameKeepFirst => "Stay on the first game", "Rester sur le premier jeu";
     OptMultiGameFollowFocus => "Follow the focused game", "Suivre le jeu actif";
+    ToastSettingsTooNew => "A newer version of Vixeeny wrote these settings: update Vixeeny to change them.",
+        "Une version plus récente de Vixeeny a écrit ces réglages : mettez Vixeeny à jour pour les modifier.";
 }
 
 impl Lang {

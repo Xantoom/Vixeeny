@@ -1358,13 +1358,28 @@ impl Config {
     }
 
     /// Writes the config whole or not at all ([`crate::paths::write_atomic`]).
+    ///
+    /// A file a newer version wrote is left as it is ([`ConfigError::TooNew`]): this one would put its defaults in
+    /// place of every setting it cannot read.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let io = |source| ConfigError::Io { path: path.display().to_string(), source };
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(found) = newer_schema(&text)
+        {
+            return Err(ConfigError::TooNew { found, supported: SCHEMA_VERSION });
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io)?;
         }
         crate::paths::write_atomic(path, self.to_toml()?.as_bytes()).map_err(io)
     }
+}
+
+/// The schema of a settings file `text`, when it is newer than this build's.
+fn newer_schema(text: &str) -> Option<u32> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let found = u32::try_from(table.get("schema_version")?.as_integer()?).ok()?;
+    (found > SCHEMA_VERSION).then_some(found)
 }
 
 /// Puts into `kept` (at `path`) every value of `source` that reads, one by one; a table that does not is gone through
@@ -1557,6 +1572,22 @@ mod tests {
             let _ = Config::load(&path);
             assert_eq!(std::fs::read_to_string(&backup).unwrap(), text);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_from_a_newer_version_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("vx-config-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let newer = format!("schema_version = {}\n[general]\nsomething_new = true\n", SCHEMA_VERSION + 1);
+        std::fs::write(&path, &newer).unwrap();
+        assert!(matches!(Config::default().save(&path), Err(ConfigError::TooNew { .. })));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        // A damaged file is written over (`load` kept it aside).
+        std::fs::write(&path, "not toml [").unwrap();
+        Config::default().save(&path).unwrap();
+        assert!(Config::load(&path).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

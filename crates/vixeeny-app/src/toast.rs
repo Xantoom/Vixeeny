@@ -228,6 +228,9 @@ impl Toast {
 
 /// The advice for the failures the user can fix: a full disk, a folder without write access.
 pub fn hint(error: &anyhow::Error) -> Option<Key> {
+    if error.chain().any(|e| matches!(e.downcast_ref(), Some(vixeeny_common::config::ConfigError::TooNew { .. }))) {
+        return Some(Key::ToastSettingsTooNew);
+    }
     error.chain().filter_map(|e| e.downcast_ref::<std::io::Error>()).find_map(|e| match (e.raw_os_error(), e.kind()) {
         // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ENOSPC.
         (Some(112 | 39 | 28), _) | (_, std::io::ErrorKind::StorageFull) => Some(Key::ToastDiskFull),
