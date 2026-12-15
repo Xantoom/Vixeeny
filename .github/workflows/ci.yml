@@ -71,15 +71,12 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           native: true
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: nextest
-      # Run all test binaries in parallel; doc tests are skipped (crates have none). Examples are checked by clippy.
-      - run: cargo nextest run --workspace --tests --features vixeeny-app/native-codecs
+      # No documentation tests: the crates have none, and their pass costs a rustdoc run each. Examples are checked by clippy.
+      - run: cargo test --workspace --tests --features vixeeny-app/native-codecs
       # The same build: nothing is compiled again.
       - name: Exhaustive encoder tests
         if: needs.changes.outputs.encoders != 'false'
-        run: cargo nextest run --workspace --tests --features vixeeny-app/native-codecs --run-ignored ignored-only
+        run: cargo test --workspace --tests --features vixeeny-app/native-codecs -- --ignored
   caches:
     needs: [lint, test]
     if: always() && github.ref == 'refs/heads/1.0'
