@@ -86,6 +86,8 @@ pub struct Editor {
     pub doc: Document,
     pub tool: Tool,
     pub settings: ToolSettings,
+    /// Where annotations are drawn and moved, in image pixels: the whole image, or the part that holds the picture.
+    pub area: Rect,
     history: History,
     selection: Option<AnnotationId>,
     drag: Option<Drag>,
@@ -98,6 +100,7 @@ impl Editor {
             doc: Document::new(width, height),
             tool: Tool::Rect,
             settings: ToolSettings::default(),
+            area: Rect::new(0.0, 0.0, width as f32, height as f32),
             history: History::default(),
             selection: None,
             drag: None,
@@ -142,7 +145,8 @@ impl Editor {
     }
 
     fn clamp_to_image(&self, p: Point) -> Point {
-        Point::new(p.x.clamp(0.0, self.doc.size.0 as f32), p.y.clamp(0.0, self.doc.size.1 as f32))
+        let a = &self.area;
+        Point::new(p.x.clamp(a.x, a.right()), p.y.clamp(a.y, a.bottom()))
     }
 
     pub fn pointer_down(&mut self, p: Point, mods: Modifiers, base: Option<&RgbaImage>) -> Outcome {
@@ -183,7 +187,8 @@ impl Editor {
                     points.push(clamp);
                 }
             }
-            Some(Drag::Move { start, delta, .. }) => *delta = (p.x - start.x, p.y - start.y),
+            // The point it is held by stays on the image, or nothing could take it again.
+            Some(Drag::Move { start, delta, .. }) => *delta = (clamp.x - start.x, clamp.y - start.y),
             None => {}
         }
     }
@@ -310,11 +315,15 @@ impl Editor {
         }
     }
 
-    /// Moves the selection by whole pixels (arrow keys).
+    /// Moves the selection by whole pixels (arrow keys), as long as some of it stays on the image.
     pub fn nudge(&mut self, dx: f32, dy: f32) {
         let Some(id) = self.selection else { return };
         if let Some(old) = self.doc.get(id).cloned() {
             let new = old.translated(dx, dy);
+            let on_image = |a: &Annotation| a.bounds().intersect(&self.area).is_some();
+            if on_image(&old) && !on_image(&new) {
+                return;
+            }
             self.history.nudge(&mut self.doc, id, old, new);
         }
     }
@@ -385,6 +394,22 @@ mod tests {
 
     fn p(x: f32, y: f32) -> Point {
         Point::new(x, y)
+    }
+
+    #[test]
+    fn an_annotation_never_leaves_the_image() {
+        let mut ed = Editor::new(400, 300);
+        ed.area = Rect::new(100.0, 100.0, 200.0, 100.0);
+        ed.settings.filled = true;
+        ed.tool = Tool::Rect;
+        drag(&mut ed, p(120.0, 120.0), p(140.0, 140.0), NO);
+        ed.tool = Tool::Select;
+        drag(&mut ed, p(130.0, 130.0), p(390.0, 10.0), NO);
+        assert!(ed.doc.hit_test(p(300.0, 100.0)).is_some(), "held where the pointer left the image");
+        for _ in 0..200 {
+            ed.nudge(10.0, 0.0);
+        }
+        assert!(ed.doc.items[0].annotation.bounds().intersect(&ed.area).is_some());
     }
 
     fn drag(ed: &mut Editor, from: Point, to: Point, mods: Modifiers) {

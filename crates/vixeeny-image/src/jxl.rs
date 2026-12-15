@@ -315,11 +315,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
             if rgb_f32.len() != pixels * 3 {
                 return Err(ImageError::Decode("jxl: truncated HDR frame".into()));
             }
-            Ok(crate::Decoded {
-                width: info.xsize,
-                height: info.ysize,
-                bgra: crate::hdr::pq_to_sdr(info.xsize, info.ysize, rgb_f32.as_chunks::<3>().0),
-            })
+            let signal = rgb_f32.as_chunks::<3>().0;
+            let bgra = crate::hdr::pq_to_sdr(pixels, |i| signal[i]);
+            Ok(crate::Decoded { width: info.xsize, height: info.ysize, bgra })
         } else {
             if rgba8.len() != pixels * 4 {
                 return Err(ImageError::Decode("jxl: truncated SDR frame".into()));

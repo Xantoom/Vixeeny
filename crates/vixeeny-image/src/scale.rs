@@ -9,7 +9,7 @@ use crate::Bgra;
 
 /// The size of a `width` × `height` picture at `percent` %, never below one pixel.
 pub fn scaled_size(width: u32, height: u32, percent: u8) -> (u32, u32) {
-    let side = |n: u32| ((u64::from(n) * u64::from(percent) + 50) / 100).clamp(1, u64::from(n)) as u32;
+    let side = |n: u32| ((u64::from(n) * u64::from(percent) + 50) / 100).clamp(1, u64::from(n.max(1))) as u32;
     (side(width), side(height))
 }
 

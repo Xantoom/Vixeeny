@@ -159,3 +159,63 @@ fn native_formats_read() {
     let jpeg = encode(ImageFormat::Jpeg, &img, &Settings::default()).unwrap();
     assert_eq!(decode(&jpeg).unwrap().width, w);
 }
+
+#[test]
+fn an_avif_is_turned_and_coloured_as_it_says() {
+    let (w, h) = (96u32, 64u32);
+    let src = gradient(w, h);
+    let avif = encode(ImageFormat::Avif, &Bgra::new(w, h, w as usize * 4, &src), &Settings::default()).unwrap();
+    let plain = decode(&avif).unwrap();
+    // Quarter turns counter-clockwise: the top right corner comes to the top left.
+    let turned = decode(&crate::avif::with_property(&avif, b"irot", &[1])).unwrap();
+    assert_eq!((turned.width, turned.height), (h, w));
+    assert_eq!(px(&turned, 0, 0), px(&plain, w - 1, 0));
+    assert_eq!(px(&turned, 5, 7), px(&plain, w - 8, 5));
+    let mirrored = decode(&crate::avif::with_property(&avif, b"imir", &[1])).unwrap();
+    assert_eq!(px(&mirrored, 0, 3), px(&plain, w - 1, 3));
+    // The same numbers, said to be Display P3.
+    let p3 = [b"prof".as_slice(), &moxcms::ColorProfile::new_display_p3().encode().unwrap()].concat();
+    let wide = decode(&crate::avif::with_property(&avif, b"colr", &p3)).unwrap();
+    assert_ne!(wide.bgra, plain.bgra);
+}
+
+#[test]
+fn avif_is_known_by_any_of_its_brands() {
+    let ftyp = |brands: &[u8]| [&(brands.len() as u32 + 8).to_be_bytes(), b"ftyp".as_slice(), brands].concat();
+    assert_eq!(SourceFormat::sniff(&ftyp(b"mif1\0\0\0\0mif1avif")), Some(SourceFormat::Avif));
+    assert_eq!(SourceFormat::sniff(&ftyp(b"heic\0\0\0\0mif1heic")), None);
+    assert_eq!(SourceFormat::sniff(b"\0\0\0\x04ftyp"), None);
+}
+
+#[test]
+fn a_gif_shows_its_first_picture() {
+    let mut gif = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut gif, 2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+    for indices in [&[0u8, 1], &[1, 1]] {
+        encoder.write_frame(&gif::Frame::from_indexed_pixels(2, 1, indices.to_vec(), None)).unwrap();
+    }
+    drop(encoder);
+    let d = decode(&gif).unwrap();
+    assert_eq!(d.bgra, [0, 0, 255, 255, 255, 0, 0, 255]);
+}
+
+/// An HDR PNG with alpha is tone-mapped as one without, then laid on white, and turned as its EXIF says.
+#[test]
+fn an_hdr_png_with_alpha_is_tone_mapped() {
+    let png = |color, data: &[u8]| {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 2, 1);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(data).unwrap();
+        w.finish().unwrap();
+        with_chunk(&out, b"cICP", &[9, 16, 0, 1])
+    };
+    let opaque = decode(&png(png::ColorType::Rgb, &[120, 90, 60, 100, 100, 100])).unwrap();
+    let alpha = png(png::ColorType::Rgba, &[120, 90, 60, 255, 100, 100, 100, 0]);
+    let d = decode(&alpha).unwrap();
+    assert_eq!((px(&d, 0, 0), px(&d, 1, 0)), (px(&opaque, 0, 0), [255; 4]));
+    let turned = decode(&with_chunk(&alpha, b"eXIf", &exif(3))).unwrap();
+    assert_eq!(px(&turned, 1, 0), px(&opaque, 0, 0));
+}

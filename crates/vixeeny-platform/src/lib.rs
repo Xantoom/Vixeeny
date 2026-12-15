@@ -133,6 +133,8 @@ pub fn monitor_at(monitors: &[MonitorInfo], x: i32, y: i32) -> Option<&MonitorIn
 pub fn monitor_for_rect<'a>(monitors: &'a [MonitorInfo], rect: &PhysicalRect) -> Option<&'a MonitorInfo> {
     monitors
         .iter()
+        // Of equals, `max_by_key` gives the last.
+        .rev()
         .max_by_key(|m| m.rect.intersection(rect).map_or(0, |r| r.area()))
         .filter(|m| m.rect.intersection(rect).is_some())
         .or_else(|| monitors.first())
@@ -180,5 +182,7 @@ mod tests {
         let m = layout();
         let straddling = PhysicalRect::new(3600, 100, 600, 300); // 240 px left, 360 px right
         assert_eq!(monitor_for_rect(&m, &straddling).unwrap().id, MonitorId(2));
+        let halves = PhysicalRect::new(3540, 100, 600, 300);
+        assert_eq!(monitor_for_rect(&m, &halves).unwrap().id, MonitorId(1));
     }
 }

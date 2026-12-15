@@ -205,6 +205,7 @@ impl Session {
     /// picture and never leaves it.
     pub fn within(mut self, area: Rect) -> Self {
         self.selection.limit_to(area);
+        self.editor.area = area;
         self.selection.select_all();
         self
     }

@@ -17,8 +17,8 @@ const BLOCK_FRAMES: u64 = 960;
 const LATENCY_NS: i64 = 150_000_000;
 /// 10 ms.
 const RESYNC_FRAMES: i64 = 480;
-/// A chunk dated further ahead of what was emitted than this is a wrong date, not sound to wait for: kept, it would
-/// fill the queue with as much silence (10 s).
+/// A chunk dated further than this ahead of what was emitted and of the chunk before it is a wrong date, not sound to
+/// wait for: kept, it would fill the queue with as much silence (10 s).
 const AHEAD_FRAMES: i64 = 480_000;
 
 /// A run of mixed, gapless samples: the next ones of the track.
@@ -122,7 +122,8 @@ impl Mixer {
             Some(e) if (at - e as i64).abs() <= RESYNC_FRAMES => e as i64,
             _ => at,
         };
-        if start - next as i64 > AHEAD_FRAMES {
+        // The sound that piled up while the recording was held up follows on from chunk to chunk.
+        if start - next.max(s.expected.unwrap_or(0)) as i64 > AHEAD_FRAMES {
             return;
         }
         s.expected = Some((start + frames as i64).max(0) as u64);
@@ -281,6 +282,17 @@ mod tests {
         m.push(0, &chunk(20 * MS, 960, |_| 0.25));
         let all = collect(&m.finish(40 * MS));
         assert_eq!((all[0], all[960 * CHANNELS]), (0.5, 0.25));
+    }
+
+    #[test]
+    fn the_sound_of_a_recording_held_up_for_long_is_kept() {
+        let mut m = Mixer::new(&[1.0], 0);
+        for i in 0..15 {
+            m.push(0, &chunk(i * S, 48_000, |_| 0.5));
+        }
+        let all = collect(&m.finish(15 * S));
+        assert_eq!(all.len(), 15 * 48_000 * CHANNELS);
+        assert!(all.iter().all(|v| *v == 0.5));
     }
 
     #[test]

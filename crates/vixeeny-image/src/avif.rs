@@ -9,13 +9,25 @@ use std::sync::{Arc, Mutex};
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::util::color::{Primaries, Range, Space, TransferCharacteristic};
 use ffmpeg_next::{Packet, Rational, codec, decoder, encoder, ffi, format, frame, media};
+use image::metadata::Orientation;
 use vixeeny_common::config::AVIF_MAX_SPEED;
 
+use crate::decode::upright;
 use crate::hdr::Light;
 use crate::{AvifSettings, Bgra, Chroma, Hdr, ImageError};
 
 fn err(what: &str) -> impl FnOnce(ffmpeg_next::Error) -> ImageError + '_ {
     move |e| ImageError::Avif(format!("{what}: {e}"))
+}
+
+/// A frame with its pixels: FFmpeg-next makes one without them when there is no memory left.
+pub(crate) fn allocated(pixel: Pixel, width: u32, height: u32) -> Result<frame::Video, ImageError> {
+    let frame = frame::Video::new(pixel, width, height);
+    // SAFETY: a live frame; only its pointer is read.
+    if unsafe { (*frame.as_ptr()).data[0] }.is_null() {
+        return Err(ImageError::Avif(format!("no memory for {width}×{height}")));
+    }
+    Ok(frame)
 }
 
 /// Whether `receive_packet` gave a packet: `false` once the encoder wants more input or is drained, an error when it
@@ -86,7 +98,7 @@ pub(crate) fn encode(image: &Bgra<'_>, settings: &AvifSettings) -> Result<Vec<u8
         (10, true) => Pixel::YUV444P10LE,
         (other, _) => return Err(ImageError::Avif(format!("unsupported depth {other}"))),
     };
-    let mut source = frame::Video::new(Pixel::BGRA, image.width, image.height);
+    let mut source = allocated(Pixel::BGRA, image.width, image.height)?;
     let stride = source.stride(0);
     let row = image.width as usize * 4;
     let rows = source.data_mut(0).chunks_mut(stride).take(image.height as usize).enumerate();
@@ -95,7 +107,7 @@ pub(crate) fn encode(image: &Bgra<'_>, settings: &AvifSettings) -> Result<Vec<u8
     }
     source.set_color_space(Space::RGB);
     source.set_color_range(Range::JPEG);
-    let mut yuv = frame::Video::new(pixel, image.width, image.height);
+    let mut yuv = allocated(pixel, image.width, image.height)?;
     yuv.set_color_space(Space::BT470BG);
     yuv.set_color_range(Range::JPEG);
     scale(&source, &mut yuv)?;
@@ -110,7 +122,7 @@ pub(crate) fn encode_hdr(image: &Hdr<'_>, settings: &AvifSettings) -> Result<Vec
 
     ffmpeg_next::init().map_err(err("init"))?;
     let (w, h) = (image.width as usize, image.height as usize);
-    let mut yuv = frame::Video::new(Pixel::YUV420P10LE, image.width, image.height);
+    let mut yuv = allocated(Pixel::YUV420P10LE, image.width, image.height)?;
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let y_stride = yuv.stride(0);
     let u_stride = yuv.stride(1);
@@ -271,41 +283,6 @@ fn u16_at(data: &[u8], at: usize) -> Option<u16> {
 /// so viewers tone map from the picture's light and screen rather than 10 000 nits; `None` when the file is not laid
 /// out as that muxer lays it.
 fn with_light(avif: &[u8], light: &Light) -> Option<Vec<u8>> {
-    let top = boxes(avif, 0..avif.len())?;
-    let meta = find(&top, b"meta")?;
-    // A full box: version and flags first.
-    let in_meta = boxes(avif, meta.body + 4..meta.end)?;
-    let iloc = find(&in_meta, b"iloc")?;
-    let iprp = find(&in_meta, b"iprp")?;
-    let primary = match find(&in_meta, b"pitm") {
-        Some(pitm) => u16_at(avif, pitm.body + 4)?,
-        None => 1,
-    };
-    let in_iprp = boxes(avif, iprp.body..iprp.end)?;
-    let ipco = find(&in_iprp, b"ipco")?;
-    let ipma = find(&in_iprp, b"ipma")?;
-    let first = boxes(avif, ipco.body..ipco.end)?.len() + 1;
-
-    // Associations as single bytes: version 0, flags without bit 0.
-    if avif.get(ipma.body..ipma.body + 4)? != [0, 0, 0, 0] || first + 1 > 0x7f {
-        return None;
-    }
-    let entries = u32::from_be_bytes(avif.get(ipma.body + 4..ipma.body + 8)?.try_into().ok()?);
-    let mut at = ipma.body + 8;
-    let mut count_at = None;
-    for _ in 0..entries {
-        let (item, count) = (u16_at(avif, at)?, *avif.get(at + 2)?);
-        if item == primary {
-            count_at = Some(at + 2);
-        }
-        at += 3 + usize::from(count);
-    }
-    let count_at = count_at?;
-    let associated = count_at + 1 + usize::from(avif[count_at]);
-    if avif[count_at] > 0xff - 2 || at != ipma.end {
-        return None;
-    }
-
     let mut properties = Vec::with_capacity(44);
     properties.extend_from_slice(&12u32.to_be_bytes());
     properties.extend_from_slice(b"clli");
@@ -323,13 +300,53 @@ fn with_light(avif: &[u8], light: &Light) -> Option<Vec<u8>> {
     for nits in [f64::from(light.peak), Light::BLACK_NITS] {
         properties.extend_from_slice(&((nits * 10_000.0).round() as u32).to_be_bytes());
     }
-    let associations = [first as u8, first as u8 + 1];
+    with_properties(avif, &properties, 2)
+}
+
+/// The AVIF FFmpeg wrote with `count` more `properties` (whole boxes) on its picture.
+fn with_properties(avif: &[u8], properties: &[u8], count: u8) -> Option<Vec<u8>> {
+    let top = boxes(avif, 0..avif.len())?;
+    let meta = find(&top, b"meta")?;
+    // A full box: version and flags first.
+    let in_meta = boxes(avif, meta.body + 4..meta.end)?;
+    let iloc = find(&in_meta, b"iloc")?;
+    let iprp = find(&in_meta, b"iprp")?;
+    let primary = match find(&in_meta, b"pitm") {
+        Some(pitm) => u16_at(avif, pitm.body + 4)?,
+        None => 1,
+    };
+    let in_iprp = boxes(avif, iprp.body..iprp.end)?;
+    let ipco = find(&in_iprp, b"ipco")?;
+    let ipma = find(&in_iprp, b"ipma")?;
+    let first = boxes(avif, ipco.body..ipco.end)?.len() + 1;
+
+    // Associations as single bytes: version 0, flags without bit 0.
+    if avif.get(ipma.body..ipma.body + 4)? != [0, 0, 0, 0] || first + usize::from(count) > 0x80 {
+        return None;
+    }
+    let entries = u32::from_be_bytes(avif.get(ipma.body + 4..ipma.body + 8)?.try_into().ok()?);
+    let mut at = ipma.body + 8;
+    let mut count_at = None;
+    for _ in 0..entries {
+        let (item, count) = (u16_at(avif, at)?, *avif.get(at + 2)?);
+        if item == primary {
+            count_at = Some(at + 2);
+        }
+        at += 3 + usize::from(count);
+    }
+    let count_at = count_at?;
+    let associated = count_at + 1 + usize::from(avif[count_at]);
+    if avif[count_at] > 0xff - count || at != ipma.end {
+        return None;
+    }
+
+    let associations: Vec<u8> = (first as u8..).take(usize::from(count)).collect();
 
     // Where the bytes go, in the order of the file; a byte of the original moves by all that is put at or before it.
-    let mut inserts = [(ipco.end, properties.as_slice()), (associated, associations.as_slice())];
+    let mut inserts = [(ipco.end, properties), (associated, associations.as_slice())];
     inserts.sort_by_key(|i| i.0);
     let moved = |p: usize| p + inserts.iter().filter(|i| i.0 <= p).map(|i| i.1.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(avif.len() + 46);
+    let mut out = Vec::with_capacity(avif.len() + properties.len() + associations.len());
     let mut from = 0;
     for (at, bytes) in inserts {
         out.extend_from_slice(&avif[from..at]);
@@ -349,7 +366,7 @@ fn with_light(avif: &[u8], light: &Light) -> Option<Vec<u8>> {
     grow(&mut out, moved(iprp.start), added)?;
     grow(&mut out, moved(ipco.start), properties.len())?;
     grow(&mut out, moved(ipma.start), associations.len())?;
-    out[moved(count_at)] += 2;
+    out[moved(count_at)] += count;
 
     // The pictures' places in the file: version 0, 32-bit offsets and lengths, no base offset.
     if avif.get(iloc.body..iloc.body + 6)? != [0, 0, 0, 0, 0x44, 0] {
@@ -382,6 +399,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
         ((*p).width, (*p).height)
     };
     crate::decode::check_size(u64::try_from(w).unwrap_or(0), u64::try_from(h).unwrap_or(0))?;
+    let icc = side_data(&stream, ffi::AVPacketSideDataType::AV_PKT_DATA_ICC_PROFILE);
+    let orientation = side_data(&stream, ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX)
+        .map_or(Orientation::NoTransforms, |matrix| orientation(&matrix));
     let ctx = codec::Context::from_parameters(stream.parameters()).map_err(err("decoder"))?;
     // dav1d, never the AV1 decoder of FFmpeg itself, which needs the graphics card.
     let dav1d = decoder::find_by_name("libdav1d").ok_or_else(|| ImageError::Avif("no dav1d in this FFmpeg".into()))?;
@@ -406,9 +426,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
     }
     crate::decode::check_size(u64::from(width), u64::from(height))?;
     if picture.color_transfer_characteristic() == TransferCharacteristic::SMPTE2084 {
-        return decode_hdr(&picture);
+        return Ok(upright(decode_hdr(&picture)?, orientation));
     }
-    let mut rgba = frame::Video::new(Pixel::RGBA, width, height);
+    let mut rgba = allocated(Pixel::RGBA, width, height)?;
     rgba.set_color_space(Space::RGB);
     rgba.set_color_range(Range::JPEG);
     scale(&picture, &mut rgba)?;
@@ -418,29 +438,59 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<crate::Decoded, ImageError> {
     for line in rgba.data(0).chunks(stride).take(height as usize) {
         out.extend_from_slice(&line[..row]);
     }
-    Ok(crate::decode::finish(width, height, out, None))
+    // Phones name Display P3 by its number, without a profile.
+    let icc = icc.or_else(|| {
+        (picture.color_primaries() == Primaries::SMPTE432)
+            .then(|| moxcms::ColorProfile::new_display_p3().encode().ok())
+            .flatten()
+    });
+    Ok(upright(crate::decode::finish(width, height, out, icc.as_deref()), orientation))
+}
+
+/// What the file says of the picture of `stream` beside its pixels.
+fn side_data(stream: &format::stream::Stream<'_>, kind: ffi::AVPacketSideDataType) -> Option<Vec<u8>> {
+    // SAFETY: the parameters of a live stream; FFmpeg gives the size of the data it points to, copied here.
+    unsafe {
+        let p = stream.parameters().as_ptr();
+        let data = ffi::av_packet_side_data_get((*p).coded_side_data, (*p).nb_coded_side_data, kind);
+        if data.is_null() || (*data).data.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts((*data).data, (*data).size).to_vec())
+    }
+}
+
+/// How FFmpeg's display matrix (3 × 3 native 32-bit numbers, a pixel as a row before it) turns the picture: AVIF only
+/// has quarter turns and mirrors.
+fn orientation(matrix: &[u8]) -> Orientation {
+    let sign = |i: usize| matrix.as_chunks::<4>().0.get(i).map_or(0, |v| i32::from_ne_bytes(*v).signum());
+    match (sign(0), sign(1), sign(3), sign(4)) {
+        (-1, 0, 0, 1) => Orientation::FlipHorizontal,
+        (1, 0, 0, -1) => Orientation::FlipVertical,
+        (-1, 0, 0, -1) => Orientation::Rotate180,
+        (0, 1, -1, 0) => Orientation::Rotate90,
+        (0, -1, 1, 0) => Orientation::Rotate270,
+        (0, 1, 1, 0) => Orientation::Rotate90FlipH,
+        (0, -1, -1, 0) => Orientation::Rotate270FlipH,
+        _ => Orientation::NoTransforms,
+    }
 }
 
 /// An HDR (PQ) picture, tone-mapped directly to SDR BGRA.
 fn decode_hdr(picture: &frame::Video) -> Result<crate::Decoded, ImageError> {
     let (width, height) = (picture.width(), picture.height());
-    let mut rgb = frame::Video::new(Pixel::RGB48LE, width, height);
+    let mut rgb = allocated(Pixel::RGB48LE, width, height)?;
     rgb.set_color_space(Space::RGB);
     rgb.set_color_range(Range::JPEG);
     scale(picture, &mut rgb)?;
     let stride = rgb.stride(0);
-    let row = width as usize * 6;
-    let signal: Vec<[f32; 3]> = rgb
-        .data(0)
-        .chunks(stride)
-        .take(height as usize)
-        .flat_map(|line| line[..row].as_chunks::<6>().0)
-        .map(|px| {
-            let c = |i: usize| f32::from(u16::from_le_bytes([px[i], px[i + 1]])) / 65535.0;
-            [c(0), c(2), c(4)]
-        })
-        .collect();
-    Ok(crate::Decoded { width, height, bgra: crate::hdr::pq_to_sdr(width, height, &signal) })
+    let (data, columns) = (rgb.data(0), width as usize);
+    let bgra = crate::hdr::pq_to_sdr(columns * height as usize, |i| {
+        let at = i / columns * stride + i % columns * 6;
+        let c = |i: usize| f32::from(u16::from_le_bytes([data[at + i], data[at + i + 1]])) / 65535.0;
+        [c(0), c(2), c(4)]
+    });
+    Ok(crate::Decoded { width, height, bgra })
 }
 
 /// `src` into `dst` (allocated), with the matrix and range each frame declares. Only those change: `dst` takes the
@@ -502,4 +552,11 @@ pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageError
     let d = decode(bytes)?;
     let rgb = d.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
     Ok((d.width, d.height, rgb))
+}
+
+/// Test helper: `avif` with the property `kind` holding `body`.
+#[cfg(test)]
+pub(crate) fn with_property(avif: &[u8], kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let size = (body.len() as u32 + 8).to_be_bytes();
+    with_properties(avif, &[&size, kind.as_slice(), body].concat(), 1).expect("laid out as FFmpeg does")
 }

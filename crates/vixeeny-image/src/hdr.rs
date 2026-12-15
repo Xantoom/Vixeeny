@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use vixeeny_common::colour;
 
 use crate::ImageError;
-use crate::tonemap::{ToneMapParams, tonemap_frame};
+use crate::tonemap::{ToneMapParams, tonemap_frame, tonemap_pixels};
 
 /// Borrowed scRGB pixels (linear BT.709, `1.0` = 80 nits), 4 floats per pixel, tightly packed. Alpha is ignored.
 #[derive(Debug, Clone, Copy)]
@@ -104,16 +104,9 @@ impl Light {
     pub const BLACK_NITS: f64 = 0.0001;
 }
 
-/// PQ BT.2020 RGB (16 bits, any bit layout `signal` reads as 0…1) → opaque sRGB BGRA, tone-mapped as a capture with SDR
+/// `count` pixels of PQ BT.2020 RGB, each read by `signal` as 0…1 → opaque sRGB BGRA, tone-mapped as a capture with SDR
 /// white at the BT.2408 reference (203 nits) on a 1000-nit screen. For the thumbnails of HDR files.
-pub(crate) fn pq_to_sdr(width: u32, height: u32, signal: &[[f32; 3]]) -> Vec<u8> {
-    let scrgb: Vec<f32> = signal
-        .par_iter()
-        .flat_map_iter(|px| {
-            let [r, g, b] = colour::pq_to_scrgb(*px);
-            [r, g, b, 1.0]
-        })
-        .collect();
-    debug_assert_eq!(scrgb.len(), width as usize * height as usize * 4);
-    tonemap_frame(&scrgb, &ToneMapParams { sdr_white_nits: 203.0, peak_nits: 1000.0 })
+pub(crate) fn pq_to_sdr(count: usize, signal: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<u8> {
+    let params = ToneMapParams { sdr_white_nits: 203.0, peak_nits: 1000.0 };
+    tonemap_pixels(count, |i| colour::pq_to_scrgb(signal(i)), &params)
 }

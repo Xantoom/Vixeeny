@@ -78,6 +78,8 @@ pub struct Selection {
     /// Window rectangles, topmost first, in image pixels.
     windows: Vec<Rect>,
     press: Option<Point>,
+    /// The zone before a press off the image: a plain click there leaves it.
+    before: Option<Rect>,
     pub hover_window: Option<Rect>,
     /// Where the zone was just drawn (the pointer still rests on its corner): there the zone moves rather than resizes,
     /// until the pointer goes away.
@@ -88,7 +90,17 @@ pub struct Selection {
 
 impl Selection {
     pub fn new(bounds: Rect, windows: Vec<Rect>) -> Self {
-        Self { bounds, rect: None, mode: Mode::Idle, windows, press: None, hover_window: None, fresh: None, scale: 1.0 }
+        Self {
+            bounds,
+            rect: None,
+            mode: Mode::Idle,
+            windows,
+            press: None,
+            before: None,
+            hover_window: None,
+            fresh: None,
+            scale: 1.0,
+        }
     }
 
     pub fn set_scale(&mut self, scale: f32) {
@@ -176,6 +188,7 @@ impl Selection {
         self.press = Some(p);
         let fresh = self.rests_on_fresh_zone(p);
         self.fresh = None;
+        self.before = self.rect.filter(|_| outside);
         self.mode = if outside {
             self.rect = None;
             Mode::Drawing { start: p }
@@ -219,7 +232,7 @@ impl Selection {
         if matches!(self.mode, Mode::Drawing { .. }) {
             self.rect = if was_click {
                 // A plain click takes the whole window under the cursor.
-                self.window_at(p)
+                self.before.or_else(|| self.window_at(p))
             } else {
                 self.rect.filter(|r| r.w >= MIN_SIDE && r.h >= MIN_SIDE)
             };
@@ -250,6 +263,7 @@ impl Selection {
     /// Takes the whole frozen image as the zone (Ctrl+A style shortcut).
     pub fn select_all(&mut self) {
         self.rect = Some(self.bounds);
+        self.fresh = None;
     }
 
     /// Keeps every zone within `area` from now on.
@@ -426,6 +440,27 @@ mod tests {
         let mut s = sel();
         s.pointer_move(p(800.0, 500.0));
         assert_eq!(s.hover_window, Some(Rect::new(0.0, 0.0, 1000.0, 600.0)));
+    }
+
+    #[test]
+    fn a_click_beside_the_picture_keeps_the_zone() {
+        let mut s = Selection::new(Rect::new(100.0, 100.0, 200.0, 100.0), vec![]);
+        s.select_all();
+        let all = s.rect();
+        s.pointer_down(p(20.0, 20.0));
+        s.pointer_up(p(20.0, 20.0));
+        assert_eq!(s.rect(), all);
+        draw(&mut s, p(20.0, 20.0), p(150.0, 150.0));
+        assert_eq!(s.rect(), Some(Rect::new(100.0, 100.0, 50.0, 50.0)));
+    }
+
+    #[test]
+    fn the_whole_image_is_resized_from_where_a_zone_was_drawn() {
+        let mut s = sel();
+        draw(&mut s, p(500.0, 300.0), p(1000.0, 600.0));
+        s.select_all();
+        draw(&mut s, p(1000.0, 600.0), p(800.0, 500.0));
+        assert_eq!(s.rect(), Some(Rect::new(0.0, 0.0, 800.0, 500.0)));
     }
 
     #[test]

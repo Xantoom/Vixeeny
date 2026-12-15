@@ -140,6 +140,9 @@ struct Shared {
     buffers: BufferPool,
     /// CPU frames read but not queued: the consumer was behind.
     dropped: AtomicU64,
+    /// How many sessions were opened (each retarget opens one), and the newest that gave a frame.
+    sessions: AtomicU64,
+    delivering: AtomicU64,
 }
 
 // SAFETY: a D3D11 device is free-threaded; the immediate context and the staging texture are only used under their
@@ -439,6 +442,8 @@ impl VideoStream {
             held: held.clone(),
             buffers: buffers.clone(),
             dropped: AtomicU64::new(0),
+            sessions: AtomicU64::new(0),
+            delivering: AtomicU64::new(0),
         });
         let (tx, rx) = sync_channel(BACKLOG);
         let settings = Settings { cursor, secondary_windows, min_interval };
@@ -535,6 +540,7 @@ fn frame_handler(
 ) -> TypedEventHandler<Direct3D11CaptureFramePool, IInspectable> {
     // The size of this session's pool: each session has its own, the one before a retarget keeps running a moment.
     let last_size = Mutex::new(size);
+    let session = shared.sessions.fetch_add(1, Ordering::Relaxed);
     TypedEventHandler::new(move |pool: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
         let Some(pool) = pool.as_ref() else {
             return Ok(());
@@ -547,7 +553,14 @@ fn frame_handler(
         let Some(frame) = newest else { return Ok(()) };
         let content = frame.get().map(Direct3D11CaptureFrame::ContentSize).transpose()?.unwrap_or_default();
         // A window that was resized needs a pool of the new size, made once this frame (of the old size) is handed over
-        // and closed.
+        // and closed. Nothing to show (a minimised window): the picture before stays.
+        if content.Width <= 0 || content.Height <= 0 {
+            return Ok(());
+        }
+        // A last frame of the session before, once this one's came.
+        if shared.delivering.fetch_max(session, Ordering::AcqRel) > session {
+            return Ok(());
+        }
         let resized = last_size.lock().is_ok_and(|last| needs_recreate(*last, content));
         let delivered = deliver(&shared, &tx, frame, content);
         if resized

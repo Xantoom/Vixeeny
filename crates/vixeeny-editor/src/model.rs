@@ -2,6 +2,7 @@
 //! Annotations and the document that holds them.
 
 use crate::geometry::{Point, Rect, distance_to_segment};
+use crate::render::arrow_shape;
 use crate::text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,6 +123,19 @@ fn polyline_distance(p: Point, points: &[Point]) -> f32 {
     }
 }
 
+/// How far `p` is from a filled triangle, 0 inside.
+fn triangle_distance(p: Point, corners: [Point; 3]) -> f32 {
+    let side = |i: usize| {
+        let (a, b) = (corners[i], corners[(i + 1) % 3]);
+        (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+    };
+    let sides = [side(0), side(1), side(2)];
+    if sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0) {
+        return 0.0;
+    }
+    (0..3).map(|i| distance_to_segment(p, corners[i], corners[(i + 1) % 3])).fold(f32::INFINITY, f32::min)
+}
+
 fn rect_outline_distance(p: Point, r: &Rect) -> f32 {
     let corners = [
         Point::new(r.x, r.y),
@@ -160,8 +174,11 @@ impl Annotation {
         match self {
             Self::Pen { points, style } => polyline_distance(p, points) <= style.width / 2.0 + HIT_TOLERANCE,
             Self::Highlight { points, width, .. } => polyline_distance(p, points) <= width / 2.0 + HIT_TOLERANCE,
-            Self::Line { from, to, style } | Self::Arrow { from, to, style } => {
+            Self::Line { from, to, style } => distance_to_segment(p, *from, *to) <= style.width / 2.0 + HIT_TOLERANCE,
+            Self::Arrow { from, to, style } => {
                 distance_to_segment(p, *from, *to) <= style.width / 2.0 + HIT_TOLERANCE
+                    || arrow_shape(*from, *to, style.width)
+                        .is_some_and(|a| triangle_distance(p, a.head) <= HIT_TOLERANCE)
             }
             Self::Rect { rect, style, filled } => {
                 if *filled {
@@ -284,6 +301,17 @@ mod tests {
         assert!(a.hit(Point::new(50.0, 5.0)));
         assert!(!a.hit(Point::new(50.0, 20.0)));
         assert_eq!(a.bounds(), Rect::new(-2.0, -2.0, 104.0, 4.0));
+    }
+
+    #[test]
+    fn the_head_of_an_arrow_is_part_of_it() {
+        for width in [4.0, 10.0] {
+            let (from, to) = (Point::new(0.0, 0.0), Point::new(200.0, 0.0));
+            let a = Annotation::Arrow { from, to, style: style(width) };
+            let head = arrow_shape(from, to, width).unwrap().head;
+            assert!(a.hit(head[1]) && a.hit(head[2]), "the wings");
+            assert!(!a.hit(Point::new(100.0, head[1].y)), "beside the shaft");
+        }
     }
 
     #[test]

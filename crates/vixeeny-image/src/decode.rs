@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Reading the images Vixeeny writes (for the notification thumbnails): PNG, JPEG, WebP, AVIF and JPEG XL. The result
-//! is opaque sRGB BGRA, upright: the embedded colour profile and the orientation (EXIF, or `irot`/`imir` for AVIF) are
-//! applied, transparency is flattened on white (the encoders ignore alpha).
+//! Reading the images Vixeeny writes (for the notification thumbnails): PNG, JPEG, WebP, AVIF, JPEG XL and GIF (the
+//! first picture of an animation). The result is opaque sRGB BGRA, upright: the embedded colour profile and the
+//! orientation (EXIF, or `irot`/`imir` for AVIF) are applied, transparency is flattened on white (the encoders ignore
+//! alpha).
 
 use std::io::Cursor;
 
@@ -18,6 +19,7 @@ pub enum SourceFormat {
     WebP,
     Avif,
     Jxl,
+    Gif,
 }
 
 impl SourceFormat {
@@ -30,14 +32,27 @@ impl SourceFormat {
             Some(Self::Jpeg)
         } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             Some(Self::WebP)
-        } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis") {
+        } else if is_avif(bytes) {
             Some(Self::Avif)
         } else if starts(&[0xff, 0x0a]) || starts(b"\0\0\0\x0cJXL \r\n\x87\n") {
             Some(Self::Jxl)
+        } else if starts(b"GIF87a") || starts(b"GIF89a") {
+            Some(Self::Gif)
         } else {
             None
         }
     }
+}
+
+/// Whether the `ftyp` box names an AVIF brand: the main one, or among those it is compatible with (a file can call
+/// itself `mif1` first).
+fn is_avif(bytes: &[u8]) -> bool {
+    let Some((head, _)) = bytes.split_first_chunk::<8>() else { return false };
+    let [a, b, c, d, kind @ ..] = *head;
+    let end = (u32::from_be_bytes([a, b, c, d]) as usize).min(bytes.len());
+    // The second word is a version.
+    let mut brands = bytes.get(8..end).unwrap_or_default().as_chunks::<4>().0.iter().enumerate();
+    &kind == b"ftyp" && brands.any(|(i, brand)| i != 1 && matches!(brand, b"avif" | b"avis"))
 }
 
 /// An upright, opaque sRGB picture.
@@ -53,8 +68,9 @@ fn bad(e: impl std::fmt::Display) -> ImageError {
     ImageError::Decode(e.to_string())
 }
 
-/// The largest picture read, in pixels: what `image` allows by default (512 MiB of RGBA), for every format. A file
-/// announcing more is refused before anything is allocated for it.
+/// The largest picture read, in pixels: what `image` allows by default (512 MiB of RGBA), for every format; an HDR one
+/// takes up to four times as much while it is converted. A file announcing more is refused before anything is allocated
+/// for it.
 const MAX_PIXELS: u64 = (512 << 20) / 4;
 
 /// Refuses a picture of `width` × `height` larger than [`MAX_PIXELS`].
@@ -101,40 +117,57 @@ fn decode_png_pq(bytes: &[u8]) -> Result<Option<Decoded>, ImageError> {
     if !pq {
         return Ok(None);
     }
-    let (out_color, out_depth) = reader.output_color_type();
-    if !matches!(
-        (out_color, out_depth),
-        (png::ColorType::Rgb | png::ColorType::Grayscale, png::BitDepth::Eight | png::BitDepth::Sixteen)
-    ) {
-        return Ok(None);
-    }
+    let orientation = reader
+        .info()
+        .exif_metadata
+        .as_deref()
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms);
     check_size(u64::from(reader.info().width), u64::from(reader.info().height))?;
     let mut buf = vec![0; reader.output_buffer_size().ok_or_else(|| bad("image too large"))?];
     let info = reader.next_frame(&mut buf).map_err(bad)?;
     let (width, height) = (info.width, info.height);
     let samples = &buf[..info.buffer_size()];
-    let signal: Vec<[f32; 3]> = match (info.color_type, info.bit_depth) {
-        (png::ColorType::Rgb, png::BitDepth::Sixteen) => samples
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .map(|p| {
-                let c = |i: usize| f32::from(u16::from_be_bytes([p[i], p[i + 1]])) / 65535.0;
-                [c(0), c(2), c(4)]
-            })
-            .collect(),
-        (png::ColorType::Rgb, png::BitDepth::Eight) => {
-            samples.as_chunks::<3>().0.iter().map(|p| p.map(|c| f32::from(c) / 255.0)).collect()
+    let channels = info.color_type.samples();
+    let sixteen = info.bit_depth == png::BitDepth::Sixteen;
+    let sample = |i: usize, channel: usize| {
+        let at = i * channels + channel;
+        if sixteen {
+            f32::from(u16::from_be_bytes([samples[at * 2], samples[at * 2 + 1]])) / 65535.0
+        } else {
+            f32::from(samples[at]) / 255.0
         }
-        (png::ColorType::Grayscale, png::BitDepth::Sixteen) => {
-            samples.as_chunks::<2>().0.iter().map(|p| [f32::from(u16::from_be_bytes(*p)) / 65535.0; 3]).collect()
-        }
-        (png::ColorType::Grayscale, png::BitDepth::Eight) => {
-            samples.iter().map(|&c| [f32::from(c) / 255.0; 3]).collect()
-        }
-        _ => return Ok(None),
     };
-    Ok(Some(Decoded { width, height, bgra: crate::hdr::pq_to_sdr(width, height, &signal) }))
+    let count = width as usize * height as usize;
+    let mut bgra = crate::hdr::pq_to_sdr(count, |i| {
+        if channels < 3 { [sample(i, 0); 3] } else { [sample(i, 0), sample(i, 1), sample(i, 2)] }
+    });
+    // Grey or RGB, with alpha.
+    if channels.is_multiple_of(2) {
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let alpha = sample(i, channels - 1);
+            for c in &mut px[..3] {
+                *c = (f32::from(*c) * alpha + 255.0 * (1.0 - alpha) + 0.5) as u8;
+            }
+        }
+    }
+    Ok(Some(upright(Decoded { width, height, bgra }, orientation)))
+}
+
+/// `picture` turned as its file says.
+pub(crate) fn upright(picture: Decoded, orientation: Orientation) -> Decoded {
+    if orientation == Orientation::NoTransforms {
+        return picture;
+    }
+    let Decoded { width, height, bgra } = picture;
+    // The order of the channels does not matter to a rotation.
+    let Some(pixels) = image::RgbaImage::from_raw(width, height, bgra) else {
+        return Decoded { width: 0, height: 0, bgra: Vec::new() };
+    };
+    let mut turned = DynamicImage::ImageRgba8(pixels);
+    turned.apply_orientation(orientation);
+    let turned = turned.into_rgba8();
+    Decoded { width: turned.width(), height: turned.height(), bgra: turned.into_raw() }
 }
 
 fn decode_jxl(bytes: &[u8]) -> Result<Decoded, ImageError> {

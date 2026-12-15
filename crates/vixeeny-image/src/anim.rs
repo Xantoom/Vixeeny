@@ -204,7 +204,7 @@ impl Animation {
                     out[..row].copy_from_slice(&bgra[y * row..(y + 1) * row]);
                 }
                 // A new frame each time: the encoder may keep the one before.
-                let mut yuv = frame::Video::new(Pixel::YUV420P, w, h);
+                let mut yuv = crate::avif::allocated(Pixel::YUV420P, w, h)?;
                 yuv.set_color_space(Space::BT470BG);
                 yuv.set_color_range(Range::JPEG);
                 scaler.run(source, &mut yuv)?;
@@ -384,7 +384,7 @@ fn avif_encoder(width: u32, height: u32, settings: &Settings, dest: &Path) -> Re
     stream.set_time_base(time_base);
     octx.write_header().map_err(avif_err("header"))?;
     let time_base = octx.stream(0).map_or(time_base, |s| s.time_base());
-    let mut source = frame::Video::new(Pixel::BGRA, width, height);
+    let mut source = crate::avif::allocated(Pixel::BGRA, width, height)?;
     source.set_color_space(Space::RGB);
     source.set_color_range(Range::JPEG);
     Ok(Inner::Avif { octx, encoder, time_base, source, scaler: crate::avif::Scaler::new()? })

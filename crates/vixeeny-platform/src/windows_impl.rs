@@ -703,10 +703,10 @@ pub fn window_document_rect(window: WindowId) -> Option<PhysicalRect> {
 }
 
 /// Calls `changed` with the window concerned, on a thread of its own, each time a window comes to the foreground and
-/// each time the window in the foreground goes full screen or leaves it (a game that takes the screen after its splash
-/// window), for as long as the program runs. Nothing is polled: Windows tells. The window comes from Windows' own
-/// report: asking for the foreground later may find another (the taskbar, a moment). `false` when Windows refused the
-/// hook.
+/// each time the window in the foreground goes full screen (a game that takes the screen after its splash window; not
+/// when it leaves it), for as long as the program runs. Nothing is polled: Windows tells. The window comes from
+/// Windows' own report: asking for the foreground later may find another (the taskbar, a moment). `false` when Windows
+/// refused the hook.
 pub fn on_foreground_change(changed: impl Fn(WindowId) + Send + 'static) -> bool {
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1530,7 +1530,7 @@ fn sdr_white_nits(paths: &[DISPLAYCONFIG_PATH_INFO], gdi_name: &[u16; 32]) -> Op
                 },
                 ..Default::default()
             };
-            if DisplayConfigGetDeviceInfo(&raw mut white.header) == 0 {
+            if DisplayConfigGetDeviceInfo(&raw mut white.header) == 0 && white.SDRWhiteLevel != 0 {
                 // 1000 means 80 nits.
                 return Some(white.SDRWhiteLevel as f32 / 1000.0 * 80.0);
             }
@@ -1647,7 +1647,7 @@ pub fn attach_console() {
     // intentionally kept for the life of the process.
     unsafe {
         // Output redirected to a file or a pipe (`> report.txt`) stays there.
-        let missing = |which: STD_HANDLE| GetStdHandle(which).is_ok_and(|h| h.is_invalid());
+        let missing = |which: STD_HANDLE| !GetStdHandle(which).is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
         let (out_missing, err_missing) = (missing(STD_OUTPUT_HANDLE), missing(STD_ERROR_HANDLE));
         if !out_missing && !err_missing {
             return;

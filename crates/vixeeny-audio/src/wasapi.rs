@@ -41,7 +41,7 @@ use windows::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{GUID, Interface, PCWSTR, PWSTR, Ref, implement};
+use windows::core::{GUID, Interface, Owned, PCWSTR, PWSTR, Ref, implement};
 
 use crate::{
     AudioChunk, AudioError, AudioSink, AudioSource, CHANNELS, SAMPLE_RATE, SourceEvent, SourceKind, track_channels,
@@ -322,18 +322,13 @@ struct Stream {
     /// Channels of the samples this stream delivers.
     channels: usize,
     /// For an application: its process, signalled when it ends.
-    process: Option<HANDLE>,
+    process: Option<Owned<HANDLE>>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // SAFETY: the client was started by `open`; the handles are ours.
-        unsafe {
-            let _ = self.client.Stop();
-            if let Some(process) = self.process {
-                let _ = CloseHandle(process);
-            }
-        }
+        // SAFETY: the client was started by `open`.
+        let _ = unsafe { self.client.Stop() };
     }
 }
 
@@ -408,6 +403,16 @@ fn open_device(endpoint: &Endpoint, max_channels: usize) -> Result<Stream, Audio
 }
 
 fn open_process_loopback(pid: u32) -> Result<Stream, AudioError> {
+    // Held from here on, so that an application that closes while its sound opens is seen closing. One Windows does not
+    // let watch (run as administrator) is recorded all the same.
+    // SAFETY: a plain call; `Owned` closes the handle.
+    let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map(|h| Owned::new(h)) } {
+        Ok(process) => Some(process),
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => {
+            return Err(AudioError::Unavailable(format!("process {pid} closed")));
+        }
+        Err(_) => None,
+    };
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -456,8 +461,7 @@ fn open_process_loopback(pid: u32) -> Result<Stream, AudioError> {
             .map_err(os("IAudioClient"))?
     };
     let mut stream = finish_open(client, Read::Loopback, None, Follow::Fixed, CHANNELS)?;
-    // SAFETY: a plain call; the handle is closed with the stream.
-    stream.process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok();
+    stream.process = process;
     Ok(stream)
 }
 
@@ -685,7 +689,7 @@ enum Ended {
 
 fn capture_loop(stream: &Stream, kind: &SourceKind, sink: &mut dyn AudioSink, stop: &Event, changed: &Event) -> Ended {
     let mut handles = vec![stream.event.0, stop.0, changed.0];
-    handles.extend(stream.process);
+    handles.extend(stream.process.as_deref());
     // Where the next packet starts, for one the driver could not date.
     let mut next_ns: Option<i64> = None;
     loop {
@@ -940,6 +944,8 @@ mod tests {
         let _com = ComGuard::new();
         let stream = open_process_loopback(std::process::id()).expect("process loopback");
         drop(stream);
+        // No process has this number: they are multiples of four.
+        assert!(matches!(open_process_loopback(u32::MAX - 2), Err(AudioError::Unavailable(_))));
         // SAFETY: plain calls on this process's heap.
         assert!(unsafe { HeapValidate(GetProcessHeap().expect("heap"), HEAP_FLAGS(0), None) }.as_bool());
     }

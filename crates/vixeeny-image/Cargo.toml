@@ -11,7 +11,7 @@ repository.workspace = true
 ffmpeg-next.workspace = true
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 gif = "0.14.2"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 imagequant = "4.4.1"
 libwebp-sys = "0.14.4"
 # The version `image` uses: one copy in the program.

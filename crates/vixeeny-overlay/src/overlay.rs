@@ -1555,7 +1555,9 @@ impl Overlay {
         look: Look,
         on_command: impl Fn(Command, &Session) -> bool + 'static,
     ) -> Result<Self, OverlayError> {
-        session.set_ui_scale(ui_scale);
+        // The toolbar, lying or upright, fits the smallest screen.
+        let room = screens.iter().map(|s| s.size.0.max(s.size.1) as f32 / layout::BAR_W).fold(f32::INFINITY, f32::min);
+        session.set_ui_scale(ui_scale.min(room));
         let u = session.ui_scale();
         let gfx = Gfx::shared()?;
         let theme = Theme::new(look);

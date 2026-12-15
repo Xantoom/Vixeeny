@@ -58,21 +58,33 @@ fn map(rgb: [f32; 3], scale: f32, headroom: f32) -> [f32; 3] {
 /// rolled off up to the frame's brightest pixel (see [`headroom`]). Spread over every core: a 4K frame takes 200 ms on
 /// one.
 pub fn tonemap_frame(rgba: &[f32], params: &ToneMapParams) -> Vec<u8> {
+    let pixels = rgba.as_chunks::<4>().0;
+    tonemap_pixels(pixels.len(), |i| [pixels[i][0], pixels[i][1], pixels[i][2]], params)
+}
+
+/// [`tonemap_frame`] for `count` scRGB pixels that `pixel` gives one by one: a file's are converted as they are read,
+/// without a copy of the picture in floats. Each is asked for twice.
+pub(crate) fn tonemap_pixels(
+    count: usize,
+    pixel: impl Fn(usize) -> [f32; 3] + Sync,
+    params: &ToneMapParams,
+) -> Vec<u8> {
     use rayon::prelude::*;
 
+    const BLOCK: usize = 4096;
     let scale = 80.0 / params.sdr_white_nits;
-    let brightest = rgba
-        .par_chunks(4 * 4096)
-        .map(|chunk| {
-            chunk.as_chunks::<4>().0.iter().map(|px| brightness([px[0], px[1], px[2]], scale)).fold(0.0_f32, f32::max)
+    let brightest = (0..count.div_ceil(BLOCK))
+        .into_par_iter()
+        .map(|b| {
+            let end = ((b + 1) * BLOCK).min(count);
+            (b * BLOCK..end).map(|i| brightness(pixel(i), scale)).fold(0.0_f32, f32::max)
         })
         .reduce(|| 0.0, f32::max);
     let headroom = headroom(brightest, params.peak_nits / params.sdr_white_nits);
-    let mut out = vec![0; rgba.len()];
-    out.par_chunks_mut(4 * 4096).zip(rgba.par_chunks(4 * 4096)).for_each(|(out, rgba)| {
-        let pixels = out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0);
-        for (o, px) in pixels {
-            let [r, g, b] = map([px[0], px[1], px[2]], scale, headroom);
+    let mut out = vec![0; count * 4];
+    out.par_chunks_mut(4 * BLOCK).enumerate().for_each(|(b, out)| {
+        for (i, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let [r, g, b] = map(pixel(b * BLOCK + i), scale, headroom);
             let q = |v: f32| (v * 255.0 + 0.5) as u8;
             *o = [q(b), q(g), q(r), 255];
         }
