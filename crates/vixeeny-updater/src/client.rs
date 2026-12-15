@@ -555,7 +555,35 @@ pub fn ready() -> Option<String> {
     let state = State::load(&state::file()?);
     let version = state.ready?;
     let staged = install_dir().ok()?.join(STAGED);
-    (is_newer(CURRENT, &version) && staged.join(DAEMON).exists()).then_some(version)
+    (is_newer(CURRENT, &version) && complete(&staged)).then_some(version)
+}
+
+/// Whether `staged` holds every file of its version: the daemon, and each one its list names (an unpacking cut short
+/// leaves some out).
+fn complete(staged: &Path) -> bool {
+    staged.join(DAEMON).is_file() && swap::listed(staged).iter().all(|file| staged.join(file).is_file())
+}
+
+/// Unpacks `archive`, of `version`, into `staged`, and marks it ready in `state` (saved to `state_file`) once it is
+/// whole. The version ready before is forgotten first: from then on `staged` holds a mix of both, and an unpacking that
+/// fails would leave it ready to install.
+fn stage(
+    archive: impl Read + Seek,
+    staged: &Path,
+    state: &mut State,
+    state_file: &Path,
+    version: &str,
+) -> anyhow::Result<()> {
+    if state.ready.take().is_some() {
+        state.save(state_file)?;
+    }
+    let _ = std::fs::remove_dir_all(staged);
+    swap::extract(archive, staged)?;
+    anyhow::ensure!(complete(staged), "the archive does not have the expected layout");
+    state.ready = Some(version.to_owned());
+    state.clear_error();
+    state.save(state_file)?;
+    Ok(())
 }
 
 /// Downloads the available version, checks its signature and unpacks it next to the programs. `progress(done, total)`
@@ -595,16 +623,10 @@ pub fn download(progress: &mut dyn FnMut(u64, u64)) -> anyhow::Result<String> {
     }
     // The files ready to install are replaced only while no install reads them.
     let _installing = lock(&install_dir()?).context("an update is being installed")?;
-    let staged = install_dir()?.join(STAGED);
-    let _ = std::fs::remove_dir_all(&staged);
     held.seek(SeekFrom::Start(0))?;
-    swap::extract(std::io::BufReader::new(&held), &staged)?;
+    stage(std::io::BufReader::new(&held), &install_dir()?.join(STAGED), &mut state, &path, &release.version)?;
     drop(held);
-    anyhow::ensure!(staged.join(DAEMON).exists(), "the archive does not have the expected layout");
     let _ = std::fs::remove_dir_all(&folder);
-    state.ready = Some(release.version.clone());
-    state.clear_error();
-    state.save(&path)?;
     log(&format!("{} is ready", release.version));
     Ok(release.version)
 }
@@ -993,6 +1015,40 @@ mod tests {
         assert!(already_installed(&with("0.0.1")));
         assert!(!already_installed(&with("999.0.0")));
         assert!(!already_installed(&State::default()));
+    }
+
+    /// An archive of `files` (name, content).
+    fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+        for (name, content) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn a_version_unpacked_in_part_is_never_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staged, file) = (dir.path().join(STAGED), dir.path().join("update.json"));
+        let whole =
+            archive(&[("files.txt", "Vixeeny.exe\nvixeeny-app.exe\n"), (DAEMON, "1"), ("vixeeny-app.exe", "1")]);
+        let mut state = State::default();
+        stage(std::io::Cursor::new(whole), &staged, &mut state, &file, "9.0.0").unwrap();
+        assert_eq!(State::load(&file).ready.as_deref(), Some("9.0.0"));
+        // The next version fails halfway: its daemon is there, not the rest.
+        let mut cut = archive(&[("files.txt", "Vixeeny.exe\nvixeeny-app.exe\n"), (DAEMON, "2")]);
+        cut.truncate(cut.len() / 2);
+        assert!(stage(std::io::Cursor::new(cut), &staged, &mut state, &file, "9.1.0").is_err());
+        assert_eq!(State::load(&file).ready, None, "a mix of two versions would be installed");
+        // Whole but for a file its list names.
+        let short = archive(&[("files.txt", "Vixeeny.exe\nvixeeny-app.exe\n"), (DAEMON, "2")]);
+        assert!(stage(std::io::Cursor::new(short), &staged, &mut state, &file, "9.1.0").is_err());
+        assert!(!complete(&staged));
+        assert_eq!(State::load(&file).ready, None);
     }
 
     #[test]
