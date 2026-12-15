@@ -1882,7 +1882,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vixeeny-app"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "anyhow",
  "gif",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-audio"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "thiserror",
  "tracing",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-capture"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "rayon",
  "thiserror",
@@ -1930,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-common"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "directories",
  "interprocess",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-daemon"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "anyhow",
  "global-hotkey",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-editor"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "fontdue",
  "insta",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-encode"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "ffmpeg-next",
  "rayon",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-image"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "bindgen",
  "ffmpeg-next",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-overlay"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "png",
  "thiserror",
@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-platform"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "thiserror",
  "vixeeny-common",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-settings"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "vixeeny-common",
  "vixeeny-encode",
@@ -2047,14 +2047,14 @@ dependencies = [
 
 [[package]]
 name = "vixeeny-stitch"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "vixeeny-updater"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "anyhow",
  "minisign-verify",
@@ -2393,7 +2393,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "1.0.0-RC.9"
+version = "1.0.0-RC.10"
 dependencies = [
  "anyhow",
  "rayon",
