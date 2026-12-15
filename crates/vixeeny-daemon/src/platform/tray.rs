@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The notification-area icon and its menu.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -26,13 +28,13 @@ impl Tray {
         let settings_id: MenuId = settings.id().clone();
         let quit_id: MenuId = quit.id().clone();
         let menu_tx = tx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             if event.id == settings_id {
                 menu_tx.send(Event::Action(ActionId::OpenSettings));
             } else if event.id == quit_id {
                 menu_tx.send(Event::TrayQuit);
             }
-        }));
+        })));
         let click_tx = tx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
