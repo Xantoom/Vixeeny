@@ -41,13 +41,42 @@ fn a_window_gone_or_among_others_is_captured_as_seen() {
     assert!(super::captured_as_seen(crate::WindowId(shell.0 as usize as u64)));
 }
 
-/// A window that is gone does not show; the one in front does.
+/// A window shows until it is minimised or gone.
 #[test]
 fn a_window_shows_while_it_is_there() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_SHOWMINNOACTIVE, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
+    };
     assert!(!super::window_shown(crate::WindowId(0x7fff_fff0)));
-    if let Ok(Some(front)) = super::foreground_window() {
-        assert!(super::window_shown(front.id), "{}", front.title);
+    // A window of the test's own: the one in front can be anything, a hidden or a tool window too.
+    // SAFETY: a window of a system class, off the screens and never activated, destroyed below.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            windows::core::w!("STATIC"),
+            None,
+            WS_POPUP | WS_VISIBLE,
+            -32000,
+            -32000,
+            10,
+            10,
+            None,
+            None,
+            None,
+            None,
+        )
     }
+    .expect("a window");
+    let id = crate::WindowId(hwnd.0 as usize as u64);
+    let shown = super::window_shown(id);
+    // SAFETY: the window made above, on this thread.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+    let minimised = super::window_shown(id);
+    // SAFETY: the window made above, on this thread.
+    let _ = unsafe { DestroyWindow(hwnd) };
+    assert!(shown);
+    assert!(!minimised, "minimised");
+    assert!(!super::window_shown(id), "gone");
 }
 
 #[test]
