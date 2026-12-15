@@ -100,7 +100,7 @@ fn record_gpu_with(
     let pipeline = match GpuPipeline::new(
         device,
         context,
-        Source { size: (W, H), hdr: None },
+        Source { size: (W, H), texture: (W, H), hdr: None },
         (W, H),
         Fps::whole(30),
         false,
@@ -271,7 +271,7 @@ fn record_hdr(
     let pipeline = match GpuPipeline::new(
         device,
         context,
-        Source { size: (W, H), hdr: Some(LEVELS) },
+        Source { size: (W, H), texture: (W, H), hdr: Some(LEVELS) },
         (W, H),
         Fps::whole(30),
         keep_hdr,
@@ -344,4 +344,52 @@ fn nvenc_records_hdr_from_the_shaders() {
     for (a, b) in kept.iter().zip(downloaded) {
         assert!((a - b).abs() <= 2, "NVENC {kept:?}, x265 {downloaded:?}");
     }
+}
+
+/// A zone of the screen: the captured texture is the whole monitor, the zone a part of it, orange in a blue screen.
+#[test]
+fn a_zone_of_the_screen_is_recorded_on_the_gpu() {
+    let (device, context) = d3d::create_device(None).unwrap();
+    let (sw, sh) = (W * 2, H * 2);
+    let (left, top) = (W / 2, H / 2);
+    let mut pixels = Vec::with_capacity((sw * sh * 4) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let inside = (left..left + W).contains(&x) && (top..top + H).contains(&y);
+            pixels.extend_from_slice(if inside { &COLOUR } else { &[220, 60, 20, 255] });
+        }
+    }
+    let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+    let screen =
+        vixeeny_platform::d3d::texture(&device, (sw, sh), DXGI_FORMAT_B8G8R8A8_UNORM, bind, 0, Some((&pixels, sw * 4)))
+            .unwrap();
+    let pipeline = match GpuPipeline::new(
+        &device,
+        &context,
+        Source { size: (W, H), texture: (sw, sh), hdr: None },
+        (W, H),
+        Fps::whole(30),
+        false,
+        false,
+        Chroma::C420,
+        Feed::Download,
+    ) {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            vixeeny_common::skip_test(format!("no GPU video processor ({e})"));
+            return;
+        }
+    };
+    let registry = Registry::builtin().unwrap();
+    let mut cfg = crate::common::config(&registry, "libx264", PresetName::Performance);
+    cfg.gpu = Some(Arc::clone(&pipeline));
+    let dir = scratch("gpu-zone");
+    let rec = Recorder::start(cfg, namer(&dir, "mkv")).unwrap();
+    let rect = Rect { left: left as i32, top: top as i32, right: (left + W) as i32, bottom: (top + H) as i32 };
+    for i in 0..10 {
+        let frame = pipeline.convert(&screen, rect).expect("a part of a larger texture is converted");
+        assert!(rec.push_hw(i * 1_000 * MS / 30, frame));
+    }
+    let summary = rec.stop(10 * 1_000 * MS / 30).unwrap();
+    assert_colour(centre(&summary.files[0]), "a zone via the GPU");
 }

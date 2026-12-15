@@ -649,8 +649,7 @@ fn vendor_of(encoder: &Encoder) -> Option<u32> {
 fn try_gpu(
     encoder: &Encoder,
     config: &RecordConfig,
-    source: (u32, u32),
-    source_hdr: Option<vixeeny_encode::card_hdr::Levels>,
+    source: GpuSource,
     made: Option<JoinHandle<MadeDevice>>,
     gpu_at: Option<(u32, usize)>,
 ) -> Option<GpuParts> {
@@ -670,7 +669,7 @@ fn try_gpu(
             GpuPipeline::new(
                 &device,
                 &context,
-                GpuSource { size: source, hdr: source_hdr },
+                source,
                 config.output_size,
                 config.fps,
                 config.hdr,
@@ -885,7 +884,13 @@ fn plan(
     let levels = monitor
         .hdr
         .map(|h| vixeeny_encode::card_hdr::Levels { sdr_white_nits: h.sdr_white_nits, peak_nits: h.peak_nits });
-    let gpu = if allow_gpu { try_gpu(&record.encoder, &record, source, levels, made, gpu_at) } else { None };
+    // The captured textures: the whole monitor for a zone, cut from it.
+    let texture = if zone.is_some() { (monitor.rect.width, monitor.rect.height) } else { source };
+    let gpu = if allow_gpu {
+        try_gpu(&record.encoder, &record, GpuSource { size: source, texture, hdr: levels }, made, gpu_at)
+    } else {
+        None
+    };
     let capture_hdr = if gpu.is_some() { levels.is_some() } else { hdr };
     {
         record.gpu = gpu.as_ref().map(|g| Arc::clone(&g.pipeline));

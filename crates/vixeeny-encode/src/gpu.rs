@@ -191,7 +191,10 @@ mod windows_impl {
     /// What the capture delivers.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct Source {
+        /// The part recorded (a zone of the screen, or all of it).
         pub size: (u32, u32),
+        /// The captured textures, which the part is cut from: the whole monitor for a zone.
+        pub texture: (u32, u32),
         /// scRGB half floats (an HDR monitor of these levels) instead of BGRA8.
         pub hdr: Option<Levels>,
     }
@@ -224,11 +227,12 @@ mod windows_impl {
             if chroma != Chroma::C420 && feed != Feed::Download {
                 return Err(cfg_err("frame pool", "4:2:2 and 4:4:4 are downloaded only"));
             }
-            let processor = || {
+            // Told the size of what it reads: the captured texture, or the part the HDR shaders already cut from it.
+            let processor = |input| {
                 VideoConverter::new(
                     device,
                     context,
-                    source.size,
+                    input,
                     out,
                     (fps.num, fps.den),
                     Conversion { hdr_source: false, hdr_output: false },
@@ -240,8 +244,8 @@ mod windows_impl {
                 CardHdr::new(device, context, levels, rate).map_err(gpu_err("HDR shaders"))
             };
             let stage = match source.hdr {
-                None => Stage::Processor(processor()?),
-                Some(levels) if !hdr_output => Stage::ToneMapped(shaders(levels)?, processor()?),
+                None => Stage::Processor(processor(source.texture)?),
+                Some(levels) if !hdr_output => Stage::ToneMapped(shaders(levels)?, processor(source.size)?),
                 Some(_) if chroma != Chroma::C420 || !ten_bit => {
                     return Err(cfg_err("HDR shaders", "4:2:0 10-bit only"));
                 }
@@ -339,10 +343,11 @@ mod windows_impl {
             let pipeline =
                 Self { frames, device: hw_device, feed, qsv, imp: Parts { stage, context: context.clone(), out } };
 
-            // Self-test: one blank source texture through the whole conversion.
+            // Self-test: one blank captured texture through the whole conversion, its part as a recording cuts it.
             let format = if source.hdr.is_some() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
             let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
-            let blank = vixeeny_platform::d3d::texture(device, source.size, format, bind, 0, None)
+            let texture = (source.texture.0.max(source.size.0), source.texture.1.max(source.size.1));
+            let blank = vixeeny_platform::d3d::texture(device, texture, format, bind, 0, None)
                 .map_err(gpu_err("test texture"))?;
             let rect = RECT { left: 0, top: 0, right: source.size.0 as i32, bottom: source.size.1 as i32 };
             let test = pipeline.convert(&blank, rect)?;
