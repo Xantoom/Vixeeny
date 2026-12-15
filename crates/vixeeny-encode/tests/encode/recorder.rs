@@ -839,6 +839,32 @@ fn a_replay_save_holds_the_requested_duration_without_writing_while_buffering() 
 }
 
 #[test]
+fn a_parked_replay_is_prepended_when_the_same_game_reopens() {
+    // Session 1: 3 s before the game closed/crashed, parked to disk.
+    let (rec1, dir1) = replay_session(OutputContainer::Mkv, true, 10, 3);
+    let parked = dir1.join("parked.mkv");
+    rec1.save_replay(parked.clone()).unwrap().wait().unwrap();
+    rec1.stop(3_000 * MS).unwrap();
+
+    // Session 2: 2 s after the same game reopened; saving with `parked` prepends session 1 -> ~5 s combined!
+    let (rec2, dir2) = replay_session(OutputContainer::Mkv, true, 10, 2);
+    let take2 = rec2.take_replay().unwrap().recv().unwrap().unwrap();
+    let combined = dir2.join("combined.mkv");
+    let total_secs = take2.write_with_prefix(&combined, Some(&parked), 10.0).unwrap();
+    rec2.stop(2_000 * MS).unwrap();
+
+    assert!(total_secs >= 3.8, "combined duration should include pre-close footage, got {total_secs:.2}s");
+    let video = demux(&combined);
+    assert!(video.pts_ms[0] <= 100, "starts near zero, got {} ms", video.pts_ms[0]);
+    let span = video.pts_ms.last().unwrap() - video.pts_ms[0];
+    assert!(span >= 3_500, "demuxed video span should cover both sessions, got {span} ms");
+    assert!(video.pts_ms.windows(2).all(|w| w[1] >= w[0]), "PTS must stay monotonic across splice");
+    let audio = demux_audio(&combined);
+    assert_eq!(audio.streams.len(), 1);
+    assert!(audio.streams[0].2 >= 3_500, "demuxed audio span should cover both sessions: {:?}", audio.streams);
+}
+
+#[test]
 fn two_saves_in_a_row_make_two_valid_files_and_a_short_buffer_gives_what_it_has() {
     let (rec, dir) = replay_session(OutputContainer::Mkv, false, 30, 4);
     let a = rec.save_replay(dir.join("a.mkv")).unwrap();

@@ -268,14 +268,45 @@ impl ReplayTake {
 
     /// Writes the copy to `path` (its folder is made).
     pub fn write(&self, path: &std::path::Path) -> Result<(), RecordError> {
+        self.write_with_prefix(path, None, f64::INFINITY).map(|_| ())
+    }
+
+    /// Writes the copy to `path`, prepending the tail of `prefix` (a replay parked on disk when the same game closed or
+    /// crashed) when streams match and this snapshot is shorter than `max_seconds`. Returns total media seconds
+    /// written.
+    pub fn write_with_prefix(
+        &self,
+        path: &std::path::Path,
+        prefix: Option<&std::path::Path>,
+        max_seconds: f64,
+    ) -> Result<f64, RecordError> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| RecordError::Io(e.to_string()))?;
         }
         let octx = format::output_as(path, self.layout.container.muxer())?;
         let mut out = open_output(&self.layout, octx, false)?;
-        write_snapshot(&mut out, &self.snapshot, self.layout.enc_tb)?;
+        let new_secs = self.seconds();
+        let mut video_shift = 0i64;
+        let mut audio_shifts = vec![0i64; self.layout.audio.len()];
+        let mut prefix_secs = 0.0;
+        if let Some(prefix_path) = prefix
+            && prefix_path.exists()
+            && new_secs < max_seconds
+        {
+            let keep = (max_seconds - new_secs).max(0.0);
+            match write_prefix(&mut out, &self.layout, prefix_path, keep) {
+                Ok(Some((v_end, a_ends, secs))) => {
+                    video_shift = v_end;
+                    audio_shifts = a_ends;
+                    prefix_secs = secs;
+                }
+                Ok(None) => {}
+                Err(e) => tracing::debug!("cannot prepend parked replay ({e}): saving current buffer only"),
+            }
+        }
+        write_snapshot_at(&mut out, &self.snapshot, self.layout.enc_tb, video_shift, &audio_shifts)?;
         out.octx.write_trailer()?;
-        Ok(())
+        Ok(prefix_secs + new_secs)
     }
 }
 
@@ -1247,8 +1278,130 @@ fn open_output(layout: &Layout, mut octx: format::context::Output, live: bool) -
     Ok(Output { octx, stream_tb, offset: None, first_pts: 0, packets: 0, bytes: 0, audio_tb, audio_cut: 0 })
 }
 
-/// Writes a replay: the packets of `snapshot`, video and audio merged by time, each stream starting at zero.
-fn write_snapshot(out: &mut Output, snapshot: &Snapshot, enc_tb: Rational) -> Result<(), RecordError> {
+/// Returns whether `a` and `b` share codec id and (for video) dimensions, or (for audio) sample rate.
+fn params_compatible(a: &ffmpeg_next::codec::Parameters, b: &ffmpeg_next::codec::Parameters, is_video: bool) -> bool {
+    if a.id() != b.id() {
+        return false;
+    }
+    // SAFETY: `a` and `b` are live `AVCodecParameters` owned by FFmpeg.
+    unsafe {
+        let (pa, pb) = (&*a.as_ptr(), &*b.as_ptr());
+        if is_video {
+            pa.width == pb.width && pa.height == pb.height && pa.format == pb.format
+        } else {
+            pa.sample_rate == pb.sample_rate
+        }
+    }
+}
+
+/// Remuxes up to the last `keep_seconds` of `prefix_path` into `out` when its streams match `layout`. Returns
+/// `Some((video_end_ts_in_out_tb, audio_end_ts_in_audio_tb, seconds_written))`, or `None` if incompatible or empty.
+fn write_prefix(
+    out: &mut Output,
+    layout: &Layout,
+    prefix_path: &std::path::Path,
+    keep_seconds: f64,
+) -> Result<Option<(i64, Vec<i64>, f64)>, RecordError> {
+    if keep_seconds <= 0.1 {
+        return Ok(None);
+    }
+    let mut ictx = format::input(prefix_path)?;
+    let expected_streams = 1 + layout.audio.len();
+    if ictx.nb_streams() as usize != expected_streams {
+        return Ok(None);
+    }
+    let in_tbs: Vec<Rational> = ictx.streams().map(|s| s.time_base()).collect();
+    // Verify video stream 0 and every audio stream match our output layout.
+    let Some(vstream) = ictx.stream(0) else {
+        return Ok(None);
+    };
+    if !params_compatible(&vstream.parameters(), &layout.video, true) {
+        return Ok(None);
+    }
+    for (i, (aparams, _)) in layout.audio.iter().enumerate() {
+        let Some(astream) = ictx.stream(1 + i) else {
+            return Ok(None);
+        };
+        if !params_compatible(&astream.parameters(), aparams, false) {
+            return Ok(None);
+        }
+    }
+    let total_secs = if ictx.duration() > 0 { ictx.duration() as f64 / f64::from(ffi::AV_TIME_BASE) } else { 0.0 };
+    let cutoff_secs = (total_secs - keep_seconds).max(0.0);
+
+    let mut started = false;
+    let mut v_origin_out = 0i64;
+    let mut v_last_end = 0i64;
+    let mut a_origin = vec![None::<i64>; layout.audio.len()];
+    let mut a_last_end = vec![0i64; layout.audio.len()];
+    let out_v_tb = out.stream_tb;
+    let out_a_tbs = out.audio_tb.clone();
+
+    for (stream, mut packet) in ictx.packets() {
+        let idx = stream.index();
+        if idx >= expected_streams {
+            continue;
+        }
+        let in_tb = in_tbs[idx];
+        if idx == 0 {
+            let Some(pts) = packet.pts() else {
+                continue;
+            };
+            let t_sec = pts as f64 * f64::from(in_tb.numerator()) / f64::from(in_tb.denominator().max(1));
+            if !started {
+                if t_sec < cutoff_secs || !packet.is_key() {
+                    continue;
+                }
+                started = true;
+                packet.rescale_ts(in_tb, out_v_tb);
+                v_origin_out = packet.pts().unwrap_or(0);
+            } else {
+                packet.rescale_ts(in_tb, out_v_tb);
+            }
+            let new_pts = packet.pts().map(|p| p - v_origin_out);
+            let new_dts = packet.dts().map(|d| d - v_origin_out);
+            let dur = packet.duration().max(1);
+            if let Some(p) = new_pts {
+                v_last_end = v_last_end.max(p + dur);
+            }
+            packet.set_pts(new_pts);
+            packet.set_dts(new_dts);
+            packet.set_stream(0);
+            packet.write_interleaved(&mut out.octx)?;
+        } else if started {
+            let track = idx - 1;
+            let out_tb = out_a_tbs[track];
+            packet.rescale_ts(in_tb, out_tb);
+            let Some(pts) = packet.pts() else {
+                continue;
+            };
+            let orig = *a_origin[track].get_or_insert(pts);
+            let new_pts = pts - orig;
+            let new_dts = packet.dts().map(|d| d - orig);
+            let dur = packet.duration().max(1);
+            a_last_end[track] = a_last_end[track].max(new_pts + dur);
+            packet.set_pts(Some(new_pts));
+            packet.set_dts(new_dts);
+            packet.set_stream(idx);
+            packet.write_interleaved(&mut out.octx)?;
+        }
+    }
+    if !started || v_last_end <= 0 {
+        return Ok(None);
+    }
+    let written_secs = v_last_end as f64 * f64::from(out_v_tb.numerator()) / f64::from(out_v_tb.denominator().max(1));
+    Ok(Some((v_last_end, a_last_end, written_secs)))
+}
+
+/// Writes a replay: the packets of `snapshot`, video and audio merged by time, shifted by `(video_shift, audio_shifts)`
+/// in the output stream time bases (zero when writing standalone, or the end of a prepended parked clip).
+fn write_snapshot_at(
+    out: &mut Output,
+    snapshot: &Snapshot,
+    enc_tb: Rational,
+    video_shift: i64,
+    audio_shifts: &[i64],
+) -> Result<(), RecordError> {
     // The first packet is a key frame; its dts may be before its pts (encoder delay), as in a normal recording.
     let offset = snapshot.video.first().and_then(|(_, p)| p.pts()).unwrap_or(0);
     let cut = samples_of(enc_tb, offset);
@@ -1269,6 +1422,10 @@ fn write_snapshot(out: &mut Output, snapshot: &Snapshot, enc_tb: Rational) -> Re
                 packet.set_pts(packet.pts().map(|p| p - offset));
                 packet.set_dts(packet.dts().map(|d| d - offset));
                 packet.rescale_ts(enc_tb, out.stream_tb);
+                if video_shift > 0 {
+                    packet.set_pts(packet.pts().map(|p| p + video_shift));
+                    packet.set_dts(packet.dts().map(|d| d + video_shift));
+                }
                 packet.set_stream(0);
                 packet.write_interleaved(&mut out.octx)?;
             }
@@ -1286,6 +1443,11 @@ fn write_snapshot(out: &mut Output, snapshot: &Snapshot, enc_tb: Rational) -> Re
                 packet.set_dts(packet.dts().map(|d| d - cut));
                 let tb = out.audio_tb.get(track).copied().unwrap_or(enc_tb);
                 packet.rescale_ts(Rational(1, SAMPLE_RATE as i32), tb);
+                let shift = audio_shifts.get(track).copied().unwrap_or(0);
+                if shift > 0 {
+                    packet.set_pts(packet.pts().map(|p| p + shift));
+                    packet.set_dts(packet.dts().map(|d| d + shift));
+                }
                 packet.set_stream(1 + track);
                 packet.write_interleaved(&mut out.octx)?;
             }

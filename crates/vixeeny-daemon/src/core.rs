@@ -81,6 +81,12 @@ pub struct Core {
     consecutive_crashes: u8,
 }
 
+/// Actions that should be automatically restarted on crash (background/session actions and settings), without popping
+/// modal capture overlays over the user's screen in a loop.
+fn auto_restartable(action: ActionId) -> bool {
+    matches!(action, ActionId::ReplayWatch | ActionId::ReplayToggle | ActionId::RecordToggle | ActionId::OpenSettings)
+}
+
 /// How many times the daemon automatically restarts a crashing `vixeeny-app` before showing the crash dialog.
 pub const MAX_CRASH_RESTARTS: u8 = 3;
 
@@ -214,8 +220,9 @@ impl Core {
             self.consecutive_crashes = self.consecutive_crashes.saturating_add(1);
             if self.consecutive_crashes <= MAX_CRASH_RESTARTS
                 && let Some(action) = self.last_action
+                && auto_restartable(action)
             {
-                // Automatically retry up to 3 times before bothering the user.
+                // Automatically retry background/session actions up to 3 times before bothering the user.
                 self.last_id += 1;
                 self.current = Some(self.last_id);
                 self.exit_expected = false;
@@ -374,6 +381,14 @@ mod tests {
         let mut core = Core::new();
         assert_eq!(core.handle(Event::Control(ControlRequest::ReloadConfig)), vec![Effect::ReloadConfig]);
         assert_eq!(core.handle(Event::App(AppToDaemon::ConfigChanged)), vec![Effect::ReloadConfig]);
+    }
+
+    #[test]
+    fn modal_capture_crash_does_not_auto_reopen_overlay() {
+        let mut core = Core::new();
+        assert_eq!(core.handle(Event::Action(ActionId::CaptureRegion)), vec![spawn(1, ActionId::CaptureRegion)]);
+        // A crashing region capture shows the crash dialog instead of reopening the capture overlay over the screen.
+        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![Effect::ShowCrashDialog]);
     }
 
     #[test]

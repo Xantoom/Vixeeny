@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use vixeeny_platform::PhysicalRect;
 use windows::Win32::Foundation::{LRESULT, RECT};
@@ -38,9 +39,21 @@ pub enum ScrollEvent {
     Cancel,
 }
 
+struct PreviewUpdate {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    status: String,
+    caution: bool,
+}
+
 enum Mail {
-    Preview { width: u32, height: u32, rgba: Vec<u8>, status: String, caution: bool },
-    Status { status: String, caution: bool },
+    /// Latest preview waits in the shared slot (coalesced so stale frames never queue up on the UI thread).
+    PreviewReady,
+    Status {
+        status: String,
+        caution: bool,
+    },
     Close,
 }
 
@@ -48,11 +61,21 @@ enum Mail {
 #[derive(Clone)]
 pub struct ScrollHandle {
     tx: Sender<Mail>,
+    latest_preview: Arc<Mutex<Option<PreviewUpdate>>>,
 }
 
 impl ScrollHandle {
     pub fn show_preview(&self, width: u32, height: u32, rgba: Vec<u8>, status: String, caution: bool) {
-        self.tx.send(Mail::Preview { width, height, rgba, status, caution });
+        let should_notify = if let Ok(mut slot) = self.latest_preview.lock() {
+            let was_empty = slot.is_none();
+            *slot = Some(PreviewUpdate { width, height, rgba, status, caution });
+            was_empty
+        } else {
+            false
+        };
+        if should_notify {
+            self.tx.send(Mail::PreviewReady);
+        }
     }
 
     pub fn show_status(&self, status: String, caution: bool) {
@@ -241,10 +264,17 @@ impl ScrollPanel {
             on_event: None,
         }));
         let st = Rc::clone(&state);
+        let latest_preview: Arc<Mutex<Option<PreviewUpdate>>> = Arc::new(Mutex::new(None));
+        let preview_slot = Arc::clone(&latest_preview);
         let (mailbox, tx) = popup::mailbox::<Mail>(move |mail| {
             let mut s = st.borrow_mut();
             match mail {
-                Mail::Preview { width, height, rgba, status, caution } => {
+                Mail::PreviewReady => {
+                    let Some(PreviewUpdate { width, height, rgba, status, caution }) =
+                        preview_slot.lock().ok().and_then(|mut g| g.take())
+                    else {
+                        return;
+                    };
                     let reused = match &s.preview {
                         Some((bmp, pw, ph)) if *pw == width && *ph == height => {
                             Gfx::update_rgba(bmp, width, height, &rgba).is_ok()
@@ -270,7 +300,7 @@ impl ScrollPanel {
                 }
             }
         })?;
-        Ok(Self { state, _mailbox: mailbox, handle: ScrollHandle { tx } })
+        Ok(Self { state, _mailbox: mailbox, handle: ScrollHandle { tx, latest_preview } })
     }
 
     pub fn handle(&self) -> ScrollHandle {

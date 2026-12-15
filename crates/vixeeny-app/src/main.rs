@@ -857,10 +857,11 @@ impl Recording {
 
     /// Starts the replay for `game`; `false` (logged) when it cannot.
     fn start_replay(&mut self, config: &Config, game: &vixeeny_platform::WindowInfo) -> bool {
-        match record::start_replay(config, game) {
+        let exe = game.exe_path.as_deref().and_then(vixeeny_platform::games::exe_name).unwrap_or_default();
+        let prefix = self.parked.as_ref().filter(|p| p.exe.eq_ignore_ascii_case(&exe)).and_then(|p| p.file.clone());
+        match record::start_replay(config, game, prefix) {
             Ok(handle) => {
                 // The program, not the window title (which may be personal).
-                let exe = game.exe_path.as_deref().and_then(vixeeny_platform::games::exe_name).unwrap_or_default();
                 tracing::info!("full-screen game ({exe}): replay started");
                 self.replay = Some(handle);
                 self.replay_since = Some(std::time::Instant::now());

@@ -132,6 +132,16 @@ impl Parked {
         *phase = ParkPhase::Gone;
     }
 
+    /// Waits if the temporary file is still being written, then returns its path without consuming it (so a reopened
+    /// session of the same game can prepend it on save until it expires or is discarded).
+    pub fn ready_path(&self) -> Option<PathBuf> {
+        let mut phase = self.phase();
+        while *phase == ParkPhase::Writing {
+            phase = self.written.wait(phase).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        matches!(*phase, ParkPhase::Written(_)).then(|| self.path.clone())
+    }
+
     /// Saves it as the replay it was named for, once written (the wait blocks): the path saved to.
     fn deliver(&self) -> anyhow::Result<PathBuf> {
         let mut phase = self.phase();
@@ -1041,26 +1051,37 @@ fn output_file(
 /// Starts a recording on its own thread; fails early (bad profile, no encoder, no capture) so the caller can tell the
 /// user. The GPU path is tried first; if it cannot start, the same recording starts on the CPU path.
 pub fn start(config: &Config, film: &Film) -> anyhow::Result<Handle> {
-    start_session(config, None, film)
+    start_session(config, None, film, None)
 }
 
-/// Starts the replay buffer for `game`'s window: the same encoder, nothing written until a save.
-pub fn start_replay(config: &Config, game: &vixeeny_platform::WindowInfo) -> anyhow::Result<Handle> {
-    start_session(config, Some(game), &Film::Screen)
+/// Starts the replay buffer for `game`'s window: the same encoder, nothing written until a save. When `prefix` is
+/// provided (from the same game having closed/crashed within the last 5 minutes), saves prepend the tail of that parked
+/// clip until the new buffer covers the full replay duration.
+pub fn start_replay(
+    config: &Config,
+    game: &vixeeny_platform::WindowInfo,
+    prefix: Option<Arc<Parked>>,
+) -> anyhow::Result<Handle> {
+    start_session(config, Some(game), &Film::Screen, prefix)
 }
 
-fn start_session(config: &Config, game: Option<&vixeeny_platform::WindowInfo>, film: &Film) -> anyhow::Result<Handle> {
+fn start_session(
+    config: &Config,
+    game: Option<&vixeeny_platform::WindowInfo>,
+    film: &Film,
+    prefix: Option<Arc<Parked>>,
+) -> anyhow::Result<Handle> {
     let started = std::time::Instant::now();
     let first = plan(config, true, game, film)?;
     let planned = started.elapsed();
     let handle = if first.gpu.is_none() {
-        launch(first)?
+        launch(first, prefix)?
     } else {
-        match launch(first) {
+        match launch(first, prefix.clone()) {
             Ok(handle) => handle,
             Err(e) => {
                 tracing::warn!("GPU recording failed to start ({e:#}); using the CPU path");
-                launch(plan(config, false, game, film)?)?
+                launch(plan(config, false, game, film)?, prefix)?
             }
         }
     };
@@ -1189,7 +1210,7 @@ impl vixeeny_capture::Gate for ClockGate {
     }
 }
 
-fn launch(plan: Plan) -> anyhow::Result<Handle> {
+fn launch(plan: Plan, prefix: Option<Arc<Parked>>) -> anyhow::Result<Handle> {
     // What anyone looking into a recording needs first (no file name: it is the user's).
     let c = &plan.config;
     let options: Vec<String> = c.options.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -1359,6 +1380,7 @@ fn launch(plan: Plan) -> anyhow::Result<Handle> {
             widget,
             watch,
             save_as,
+            prefix,
             origin,
             &rx,
             &thread_state,
@@ -1430,7 +1452,14 @@ struct Sources {
 
 /// Takes the replay's seconds now, in turn with the frames; the file is named, written and reported by a thread of its
 /// own, so the capture goes on meanwhile. `lost`: the frames lost in the seconds saved.
-fn save_replay(recorder: &Recorder, namer: &Arc<Mutex<SaveNamer>>, notice: &Config, edit: bool, lost: u64) {
+fn save_replay(
+    recorder: &Recorder,
+    namer: &Arc<Mutex<SaveNamer>>,
+    prefix: Option<&Arc<Parked>>,
+    notice: &Config,
+    edit: bool,
+    lost: u64,
+) {
     let started = std::time::Instant::now();
     let take = match recorder.take_replay() {
         Ok(take) => take,
@@ -1440,6 +1469,8 @@ fn save_replay(recorder: &Recorder, namer: &Arc<Mutex<SaveNamer>>, notice: &Conf
         }
     };
     let namer = Arc::clone(namer);
+    let prefix = prefix.cloned();
+    let max_seconds = f64::from(replay::clamp_seconds(notice.replay.duration_seconds) + notice.replay.after());
     let told = notice.clone();
     // The app does not end before the file is complete.
     let saving = Saving::start();
@@ -1454,8 +1485,14 @@ fn save_replay(recorder: &Recorder, namer: &Arc<Mutex<SaveNamer>>, notice: &Conf
                 let reserved = reserve(&path);
                 (path, reserved)
             };
-            written_or_removed(&path, reserved, || take.write(&path).map_err(anyhow::Error::from))?;
-            Ok((path, take.seconds()))
+            let prefix_path = prefix.as_deref().and_then(Parked::ready_path);
+            let mut total_secs = take.seconds();
+            written_or_removed(&path, reserved, || {
+                total_secs =
+                    take.write_with_prefix(&path, prefix_path.as_deref(), max_seconds).map_err(anyhow::Error::from)?;
+                Ok(())
+            })?;
+            Ok((path, total_secs))
         })();
         // The file is complete: the app may end from now on (it is told to look again).
         drop(saving);
@@ -1518,6 +1555,7 @@ fn record_loop(
     mut widget: Option<crate::widget::Widget>,
     watch: Option<Watch>,
     save_as: Option<SaveNamer>,
+    prefix: Option<Arc<Parked>>,
     origin: i64,
     ctl: &Receiver<Ctl>,
     state: &AtomicU8,
@@ -1559,7 +1597,7 @@ fn record_loop(
         {
             save_at = None;
             if let Some(namer) = &save_as {
-                save_replay(&recorder, namer, notice, edit, lost_in_save(&watch, now()));
+                save_replay(&recorder, namer, prefix.as_ref(), notice, edit, lost_in_save(&watch, now()));
             }
         }
         let drained = drain_controls(ctl);
@@ -1567,7 +1605,7 @@ fn record_loop(
             && let Some(namer) = &save_as
         {
             if after.is_zero() {
-                save_replay(&recorder, namer, notice, edit, lost_in_save(&watch, now()));
+                save_replay(&recorder, namer, prefix.as_ref(), notice, edit, lost_in_save(&watch, now()));
             } else if let Some((_, editing)) = &mut save_at {
                 // A second press while it waits only asks for the editor.
                 *editing |= edit;
@@ -1608,7 +1646,7 @@ fn record_loop(
             if let Some((_, edit)) = save_at.take()
                 && let Some(namer) = &save_as
             {
-                save_replay(&recorder, namer, notice, edit, lost_in_save(&watch, now()));
+                save_replay(&recorder, namer, prefix.as_ref(), notice, edit, lost_in_save(&watch, now()));
             }
             break;
         }
