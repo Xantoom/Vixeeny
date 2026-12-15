@@ -341,6 +341,12 @@ fn text_is_typed_into_the_zone() {
     for c in "Hé ✓".encode_utf16() {
         post(hwnd, WM_CHAR, usize::from(c), 0);
     }
+    // Halves of two characters, with a whole one (deleted) between them: they are not one character.
+    for c in [0xd83d, usize::from(b'y')] {
+        post(hwnd, WM_CHAR, c, 0);
+    }
+    post(hwnd, WM_KEYDOWN, VK_BACK, 0);
+    post(hwnd, WM_CHAR, 0xde00, 0);
     // Editing keys: the last character goes, then the first.
     for vk in [VK_BACK, VK_LEFT, VK_HOME, VK_DELETE, VK_END] {
         post(hwnd, WM_KEYDOWN, vk, 0);

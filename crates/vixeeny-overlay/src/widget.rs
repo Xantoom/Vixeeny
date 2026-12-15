@@ -405,6 +405,8 @@ struct Inner {
     alerts_only: bool,
     /// On screen (it is withdrawn while there is no alert, with `alerts_only`).
     shown: Cell<bool>,
+    /// A zone capture shows the frozen screens: the time stands still until it is done.
+    held: Cell<bool>,
     animate: bool,
     clock: Cell<Clock>,
     look: RefCell<WidgetLook>,
@@ -544,6 +546,7 @@ impl Inner {
             self.scale.SetScaleY2(size)?;
         }
         self.tick();
+        self.refresh();
         self.popup.show(gfx)?;
         if motion {
             // SAFETY: plain property calls with animations of the same device.
@@ -713,7 +716,8 @@ impl Inner {
             look.paused = clock.paused;
         }
         self.fit();
-        if clock.paused {
+        // Nobody sees it count while it is off the screen, nor while a capture shows the frozen screens.
+        if clock.paused || self.held.get() || !self.shown.get() {
             self.timer(TICK_TIMER, None);
         } else {
             let to_next = 1000 - (elapsed.as_millis() % 1000) as u32;
@@ -772,6 +776,18 @@ impl Inner {
     fn message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         if let Some(r) = popup::passive(msg) {
             return Some(r);
+        }
+        if msg == vixeeny_platform::own_windows::hold_message() {
+            let held = wparam.0 != 0;
+            if self.held.replace(held) != held {
+                self.tick();
+                let fades = self.auto_hide && !held && self.shown.get() && !self.hovered.get() && !self.faded.get();
+                self.timer(FADE_TIMER, fades.then_some(FADE_AFTER_MS));
+                if !held {
+                    self.refresh();
+                }
+            }
+            return Some(LRESULT(0));
         }
         let (x, y) = popup::point(lparam);
         match msg {
@@ -931,6 +947,7 @@ impl Widget {
             auto_hide: display == Display::Fade,
             alerts_only: display == Display::Alerts,
             shown: Cell::new(false),
+            held: Cell::new(false),
             animate: look.animations,
             clock: Cell::new(Clock::new(Instant::now())),
             look: RefCell::new(WidgetLook {
@@ -970,7 +987,9 @@ impl Widget {
         clock.set(paused, elapsed, Instant::now());
         inner.clock.set(clock);
         inner.tick();
-        inner.refresh();
+        if inner.shown.get() {
+            inner.refresh();
+        }
     }
 
     /// What goes wrong (`Alert::None`: nothing) and the tooltip of the warning sign. A new or worse problem brings a
@@ -1043,6 +1062,34 @@ mod tests {
         assert_eq!(c.elapsed(t0 + s(60)), s(13));
         c.set(false, s(13), t0 + s(60));
         assert_eq!(c.elapsed(t0 + s(62)), s(15));
+    }
+
+    /// Shown only for a problem, and held by a capture: no timer wakes it meanwhile.
+    #[test]
+    fn a_bar_nobody_sees_count_does_not_wake() {
+        let widget = |display| {
+            let at = PhysicalRect::new(-32000, -32000, 300, 60);
+            Widget::new(at, (1.0, 0.0), 96, Look::default(), display).expect("widget")
+        };
+        // Ending the timer fails when there is none.
+        let ticking = |w: &Widget| {
+            // SAFETY: plain timer call on a window of this thread.
+            unsafe { KillTimer(Some(w.inner.popup.hwnd), TICK_TIMER) }.is_ok()
+        };
+        let hidden = widget(Display::Alerts);
+        hidden.set_state(false, Duration::from_secs(3));
+        assert!(!ticking(&hidden));
+
+        let shown = widget(Display::Always);
+        shown.inner.shown.set(true);
+        shown.set_state(false, Duration::from_secs(3));
+        assert!(ticking(&shown));
+        let hold = vixeeny_platform::own_windows::hold_message();
+        shown.set_state(false, Duration::from_secs(3));
+        shown.inner.message(hold, WPARAM(1), LPARAM(0));
+        assert!(!ticking(&shown));
+        shown.inner.message(hold, WPARAM(0), LPARAM(0));
+        assert!(ticking(&shown));
     }
 
     #[test]

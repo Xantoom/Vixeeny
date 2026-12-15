@@ -1268,11 +1268,13 @@ impl Shared {
         if !ui.typing {
             return;
         }
+        // Alone (its pair never came), it is not part of what follows.
+        let high = ui.surrogate.take();
         let c = if (0xd800..0xdc00).contains(&unit) {
             ui.surrogate = Some(unit);
             return;
         } else if (0xdc00..0xe000).contains(&unit) {
-            let Some(high) = ui.surrogate.take() else {
+            let Some(high) = high else {
                 return;
             };
             char::decode_utf16([high, unit]).next().and_then(Result::ok)

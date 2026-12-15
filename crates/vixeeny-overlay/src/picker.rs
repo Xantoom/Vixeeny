@@ -110,10 +110,12 @@ impl Inner {
             WM_MOUSEMOVE => {
                 let (x, y) = popup::point(lparam);
                 let at = window_at(&self.windows, (x as i32 + self.origin.0, y as i32 + self.origin.1));
-                if at != self.pointed.get()
-                    && let Err(e) = self.point(at)
-                {
-                    tracing::debug!("window picker: {e}");
+                if at != self.pointed.get() {
+                    // Another window: whole first, as its outline shows.
+                    self.part_depth.set(0);
+                    if let Err(e) = self.point(at) {
+                        tracing::debug!("window picker: {e}");
+                    }
                 }
             }
             WM_LBUTTONDOWN => {

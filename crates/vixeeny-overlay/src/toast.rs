@@ -579,7 +579,8 @@ impl Card {
 }
 
 struct Shared {
-    gfx: std::rc::Rc<Gfx>,
+    /// The devices of the card on screen; looked at again for each card, as the graphics card may have been reset.
+    gfx: RefCell<std::rc::Rc<Gfx>>,
     /// The card on screen, numbered.
     current: RefCell<Option<(u64, Rc<Card>)>>,
     count: Cell<u64>,
@@ -588,6 +589,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn gfx(&self) -> Rc<Gfx> {
+        self.gfx.borrow().clone()
+    }
+
     /// The card `id` is done: it goes, then `done` learns what the user did.
     fn finish(&self, id: u64, event: Option<ToastEvent>) {
         let card = {
@@ -613,21 +618,21 @@ impl Shared {
         // Once the card is gone (dropped with the message), unless `done` showed another: the process waits for the
         // next one with as little as it can hold.
         if self.trim_due.take() && self.current.borrow().is_none() {
-            self.gfx.trim();
+            self.gfx().trim();
         }
         result
     }
 
     /// The card `id` goes by itself or is closed: out of the screen first, then [`Shared::finish`].
     fn leave(&self, id: u64, card: &Card, event: Option<ToastEvent>) {
-        card.set_timer(&self.gfx, false);
+        card.set_timer(&self.gfx(), false);
         card.leaving.set(Some(event));
         self.go_out(id, card, false, event);
     }
 
     /// The user chose `event` on the card `id`: it is done at once, while the card shrinks and fades away.
     fn activate(&self, id: u64, card: &Card, event: Option<ToastEvent>) {
-        card.set_timer(&self.gfx, false);
+        card.set_timer(&self.gfx(), false);
         card.leaving.set(Some(None));
         let done = card.done.borrow_mut().take();
         if let Some(done) = done {
@@ -639,7 +644,7 @@ impl Shared {
     /// Takes the card `id` off the screen (see [`Card::go_out`]), or finishes with it at once when that cannot be
     /// shown.
     fn go_out(&self, id: u64, card: &Card, clicked: bool, event: Option<ToastEvent>) {
-        let shown = card.go_out(&self.gfx, clicked).unwrap_or_else(|e| {
+        let shown = card.go_out(&self.gfx(), clicked).unwrap_or_else(|e| {
             tracing::warn!("notification: {e}");
             false
         });
@@ -662,13 +667,18 @@ impl Shared {
             }
             return (msg == WM_TIMER).then_some(LRESULT(0));
         }
-        let gfx = &self.gfx;
+        let gfx = &self.gfx();
         let (x, y) = popup::point(lparam);
         let mut look = card.look.get();
         if msg == vixeeny_platform::own_windows::hold_message() {
             let held = wparam.0 != 0;
-            if card.held.replace(held) != held && !card.expired.get() {
-                card.set_timer(gfx, !held);
+            if card.held.replace(held) != held {
+                if !card.expired.get() {
+                    card.set_timer(gfx, !held);
+                } else if !held && card.press.get().is_none() && !card.popup.has_pointer() {
+                    // Its time was up already.
+                    self.leave(id, &card, None);
+                }
             }
             return Some(LRESULT(0));
         }
@@ -676,8 +686,8 @@ impl Shared {
             WM_TIMER if wparam.0 == LIFETIME_TIMER => {
                 // SAFETY: plain timer call on a window of this thread.
                 let _ = unsafe { KillTimer(Some(card.popup.hwnd), LIFETIME_TIMER) };
-                // Under the pointer (or held), it stays until the pointer leaves.
-                if look.hovered || card.press.get().is_some() {
+                // Under the pointer (or held), it stays until the pointer leaves (or it is let go).
+                if look.hovered || card.held.get() || card.press.get().is_some() {
                     card.expired.set(true);
                 } else {
                     self.leave(id, &card, None);
@@ -702,7 +712,7 @@ impl Shared {
             popup::WM_MOUSELEAVE => {
                 look.hovered = false;
                 look.hover = None;
-                if card.expired.get() && card.press.get().is_none() {
+                if card.expired.get() && !card.held.get() && card.press.get().is_none() {
                     self.leave(id, &card, None);
                     return Some(LRESULT(0));
                 }
@@ -738,7 +748,7 @@ impl Shared {
                 }
                 // Dismissed: the card stays while the pointer is on it, then goes.
                 card.expired.set(true);
-                if !card.popup.has_pointer() {
+                if !card.held.get() && !card.popup.has_pointer() {
                     self.leave(id, &card, None);
                     return Some(LRESULT(0));
                 }
@@ -767,7 +777,7 @@ impl Shared {
                     card.press(gfx, false);
                 }
                 // Let go away from the card once its time is up.
-                if card.expired.get() && !card.popup.has_pointer() {
+                if card.expired.get() && !card.held.get() && !card.popup.has_pointer() {
                     self.leave(id, &card, None);
                     return Some(LRESULT(0));
                 }
@@ -791,7 +801,7 @@ impl Toasts {
     pub fn new() -> Result<Self> {
         Ok(Self {
             shared: Rc::new(Shared {
-                gfx: Gfx::shared()?,
+                gfx: RefCell::new(Gfx::shared()?),
                 current: RefCell::default(),
                 count: Cell::new(0),
                 trim_due: Cell::new(false),
@@ -816,7 +826,8 @@ impl Toasts {
         done: impl FnOnce(Option<ToastEvent>) + 'static,
     ) -> Result<()> {
         let shared = &self.shared;
-        let gfx = &shared.gfx;
+        shared.gfx.replace(Gfx::shared()?);
+        let gfx = &shared.gfx();
         let layout = CardLayout::new(gfx, content, dpi)?;
         let u = layout.u;
         let (x, y) = corner(work, layout.size, (12.0 * u) as u32, content.place);
@@ -967,6 +978,14 @@ mod tests {
         toasts.shared.message(id, hold, WPARAM(0), LPARAM(0));
         assert!(!card.held.get() && !card.expired.get());
         assert!(!toasts.is_empty());
+        // Held with its time up (it was under the pointer): it waits for the capture to end too.
+        toasts.shared.message(id, WM_MOUSEMOVE, WPARAM(0), LPARAM(20 | (20 << 16)));
+        toasts.shared.message(id, WM_TIMER, WPARAM(LIFETIME_TIMER), LPARAM(0));
+        toasts.shared.message(id, hold, WPARAM(1), LPARAM(0));
+        toasts.shared.message(id, popup::WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        assert!(!toasts.is_empty());
+        toasts.shared.message(id, hold, WPARAM(0), LPARAM(0));
+        assert!(toasts.is_empty());
     }
 
     #[test]

@@ -403,7 +403,7 @@ impl Layout {
         let after = |x: f32, w: f32| x + w + 8.0;
         let buttons_sum = PRESET_W + CODEC_W + HEIGHT_W + FPS_W + SAVE_AS_W + SAVE_W;
         let gaps = 5.0 * 8.0 + 16.0;
-        let scale = (((right - left) - gaps) / buttons_sum).clamp(0.55, 1.0);
+        let scale = (((right - left) - gaps) / buttons_sum).clamp(0.3, 1.0);
         let (preset_w, codec_w, height_w, fps_w, save_as_w, save_w) = (
             (PRESET_W * scale).floor(),
             (CODEC_W * scale).floor(),
@@ -470,6 +470,32 @@ impl Layout {
             Target::From => (self.x_of(frames, frames.time(state.from)) - HANDLE_W, y - 4.0, HANDLE_W, h + 8.0),
             _ => (self.x_of(frames, frames.time(state.to) + frames.frame()), y - 4.0, HANDLE_W, h + 8.0),
         }
+    }
+
+    /// The edge of the part that the handle `target` moves, on its inner side.
+    fn edge(&self, frames: &Frames, state: &CutState, target: Target) -> f32 {
+        let (x, _, w, _) = self.handle(frames, state, target);
+        if target == Target::From { x + w } else { x }
+    }
+
+    /// The first frame kept with the edge of its handle at `x`: the key frame next to it when `snap` (a part that
+    /// starts on one is copied as it is), never one after `to`.
+    fn start_at(&self, frames: &Frames, x: f32, to: usize, snap: bool) -> usize {
+        let off = |k: usize| (self.x_of(frames, frames.time(k)) - x).abs();
+        let key = || {
+            let keys = frames.keys.iter().copied().filter(|k| *k <= to);
+            keys.min_by(|a, b| off(*a).total_cmp(&off(*b))).filter(|k| off(*k) <= SNAP)
+        };
+        let key = if snap { key() } else { None };
+        // The frame that starts nearest.
+        key.unwrap_or_else(|| frames.at(self.t_of(frames, x) + frames.frame() / 2.0)).min(to)
+    }
+
+    /// The last frame kept with the edge of its handle at `x`.
+    fn end_at(&self, frames: &Frames, x: f32, from: usize) -> usize {
+        // The handle is after the last frame: the frame before it is the last kept.
+        let t = self.t_of(frames, x) - frames.frame() / 2.0;
+        frames.at(t.max(0.0)).max(from)
     }
 
     /// What is at `(x, y)` (logical pixels), lists aside.
@@ -792,6 +818,8 @@ struct Inner {
     menu: RefCell<Option<MenuState>>,
     hover: Cell<Target>,
     press: Cell<Option<Target>>,
+    /// From the pointer to the edge of the handle held.
+    grab: Cell<f32>,
     drag: Cell<Option<Drag>>,
     events: RefCell<Vec<CutterEvent>>,
     closed: Cell<bool>,
@@ -868,8 +896,8 @@ impl Inner {
     fn toggle_play(&self) {
         let mut s = self.state.get();
         s.playing = !s.playing;
-        // At the end, playing starts again from the beginning of the part.
-        if s.playing && s.position >= s.to {
+        // At the end of the part, playing starts again from its beginning; beyond it, the rest of the clip plays.
+        if s.playing && (s.position == s.to || s.position + 1 >= self.frames.len()) {
             s.position = s.from;
             self.state.set(s);
             self.emit(CutterEvent::Seek(s.from));
@@ -1038,28 +1066,11 @@ impl Inner {
         match drag {
             Drag::Playhead => self.seek(f.at(l.t_of(f, x))),
             Drag::From => {
-                let mut frame = f.at(l.t_of(f, x));
-                if !shift() {
-                    let key = f
-                        .keys
-                        .iter()
-                        .copied()
-                        .min_by(|a, b| {
-                            let da = (l.x_of(f, f.time(*a)) - x).abs();
-                            let db = (l.x_of(f, f.time(*b)) - x).abs();
-                            da.total_cmp(&db)
-                        })
-                        .filter(|k| (l.x_of(f, f.time(*k)) - x).abs() <= SNAP);
-                    frame = key.unwrap_or(frame);
-                }
-                self.set_state(|s| s.from = frame.min(s.to));
+                self.set_state(|s| s.from = l.start_at(f, x + self.grab.get(), s.to, !shift()));
                 self.seek(self.state.get().from);
             }
             Drag::To => {
-                // The handle is after the last frame: the frame before it is the last kept.
-                let t = l.t_of(f, x) - f.frame() / 2.0;
-                let frame = f.at(t.max(0.0));
-                self.set_state(|s| s.to = frame.max(s.from));
+                self.set_state(|s| s.to = l.end_at(f, x + self.grab.get(), s.from));
                 self.seek(self.state.get().to);
             }
             Drag::Volume => {
@@ -1136,7 +1147,8 @@ impl Inner {
                 self.glide.set(true);
                 self.seek(s.to);
             }
-            // I, O: the part starts or ends at the playhead.
+            // I, O: the part starts or ends at the playhead. (Not while writing: the part written is settled.)
+            0x49 | 0x4f if self.busy() => {}
             0x49 => self.set_state(|s| s.from = s.position.min(s.to)),
             0x4f => self.set_state(|s| s.to = s.position.max(s.from)),
             // M: mute.
@@ -1288,7 +1300,15 @@ impl Inner {
                     // SAFETY: plain call on a window of this thread.
                     unsafe { SetCapture(self.popup.hwnd) };
                     self.drag.set(Some(drag));
-                    self.drag_to(drag, x);
+                    let s = self.state.get();
+                    match drag {
+                        // Taken where the pointer is: the part only changes once it moves.
+                        Drag::From | Drag::To => {
+                            self.grab.set(self.layout.edge(&self.frames, &s, at) - x);
+                            self.seek(if drag == Drag::From { s.from } else { s.to });
+                        }
+                        Drag::Playhead | Drag::Volume => self.drag_to(drag, x),
+                    }
                 }
             }
             WM_CAPTURECHANGED => {
@@ -1566,13 +1586,13 @@ impl Inner {
             || Ok(size),
             |c| c.fill_round(rect(lx, ly, bw, bh), 3.0 * u, self.theme.accent),
         )?;
-        let shown = !self.fill.move_to(gx, gy)?;
+        let hidden = self.fill.move_to(gx, gy)?;
         let to = lx + bw * p.clamp(0.0, 1.0);
         let now = Instant::now();
         let clip = &self.fill_clip;
         match self.fill_move.get() {
             Some((_, _, target, _)) if target == to => {}
-            Some((start, from, target, seconds)) if shown && self.theme.animations => {
+            Some((start, from, target, seconds)) if !hidden && self.theme.animations => {
                 let since = now.duration_since(start).as_secs_f64();
                 let at = from + (target - from) * (since / seconds).min(1.0) as f32;
                 // As long as the last share took: the bar moves on evenly until the next.
@@ -2199,6 +2219,7 @@ impl Cutter {
             hover: Cell::new(Target::None),
             press: Cell::new(None),
             drag: Cell::new(None),
+            grab: Cell::new(0.0),
             events: RefCell::default(),
             closed: Cell::new(false),
         });
@@ -2558,6 +2579,41 @@ mod tests {
         let (cx, _, cw, _) = l.part(Target::Strip);
         assert!(cx > PAD && cx + cw < MIN_W - PAD);
         assert!(clock_at(&l).0 + 300.0 <= l.part(Target::Sign).0 + 1.0);
+    }
+
+    #[test]
+    fn a_handle_taken_anywhere_stays_where_it_is() {
+        let l = Layout::new(940.0, 800.0, 16.0 / 9.0);
+        let f = frames(3600, 60.0, 60);
+        let mut s = state(3600);
+        (s.from, s.to) = (630, 1800);
+        // Pressed on any of its pixels, then moved by none.
+        for grip in [0.0, HANDLE_W / 2.0, HANDLE_W] {
+            let x = l.handle(&f, &s, Target::From).0 + grip;
+            let edge = x + (l.edge(&f, &s, Target::From) - x);
+            assert_eq!(l.start_at(&f, edge, s.to, false), s.from);
+            let x = l.handle(&f, &s, Target::To).0 + grip;
+            let edge = x + (l.edge(&f, &s, Target::To) - x);
+            assert_eq!(l.end_at(&f, edge, s.from), s.to);
+        }
+    }
+
+    #[test]
+    fn the_start_never_snaps_to_a_key_frame_after_the_end() {
+        let l = Layout::new(940.0, 800.0, 16.0 / 9.0);
+        let f = frames(3600, 60.0, 60);
+        // Frame 1860 is a key frame, just after the end of the part.
+        let to = 1856;
+        let x = l.x_of(&f, f.time(1850));
+        assert_eq!(l.start_at(&f, x, to, true), 1850);
+        assert_eq!(l.start_at(&f, l.x_of(&f, f.time(1803)), to, true), 1800);
+    }
+
+    #[test]
+    fn the_export_row_fits_a_small_screen_at_a_high_scale() {
+        let l = Layout::new(464.0, 360.0, 16.0 / 9.0);
+        let (x, _, w, _) = l.part(Target::Fps);
+        assert!(x + w <= l.part(Target::SaveAs).0);
     }
 
     #[test]

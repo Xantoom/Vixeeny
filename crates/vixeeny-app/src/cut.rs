@@ -270,6 +270,8 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         closing: false,
     };
     host.video.still(0, host.size);
+    // The export kept from the last part may encode again.
+    cutter.set_lossless(host.lossless(&cutter));
     cutter.run(&mut host).map_err(|e| anyhow::anyhow!("{e}"))
 }
 

@@ -313,6 +313,14 @@ fn a_long_notification_text_is_cut_on_its_last_line() {
 }
 
 #[test]
+fn a_word_wider_than_its_line_is_broken() {
+    let gfx = Gfx::shared().expect("devices");
+    let name = "Screenshot_of_a_window_whose_name_goes_on_and_on_without_a_single_space_anywhere.png";
+    assert!(gfx.paragraph(name, 12.0, false, 200.0).expect("text").lines > 1);
+    assert_eq!(gfx.paragraph_lines(name, 12.0, false, 200.0, 2).expect("text").lines, 2);
+}
+
+#[test]
 fn a_dragged_window_stays_whole_on_its_screen() {
     use crate::popup::keep_inside;
     use windows::Win32::Foundation::RECT;
