@@ -313,40 +313,77 @@ fn encode(toast: &Toast, thumb: Option<&Thumb>) -> Vec<u8> {
     out
 }
 
+/// What the writer of the cards gets: a card for `--toast-host`, or a wish to hear once those before it are given.
+enum ToHost {
+    Card(Vec<u8>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
 /// Background writer for `--toast-host` so the main action loop never blocks on the 4 KB Windows pipe buffer.
-static HOST_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> = std::sync::OnceLock::new();
+static HOST_TX: std::sync::OnceLock<std::sync::mpsc::Sender<ToHost>> = std::sync::OnceLock::new();
 
 fn send_to_host(message: &[u8]) -> std::io::Result<()> {
     let tx = HOST_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let _ = std::thread::Builder::new().name("toast-writer".into()).spawn(move || {
-            use std::io::Write;
-            let mut host: Option<std::process::Child> = None;
-            while let Ok(msg) = rx.recv() {
-                if let Some(child) = host.as_mut()
-                    && matches!(child.try_wait(), Ok(None))
-                    && let Some(stdin) = child.stdin.as_mut()
-                    && stdin.write_all(&msg).and_then(|()| stdin.flush()).is_ok()
-                {
-                    continue;
-                }
-                let Ok(exe) = std::env::current_exe() else {
-                    continue;
-                };
-                let Ok(mut child) =
-                    std::process::Command::new(exe).arg("--toast-host").stdin(std::process::Stdio::piped()).spawn()
-                else {
-                    continue;
-                };
-                if let Some(stdin) = child.stdin.as_mut() {
-                    let _ = stdin.write_all(&msg).and_then(|()| stdin.flush());
-                }
-                host = Some(child);
-            }
-        });
-        tx
+        let mut host: Option<std::process::Child> = None;
+        writer(move |msg| write_to_host(&mut host, msg))
     });
-    tx.send(message.to_vec()).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "toast writer gone"))
+    tx.send(ToHost::Card(message.to_vec()))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "toast writer gone"))
+}
+
+/// A thread that gives the cards to `deliver`, in order.
+fn writer(mut deliver: impl FnMut(&[u8]) + Send + 'static) -> std::sync::mpsc::Sender<ToHost> {
+    let (tx, rx) = std::sync::mpsc::channel::<ToHost>();
+    let _ = std::thread::Builder::new().name("toast-writer".into()).spawn(move || {
+        while let Ok(item) = rx.recv() {
+            match item {
+                ToHost::Card(msg) => deliver(&msg),
+                ToHost::Flush(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    tx
+}
+
+/// Gives `msg` to the card process, started when there is none (or it ended).
+fn write_to_host(host: &mut Option<std::process::Child>, msg: &[u8]) {
+    use std::io::Write;
+    if let Some(child) = host.as_mut()
+        && matches!(child.try_wait(), Ok(None))
+        && let Some(stdin) = child.stdin.as_mut()
+        && stdin.write_all(msg).and_then(|()| stdin.flush()).is_ok()
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(mut child) = std::process::Command::new(exe).arg("--toast-host").stdin(std::process::Stdio::piped()).spawn()
+    else {
+        return;
+    };
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = stdin.write_all(msg).and_then(|()| stdin.flush());
+    }
+    *host = Some(child);
+}
+
+/// Waits until the cards asked for so far are with the card process, at most `limit`: a process that ends right after a
+/// card (an update check, an editor that failed, the video editor once it saved) would take them with it.
+pub fn flush(limit: std::time::Duration) {
+    if let Some(tx) = HOST_TX.get()
+        && !flushed(tx, limit)
+    {
+        tracing::warn!("the notifications were not all shown before the end");
+    }
+}
+
+/// Whether the writer behind `tx` gave every card sent before, within `limit`.
+fn flushed(tx: &std::sync::mpsc::Sender<ToHost>, limit: std::time::Duration) -> bool {
+    let (done, given) = std::sync::mpsc::channel();
+    tx.send(ToHost::Flush(done)).is_ok() && given.recv_timeout(limit).is_ok()
 }
 
 /// `kind<TAB>text<LF>`, the text with `\`, tabs and line breaks escaped.
@@ -655,6 +692,23 @@ pub fn run_host() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that ends right after a card waits until the card process has it.
+    #[test]
+    fn a_flush_returns_once_the_cards_before_it_are_given() {
+        let given = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = {
+            let given = std::sync::Arc::clone(&given);
+            // As slow as starting the card process.
+            writer(move |msg| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                given.lock().unwrap().push(msg.to_vec());
+            })
+        };
+        tx.send(ToHost::Card(b"saved\n".to_vec())).unwrap();
+        assert!(flushed(&tx, std::time::Duration::from_secs(5)));
+        assert_eq!(*given.lock().unwrap(), vec![b"saved\n".to_vec()]);
+    }
 
     #[test]
     fn supplied_thumbnails_avoid_loading_files_for_every_saved_media_kind() {

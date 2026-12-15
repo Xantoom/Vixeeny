@@ -49,7 +49,10 @@ fn main() {
     if let Some(dir) = vixeeny_common::paths::crash_dir() {
         vixeeny_platform::crash::catch(&dir, vixeeny_common::paths::log_dir().as_deref(), "vixeeny-app", &program);
     }
-    if let Err(e) = run() {
+    let ran = run();
+    // The cards of the last moments (a failure, an update found) are shown though the process ends.
+    toast::flush(Duration::from_secs(2));
+    if let Err(e) = ran {
         tracing::error!("fatal: {e:#}");
         eprintln!("vixeeny-app: {e:#}");
         std::process::exit(1);
