@@ -363,15 +363,19 @@ pub fn window_shown(id: WindowId) -> bool {
 }
 
 pub(crate) fn is_capturable(hwnd: HWND) -> bool {
+    // SAFETY: a simple query on a window handle; a stale handle just returns 0.
+    let tool = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 != 0;
+    !tool && is_shown(hwnd)
+}
+
+/// Whether `hwnd` shows: visible, and not cloaked (on another virtual desktop, a suspended UWP app, or one of Vixeeny's
+/// windows kept out of sight). Tool windows too, which [`is_capturable`] leaves out.
+pub(crate) fn is_shown(hwnd: HWND) -> bool {
     // SAFETY: simple queries on a window handle; stale handles just return false/errors.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return false;
         }
-        if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
-            return false;
-        }
-        // Windows on other virtual desktops and suspended UWP apps are "cloaked".
         let mut cloaked = 0u32;
         let _ =
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast::<c_void>(), size_of::<u32>() as u32);
@@ -1800,6 +1804,38 @@ fn utf16z(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    /// Vixeeny's own windows are tool windows: they show, though a capture of a window leaves them out.
+    #[test]
+    fn a_tool_window_shows_though_it_is_not_capturable() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        // SAFETY: a window of a system class, off the screens, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP | WS_VISIBLE,
+                -32000,
+                -32000,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("a window");
+        let (shown, capturable) = (super::is_shown(hwnd), super::is_capturable(hwnd));
+        // SAFETY: the window made above, on this thread.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(shown);
+        assert!(!capturable);
+        assert!(!super::is_shown(hwnd), "gone");
+    }
+
     /// A window that is gone is left as it is asked; a window among others, the desktop's, shows as it is.
     #[test]
     fn a_window_gone_or_among_others_is_captured_as_seen() {

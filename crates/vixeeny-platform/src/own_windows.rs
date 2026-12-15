@@ -92,7 +92,8 @@ fn send(msg: u32, wparam: usize) -> bool {
         if unsafe { GetPropW(hwnd, PROPERTY) }.is_invalid() {
             continue;
         }
-        on_screen |= crate::windows_impl::is_capturable(hwnd);
+        // Tool windows, as most of them are: `is_capturable` would leave them out.
+        on_screen |= crate::windows_impl::is_shown(hwnd);
         // SAFETY: a registered message to a top-level window; one that hangs is skipped after the timeout.
         unsafe { SendMessageTimeoutW(hwnd, msg, WPARAM(wparam), LPARAM(0), SMTO_ABORTIFHUNG, SEND_TIMEOUT_MS, None) };
     }
