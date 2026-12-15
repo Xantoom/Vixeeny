@@ -9,6 +9,11 @@ inputs:
 runs:
   using: composite
   steps:
+    # Real-time scanning of every rlib, object and test binary slows Rust builds on Windows runners.
+    - name: Windows Defender exclusions
+      shell: pwsh
+      run: |
+        Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
     # The installed libraries, their stamps (a library whose stamp matches is not built again) and pkg-config: 11 MB,
     # where their sources and build folders are 600 MB more, which a build only needs when it changes.
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -54,8 +59,24 @@ runs:
     - name: FFmpeg
       shell: pwsh
       run: |
-        cargo xtask build-native ffmpeg
+        # Unpack and regenerate MSVC import libraries directly, avoiding a full xtask compile in every job.
         $dir = "$PWD\native\build\work\ffmpeg-prebuilt"
+        $tmp = "$PWD\native\build\work\ffmpeg-unpack"
+        if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+        if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+        Expand-Archive -Path "$PWD\native\build\work\ffmpeg.zip" -DestinationPath $tmp -Force
+        $inner = (Get-ChildItem -Directory $tmp)[0].FullName
+        Move-Item $inner $dir
+        Remove-Item $tmp -Recurse -Force
+        Get-ChildItem "$dir\lib\*.def" | ForEach-Object {
+          $stem = $_.BaseName
+          $name = $stem.Substring(0, $stem.LastIndexOf('-'))
+          $named = Join-Path $_.DirectoryName "$stem.def.msvc"
+          "LIBRARY `"$stem.dll`"`n" + (Get-Content $_.FullName -Raw) | Set-Content -NoNewline $named
+          & lib "/def:$named" /machine:x64 "/out:$($_.DirectoryName)\$name.lib" /nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $named
+        }
         "FFMPEG_DIR=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
         "$dir\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
     - name: Image libraries (pkg-config, and nasm for libjpeg-turbo's SIMD when the cache has none)
@@ -74,8 +95,11 @@ runs:
         $env:PATH = "$tools;C:\Program Files\NASM;$env:PATH"
         $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
         $env:PKG_CONFIG_PATH = "$PWD\native\build\work\prefix\lib\pkgconfig"
-        cargo xtask build-native
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Skip xtask on a cache hit: the cached prefix is already built and normalized.
+        if ("${{ steps.native-cache.outputs.cache-hit }}" -ne "true") {
+          cargo xtask build-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
         $tools | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
         "LIBCLANG_PATH=$env:LIBCLANG_PATH" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
         "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
