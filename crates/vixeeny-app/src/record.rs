@@ -1318,6 +1318,7 @@ fn launch(plan: Plan) -> anyhow::Result<Handle> {
     let thread_state = Arc::clone(&state);
     // The GPU parts must outlive the recording (the device the textures live on).
     let save_as = plan.save_as;
+    let failed_as = if save_as.is_some() { Failed::Replay } else { Failed::Recording };
     let lost_on_gpu = Arc::clone(&gpu_lost);
     // The widget's warning sign, or a notification for a replay (it has no widget).
     let watch = (plan.widget.is_some() || save_as.is_some()).then(|| Watch {
@@ -1390,7 +1391,7 @@ fn launch(plan: Plan) -> anyhow::Result<Handle> {
             Err(e) => {
                 tracing::error!("recording failed: {e:#}");
                 let text = failure_text(&e, crate::lang(&notice.general.language));
-                crate::toast::notify(&notice, &Toast::Failed(Failed::Recording, text));
+                crate::toast::notify(&notice, &Toast::Failed(failed_as, text));
             }
         }
     })?;
@@ -1684,6 +1685,8 @@ fn record_loop(
             // The stream only reports its end; the frames arrive through the sink's channel.
             match stream.recv(Duration::ZERO) {
                 Err(CaptureError::Closed) if sources.is_some() => pause_to = Some(window_closed()),
+                // The window recorded closed: the recording ends there, its file complete.
+                Err(CaptureError::Closed) => break,
                 Err(e) => {
                     failure = Some(e);
                     break;
@@ -1753,6 +1756,8 @@ fn record_loop(
                 }
             }
             Err(CaptureError::Closed) if sources.is_some() => pause_to = Some(window_closed()),
+            // The window recorded closed: the recording ends there, its file complete.
+            Err(CaptureError::Closed) => break,
             Err(e) => {
                 failure = Some(e);
                 break;
