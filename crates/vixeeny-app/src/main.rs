@@ -647,9 +647,55 @@ struct Recording {
     look: Option<Sender<Wake>>,
 }
 
+/// Hands what the daemon sends to the main loop, until the connection ends: then says the daemon is gone, so that the
+/// app ends too (a recording or a replay is finished first) rather than going on, out of reach, beside the app the
+/// daemon starts next.
+fn relay(mut recv: impl std::io::Read, tx: &Sender<Wake>) {
+    while let Ok(Some(mut msg)) = ipc::read_msg::<_, DaemonToApp>(&mut recv) {
+        // The overlay's shortcut again while the strip is open: it closes, nothing waits to open it once more.
+        if let DaemonToApp::RunAction { action: ActionId::OverlayToggle, frozen } = &mut msg
+            && side::dismiss_open()
+        {
+            if let Some(frozen) = frozen.take() {
+                vixeeny_capture::freeze::release(&frozen);
+            }
+            continue;
+        }
+        // A zone capture's shortcut again while its editor is open: it closes.
+        if let DaemonToApp::RunAction { action, frozen } = &mut msg
+            && action.freezes_screen()
+            && region::dismiss_open()
+        {
+            if let Some(frozen) = frozen.take() {
+                vixeeny_capture::freeze::release(&frozen);
+            }
+            continue;
+        }
+        // Frozen while another action runs: they would hide it, and the action that waits for its turn captures the
+        // screen itself (Vixeeny's own windows go on meanwhile).
+        if let DaemonToApp::RunAction { action, frozen } = &mut msg
+            && BUSY.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(frozen) = frozen.take()
+        {
+            vixeeny_capture::freeze::release(&frozen);
+            if action.freezes_screen() {
+                vixeeny_platform::own_windows::hold(false);
+            }
+        }
+        if tx.send(Wake::Daemon(msg)).is_err() {
+            // The main loop ended.
+            return;
+        }
+    }
+    tracing::info!("the daemon went away");
+    let _ = tx.send(Wake::DaemonGone);
+}
+
 /// What wakes the main loop.
 enum Wake {
     Daemon(DaemonToApp),
+    /// The connection to the daemon ended.
+    DaemonGone,
     /// The game of the replay closed.
     Look,
     /// A window came in front, or one of the game's showed or went (see `Recording::follow_pages`).
@@ -1124,44 +1170,7 @@ fn run() -> anyhow::Result<()> {
 
     let (tx, rx) = channel();
     let look = tx.clone();
-    std::thread::Builder::new().name("ipc-read".into()).spawn(move || {
-        let mut recv = &*reading;
-        while let Ok(Some(mut msg)) = ipc::read_msg::<_, DaemonToApp>(&mut recv) {
-            // The overlay's shortcut again while the strip is open: it closes, nothing waits to open it once more.
-            if let DaemonToApp::RunAction { action: ActionId::OverlayToggle, frozen } = &mut msg
-                && side::dismiss_open()
-            {
-                if let Some(frozen) = frozen.take() {
-                    vixeeny_capture::freeze::release(&frozen);
-                }
-                continue;
-            }
-            // A zone capture's shortcut again while its editor is open: it closes.
-            if let DaemonToApp::RunAction { action, frozen } = &mut msg
-                && action.freezes_screen()
-                && region::dismiss_open()
-            {
-                if let Some(frozen) = frozen.take() {
-                    vixeeny_capture::freeze::release(&frozen);
-                }
-                continue;
-            }
-            // Frozen while another action runs: they would hide it, and the action that waits for its turn captures the
-            // screen itself (Vixeeny's own windows go on meanwhile).
-            if let DaemonToApp::RunAction { action, frozen } = &mut msg
-                && BUSY.load(std::sync::atomic::Ordering::Acquire)
-                && let Some(frozen) = frozen.take()
-            {
-                vixeeny_capture::freeze::release(&frozen);
-                if action.freezes_screen() {
-                    vixeeny_platform::own_windows::hold(false);
-                }
-            }
-            if tx.send(Wake::Daemon(msg)).is_err() {
-                break;
-            }
-        }
-    })?;
+    std::thread::Builder::new().name("ipc-read".into()).spawn(move || relay(&*reading, &tx))?;
 
     eprintln!("vixeeny-app {} started for {first_action:?}", env!("CARGO_PKG_VERSION"));
     {
@@ -1220,7 +1229,7 @@ fn run() -> anyhow::Result<()> {
             }
             Ok(Wake::Daemon(DaemonToApp::ConfigChanged)) => {}
             // The daemon asked us to stop, or went away.
-            Ok(Wake::Daemon(DaemonToApp::Shutdown)) | Err(RecvTimeoutError::Disconnected) => {
+            Ok(Wake::Daemon(DaemonToApp::Shutdown) | Wake::DaemonGone) | Err(RecvTimeoutError::Disconnected) => {
                 return Ok(());
             }
             // Idle for long enough (or a parked replay expired): clean up parked file first; stay if still busy.
@@ -1247,7 +1256,8 @@ fn run() -> anyhow::Result<()> {
                             recording.report(&mut send, &config)?;
                             break true;
                         }
-                        Ok(Wake::Daemon(DaemonToApp::Shutdown)) | Err(RecvTimeoutError::Disconnected) => {
+                        Ok(Wake::Daemon(DaemonToApp::Shutdown) | Wake::DaemonGone)
+                        | Err(RecvTimeoutError::Disconnected) => {
                             return Ok(());
                         }
                         // Nothing an idle app acts on: the grace goes on.
@@ -1267,6 +1277,14 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The daemon gone (crashed, killed), the app hears it: it would go on recording, out of reach.
+    #[test]
+    fn the_end_of_the_daemon_connection_wakes_the_app() {
+        let (tx, rx) = channel();
+        relay(std::io::Cursor::new(Vec::new()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Wake::DaemonGone)));
+    }
 
     /// A replay that fails as soon as it starts is not started again and again, a notification each time.
     #[test]
