@@ -392,7 +392,7 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
                 if let Err(e) = self.spawner.spawn(id, action, frozen.as_ref(), self.tx.clone()) {
                     tracing::error!("cannot start the app: {e}");
                     // Feed the failure back so the state machine can recover.
-                    self.tx.send(Event::AppExited { id, success: false });
+                    self.tx.send(Event::AppExited { id, crashed: true });
                 }
             }
             Effect::SendToApp(DaemonToApp::RunAction { action, frozen }) => {
@@ -626,7 +626,7 @@ mod tests {
         rt.pump();
         assert_eq!(*spawned.lock().unwrap(), vec![(1, ActionId::CaptureFullscreen)]);
         // A capture without a delay starts at once.
-        events.send(Event::AppExited { id: 1, success: true });
+        events.send(Event::AppExited { id: 1, crashed: false });
         events.send(Event::Action(ActionId::CaptureRegion));
         rt.pump();
         assert_eq!(spawned.lock().unwrap().last(), Some(&(2, ActionId::CaptureRegion)));
@@ -790,17 +790,17 @@ mod tests {
         rt.pump();
         assert!(freezer.log.lock().unwrap().is_empty());
         // The settings app exits; a zone capture starts a new app with the frozen screens.
-        tx.send(Event::AppExited { id: 1, success: true });
+        tx.send(Event::AppExited { id: 1, crashed: false });
         tx.send(Event::Action(ActionId::CaptureRegion));
         rt.pump();
         assert_eq!(*freezer.log.lock().unwrap(), vec!["freeze"]);
         assert_eq!(spawned.lock().unwrap().last(), Some(&(2, ActionId::CaptureRegion)));
         assert!(rt.frozen.is_none());
         // Another app's exit leaves them; the exit of the one that has them removes them.
-        tx.send(Event::AppExited { id: 1, success: true });
+        tx.send(Event::AppExited { id: 1, crashed: false });
         rt.pump();
         assert_eq!(*freezer.log.lock().unwrap(), vec!["freeze"]);
-        tx.send(Event::AppExited { id: 2, success: false });
+        tx.send(Event::AppExited { id: 2, crashed: true });
         rt.pump();
         assert_eq!(*freezer.log.lock().unwrap(), vec!["freeze", "thaw"]);
     }
@@ -818,7 +818,7 @@ mod tests {
         assert_eq!(*freezer.log.lock().unwrap(), vec!["freeze"]);
         assert_eq!(spawned.lock().unwrap().len(), 1);
         assert!(rt.frozen.is_some());
-        tx.send(Event::AppExited { id: 1, success: false });
+        tx.send(Event::AppExited { id: 1, crashed: true });
         rt.pump();
         assert_eq!(*freezer.log.lock().unwrap(), vec!["freeze", "thaw"]);
         assert!(rt.frozen.is_none());

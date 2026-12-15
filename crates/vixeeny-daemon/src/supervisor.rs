@@ -82,8 +82,8 @@ impl Spawner for ProcessSpawner {
                     None => tracing::warn!("the app exited with code {code}"),
                 }
             }
-            let success = status.is_ok_and(|status| status.success());
-            tx.send(Event::AppExited { id, success });
+            let crashed = code.is_some_and(|c| c != 0 && vixeeny_platform::crash::describe_exit(c as u32).is_some());
+            tx.send(Event::AppExited { id, crashed });
         })?;
         Ok(())
     }

@@ -24,7 +24,9 @@ pub enum Event {
     /// An app process exited.
     AppExited {
         id: SpawnId,
-        success: bool,
+        /// By an exception (or it could not start): not ended by its own error, by the Task Manager or `taskkill`, nor
+        /// as Windows logs off.
+        crashed: bool,
     },
     TrayQuit,
     /// The process that released the shortcuts ended (the settings window, closed without giving them back: a crash).
@@ -133,7 +135,7 @@ impl Core {
                 self.ready = false;
                 self.reset_recording(&mut fx);
             }
-            Event::AppExited { id, success } => self.on_exit(id, success, &mut fx),
+            Event::AppExited { id, crashed } => self.on_exit(id, crashed, &mut fx),
             Event::Foreground(_) | Event::DelayEnded(_) => {}
         }
         if self.update_waiting && self.recording_state() == RecState::Idle && !fx.contains(&Effect::Quit) {
@@ -190,7 +192,7 @@ impl Core {
         }
     }
 
-    fn on_exit(&mut self, id: SpawnId, success: bool, fx: &mut Vec<Effect>) {
+    fn on_exit(&mut self, id: SpawnId, crashed: bool, fx: &mut Vec<Effect>) {
         if self.current != Some(id) {
             // An earlier app that was already replaced.
             return;
@@ -200,7 +202,9 @@ impl Core {
         self.ready = false;
         self.queued.clear();
         self.reset_recording(fx);
-        if !success && !self.exit_expected {
+        // Only a crash starts the last action again: one ended on purpose (a recording stopped by killing the app) must
+        // not start once more.
+        if crashed && !self.exit_expected {
             self.consecutive_crashes = self.consecutive_crashes.saturating_add(1);
             if self.consecutive_crashes <= MAX_CRASH_RESTARTS
                 && let Some(action) = self.last_action
@@ -286,7 +290,7 @@ mod tests {
         assert_eq!(core.handle(Event::Action(ActionId::CaptureRegion)), vec![spawn(2, ActionId::CaptureRegion)]);
         // The old process quits after the new one started: nothing happens, in particular no crash notification and the
         // new launch stays tracked.
-        assert!(core.handle(Event::AppExited { id: 1, success: false }).is_empty());
+        assert!(core.handle(Event::AppExited { id: 1, crashed: true }).is_empty());
         assert!(core.handle(Event::Action(ActionId::CaptureWindow)).is_empty());
     }
 
@@ -299,7 +303,7 @@ mod tests {
         assert_eq!(core.handle(Event::Action(ActionId::RecordToggle)), vec![run(ActionId::RecordToggle)]);
         // Its exit later is a crash again if it says nothing first: automatically restarted.
         core.handle(Event::AppDisconnected);
-        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![spawn(2, ActionId::RecordToggle)]);
+        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![spawn(2, ActionId::RecordToggle)]);
     }
 
     #[test]
@@ -307,7 +311,17 @@ mod tests {
         let mut core = ready_app();
         core.handle(Event::App(AppToDaemon::Idle));
         assert!(core.handle(Event::AppDisconnected).is_empty());
-        assert!(core.handle(Event::AppExited { id: 1, success: true }).is_empty());
+        assert!(core.handle(Event::AppExited { id: 1, crashed: false }).is_empty());
+        assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(2, ActionId::OpenSettings)]);
+    }
+
+    #[test]
+    fn an_app_ended_on_purpose_is_not_started_again() {
+        let mut core = ready_app();
+        assert_eq!(core.handle(Event::Action(ActionId::RecordToggle)), vec![run(ActionId::RecordToggle)]);
+        core.handle(Event::AppDisconnected);
+        // `taskkill`, the Task Manager: exit code 1, no exception.
+        assert!(core.handle(Event::AppExited { id: 1, crashed: false }).is_empty());
         assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(2, ActionId::OpenSettings)]);
     }
 
@@ -316,11 +330,11 @@ mod tests {
         let mut core = Core::new();
         assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(1, ActionId::OpenSettings)]);
         // 3 automatic restart attempts.
-        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![spawn(2, ActionId::OpenSettings)]);
-        assert_eq!(core.handle(Event::AppExited { id: 2, success: false }), vec![spawn(3, ActionId::OpenSettings)]);
-        assert_eq!(core.handle(Event::AppExited { id: 3, success: false }), vec![spawn(4, ActionId::OpenSettings)]);
+        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![spawn(2, ActionId::OpenSettings)]);
+        assert_eq!(core.handle(Event::AppExited { id: 2, crashed: true }), vec![spawn(3, ActionId::OpenSettings)]);
+        assert_eq!(core.handle(Event::AppExited { id: 3, crashed: true }), vec![spawn(4, ActionId::OpenSettings)]);
         // After 3 failed restarts, stop retrying and show the crash dialog with the data folder button.
-        assert_eq!(core.handle(Event::AppExited { id: 4, success: false }), vec![Effect::ShowCrashDialog]);
+        assert_eq!(core.handle(Event::AppExited { id: 4, crashed: true }), vec![Effect::ShowCrashDialog]);
         // A later user action starts fresh.
         assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(5, ActionId::OpenSettings)]);
     }
@@ -345,7 +359,7 @@ mod tests {
         );
         assert_eq!(core.handle(Event::AppDisconnected), vec![Effect::SetRecording(RecState::Idle)]);
         assert_eq!(core.recording_state(), RecState::Idle);
-        assert_eq!(core.handle(Event::AppExited { id: 1, success: false }), vec![spawn(2, ActionId::OpenSettings)]);
+        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![spawn(2, ActionId::OpenSettings)]);
     }
 
     #[test]
