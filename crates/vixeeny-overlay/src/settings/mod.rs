@@ -385,8 +385,8 @@ impl Inner {
             .or_else(|| self.env.machine.screens.first())
             .map_or((1920, 1080), |s| (s.width.max(1), s.height.max(1)));
         self.notice = match self.section {
-            Section::Recording => video_problems(&self.config, source, self.env.lang).join(" · "),
-            Section::Replay => replay_problems(&self.config, source, self.env.lang).join(" · "),
+            Section::Recording => video_problems(&self.config, source, &self.env).join(" · "),
+            Section::Replay => replay_problems(&self.config, source, &self.env).join(" · "),
             _ => String::new(),
         };
         self.page_changed = vixeeny_settings::differs(self.section, &self.config);

@@ -758,27 +758,28 @@ pub fn search(query: &str, env: &Env, config: &Config) -> Vec<Found> {
 
 /// Things wrong with the replay's own video settings, for the user to read (empty when fine or when it records with the
 /// videos').
-pub fn replay_problems(config: &Config, source: (u32, u32), lang: Lang) -> Vec<String> {
+pub fn replay_problems(config: &Config, source: (u32, u32), env: &Env) -> Vec<String> {
     if !config.replay.enabled || config.replay.same_as_video {
         return Vec::new();
     }
-    video_problems(&pages::replay_view(config), source, lang)
+    video_problems(&pages::replay_view(config), source, env)
 }
 
-/// Things wrong with the current video settings, for the user to read (empty when fine).
-pub fn video_problems(config: &Config, source: (u32, u32), lang: Lang) -> Vec<String> {
-    use vixeeny_encode::validate::{Context, Severity, validate};
+/// Things wrong with the current video settings, for the user to read (empty when fine): what the recorder refuses, on
+/// this computer's encoders once the probe ran, and a frame rate past what the codec is made for at that size.
+pub fn video_problems(config: &Config, source: (u32, u32), env: &Env) -> Vec<String> {
+    use vixeeny_encode::validate::{Context, validate};
     let Some(registry) = encoders::registry() else {
         return Vec::new();
     };
-    let ctx = Context { registry, source, probe: None };
+    let ctx = Context { registry, source, probe: env.probe.as_ref() };
     // The variable frame rate of older settings is not used any more.
     let profile = Video { vfr: false, ..config.video.clone() };
-    validate(&profile, &ctx)
-        .into_iter()
-        .filter(|i| i.severity == Severity::Error)
-        .map(|i| problem_text(&i.kind, lang))
-        .collect()
+    let mut texts: Vec<String> =
+        validate(&profile, &ctx).into_iter().map(|i| problem_text(&i.kind, env.lang)).collect();
+    // Two problems can read the same (an unknown encoder, and one not available).
+    texts.dedup();
+    texts
 }
 
 /// What a problem of the video settings means, for the user.
@@ -1680,10 +1681,35 @@ mod tests {
     #[test]
     fn bad_video_settings_are_reported() {
         let mut c = Config::default();
-        assert!(video_problems(&c, (1920, 1080), Lang::En).is_empty());
+        assert!(video_problems(&c, (1920, 1080), &env()).is_empty());
         c.video.container = "avi".into();
-        let problems = video_problems(&c, (1920, 1080), Lang::Fr);
+        let problems = video_problems(&c, (1920, 1080), &Env::new(Lang::Fr, "1"));
         assert!(problems.iter().any(|p| p.contains("conteneur")), "{problems:?}");
+    }
+
+    /// What depends on this computer's encoders is told too: the recording would refuse to start.
+    #[test]
+    fn an_encoder_too_small_for_the_screen_is_reported() {
+        use vixeeny_encode::probe::{EncoderProbe, FormatProbe, ProbeResult};
+        use vixeeny_encode::registry::Chroma;
+        let probe = ProbeResult {
+            encoders: vec![EncoderProbe {
+                id: "qsv_h264".into(),
+                adapter: Some(0),
+                formats: vec![FormatProbe { depth: 8, chroma: Chroma::C420, uhd: true, hdr: false }],
+                tools: None,
+                max: Some((4096, 4096)),
+            }],
+            ..ProbeResult::default()
+        };
+        let probed = env().with_probe(Some(probe), false);
+        let mut c = Config::default();
+        c.video.encoder_kind = "hardware".into();
+        c.video.encoder = "qsv_h264".into();
+        c.video.resolution = "source".into();
+        assert!(video_problems(&c, (3840, 2160), &probed).is_empty());
+        let problems = video_problems(&c, (5120, 1440), &probed);
+        assert!(problems.iter().any(|p| p.contains("4096")), "{problems:?}");
     }
 
     #[test]
