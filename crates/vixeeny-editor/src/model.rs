@@ -174,10 +174,14 @@ impl Annotation {
                 let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
                 let tol = style.width / 2.0 + HIT_TOLERANCE;
                 let (rx, ry) = ((rect.w / 2.0).max(0.5), (rect.h / 2.0).max(0.5));
+                let (x, y) = (p.x - cx, p.y - cy);
                 // Normalised radius: 1.0 on the outline.
-                let d = ((p.x - cx) / rx).hypot((p.y - cy) / ry);
-                let scale = rx.min(ry);
-                if *filled { (d - 1.0) * scale <= tol } else { ((d - 1.0) * scale).abs() <= tol }
+                let d = (x / rx).hypot(y / ry);
+                // Its slope where the point is turns it into a distance in pixels, the same all around the outline (the
+                // smaller radius alone made the long sides of a flat ellipse clickable far off them).
+                let slope = if d > 0.0 { (x / (rx * rx)).hypot(y / (ry * ry)) / d } else { 1.0 / rx.min(ry) };
+                let distance = (d - 1.0) / slope;
+                if *filled { distance <= tol } else { distance.abs() <= tol }
             }
             Self::Text { .. } | Self::Blur { .. } | Self::Pixelate { .. } => self.bounds().contains(p),
             Self::Marker { center, radius, .. } => p.distance(*center) <= radius + HIT_TOLERANCE,
@@ -301,6 +305,14 @@ mod tests {
         let f = Annotation::Ellipse { rect: Rect::new(0.0, 0.0, 100.0, 50.0), style: style(2.0), filled: true };
         assert!(f.hit(Point::new(50.0, 25.0)));
         assert!(!f.hit(Point::new(2.0, 2.0)));
+        // As far from the outline all around: the ends of a flat ellipse as its long sides.
+        let flat = Annotation::Ellipse { rect: Rect::new(0.0, 0.0, 400.0, 100.0), style: style(2.0), filled: false };
+        for (near, far) in
+            [((404.0, 50.0), (412.0, 50.0)), ((200.0, -4.0), (200.0, -12.0)), ((-4.0, 50.0), (-24.0, 50.0))]
+        {
+            assert!(flat.hit(Point::new(near.0, near.1)), "{near:?}");
+            assert!(!flat.hit(Point::new(far.0, far.1)), "{far:?}");
+        }
     }
 
     #[test]
