@@ -161,7 +161,7 @@ impl Bell {
 
 enum Mail {
     Lines(Vec<Line>),
-    Extra(String),
+    Extra(Section, String),
     Update(UpdateView),
     MicLevel(f32),
     Probe(Option<ProbeResult>),
@@ -186,8 +186,9 @@ impl PanelHandle {
         self.tx.send(Mail::Lines(lines));
     }
 
-    pub fn set_extra(&self, text: String) {
-        self.tx.send(Mail::Extra(text));
+    /// A line under the rows of `section`, until another page is opened from it.
+    pub fn set_extra(&self, section: Section, text: String) {
+        self.tx.send(Mail::Extra(section, text));
     }
 
     pub fn set_update(&self, view: UpdateView) {
@@ -306,7 +307,7 @@ struct Inner {
     update: UpdateView,
     notes_open: bool,
     about_lines: Vec<Line>,
-    extra: String,
+    extra: (Section, String),
     on_change: Option<ChangeCb>,
     on_browse: Option<BrowseCb>,
     on_page_action: Option<ActionCb>,
@@ -568,7 +569,7 @@ impl Inner {
             update: &self.update,
             notes_open: self.notes_open,
             about_lines: &self.about_lines,
-            extra: &self.extra,
+            extra: if self.extra.0 == self.section { &self.extra.1 } else { "" },
             now,
         };
         let mut out = None;
@@ -586,7 +587,7 @@ impl Inner {
             self.sb_content_h = out.content_h;
             self.max_scroll = (out.content_h - out.view_h).max(0.0);
             if let Some(off) = self.scroll_pending.take() {
-                let clamped = off.clamp(0.0, self.max_scroll);
+                let clamped = (off + out.rows_top).clamp(0.0, self.max_scroll);
                 self.scroll_y = clamped;
                 self.scroll_target = clamped;
                 // Repaint immediately at the target scroll offset so frame 1 lands on the highlighted row.
@@ -631,12 +632,14 @@ impl Inner {
         if self.section != section {
             self.anim.kick("page:rise", 8.0, 0.0, 260, Ease::Page, Instant::now());
         }
+        if self.extra.0 == self.section {
+            self.extra.1.clear();
+        }
         self.section = section;
         self.scroll_y = 0.0;
         self.scroll_target = 0.0;
         self.highlight_id = None;
         self.shortcut_error = None;
-        self.extra.clear();
         self.rebuild_rows(false);
         if matches!(section, Section::Recording | Section::Replay) && !self.audio_loaded {
             self.audio_loaded = true;
@@ -756,9 +759,7 @@ impl Inner {
                     self.rebuild_rows(false);
                 }
                 if let Some(off) = row_scroll_offset(&self.rows_cache, &id, self.scale) {
-                    let extra_top = (if !self.notice.is_empty() { 60.0 * self.scale } else { 0.0 })
-                        + (if sec == Section::Updates { 92.0 * self.scale } else { 0.0 });
-                    self.scroll_pending = Some(off + extra_top);
+                    self.scroll_pending = Some(off);
                 }
                 self.highlight_id = Some(id);
                 self.anim.kick("row:flash", 1.0, 0.0, 600, Ease::Out, Instant::now());
@@ -832,7 +833,7 @@ impl Inner {
                     && let Value::Int(cur) = row.value(&self.config)
                 {
                     let step = step.max(1);
-                    let next = if inc { (cur + step).min(max) } else { (cur - step).max(min) };
+                    let next = if inc { cur.saturating_add(step).min(max) } else { cur.saturating_sub(step).max(min) };
                     if next != cur && row.apply(&mut self.config, Value::Int(next)).is_ok() {
                         self.notify_change();
                     }
@@ -893,15 +894,15 @@ impl Inner {
                     self.notify_change();
                 }
             }
-            Target::RowCornerCustom(id) => {
+            Target::RowCornerCustom(id, top, height) => {
                 let u = self.scale;
                 let margin = (10.0 * u).round();
                 let pw = (34.0 * u).round();
                 let ph = (20.0 * u).round();
                 let usable_w = (rect.w - pw - 2.0 * margin).max(1.0);
-                let usable_h = (rect.h - ph - 2.0 * margin).max(1.0);
+                let usable_h = (height as f32 - ph - 2.0 * margin).max(1.0);
                 let fx = ((pt.0 - rect.x - margin - pw * 0.5) / usable_w).clamp(0.0, 1.0);
-                let fy = ((pt.1 - rect.y - margin - ph * 0.5) / usable_h).clamp(0.0, 1.0);
+                let fy = ((pt.1 - top as f32 - margin - ph * 0.5) / usable_h).clamp(0.0, 1.0);
                 let val = format!("custom:{}:{}", (fx * 1000.0).round() as u32, (fy * 1000.0).round() as u32);
                 if let Some(row) = find_row(&self.rows_cache, &id)
                     && row.apply(&mut self.config, Value::Text(val)).is_ok()
@@ -1486,7 +1487,7 @@ impl SettingsPanel {
             update: UpdateView::default(),
             notes_open: true,
             about_lines: Vec::new(),
-            extra: String::new(),
+            extra: (Section::General, String::new()),
             on_change: None,
             on_browse: None,
             on_page_action: None,
@@ -1504,7 +1505,7 @@ impl SettingsPanel {
             let mut s = st.borrow_mut();
             match mail {
                 Mail::Lines(lines) => s.about_lines = lines,
-                Mail::Extra(text) => s.extra = text,
+                Mail::Extra(section, text) => s.extra = (section, text),
                 Mail::Update(view) => s.update = view,
                 Mail::MicLevel(level) => {
                     if (s.mic_level - level).abs() < 1e-3 {
@@ -1707,6 +1708,7 @@ impl SettingsPanel {
         {
             let mut s = self.inner.borrow_mut();
             let st = Rc::clone(&self.inner);
+            let hwnd = s.popup.hwnd;
             s.popup.on_message(move |msg, wparam, lparam| {
                 if msg == WM_NCACTIVATE {
                     // Accept the activation change without letting `DefWindowProcW` paint native DWM caption buttons
@@ -1720,21 +1722,20 @@ impl SettingsPanel {
                 if msg == WM_NCCALCSIZE && wparam.0 != 0 {
                     // Remove the default non-client title bar while keeping Windows 11 rounded corners and Snap Assist.
                     // When maximized, inset by the invisible frame thickness so caption buttons stay fully on screen.
-                    if let Ok(s) = st.try_borrow() {
-                        // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
-                        unsafe {
-                            if IsZoomed(s.popup.hwnd).as_bool() {
-                                let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
-                                if !params.is_null() {
-                                    let dpi = GetDpiForWindow(s.popup.hwnd).max(96);
-                                    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-                                    let fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad;
-                                    let fy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
-                                    (*params).rgrc[0].left += fx;
-                                    (*params).rgrc[0].top += fy;
-                                    (*params).rgrc[0].right -= fx;
-                                    (*params).rgrc[0].bottom -= fy;
-                                }
+                    // Without the window's state: its own button maximizes it while the state is in use.
+                    // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
+                    unsafe {
+                        if IsZoomed(hwnd).as_bool() {
+                            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+                            if !params.is_null() {
+                                let dpi = GetDpiForWindow(hwnd).max(96);
+                                let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                                let fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad;
+                                let fy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
+                                (*params).rgrc[0].left += fx;
+                                (*params).rgrc[0].top += fy;
+                                (*params).rgrc[0].right -= fx;
+                                (*params).rgrc[0].bottom -= fy;
                             }
                         }
                     }
@@ -1839,6 +1840,10 @@ impl SettingsPanel {
                         let active = (wparam.0 & 0xffff) != 0;
                         if s.active != active {
                             s.active = active;
+                            // The shortcuts of Vixeeny wait while one is typed: not while another window is used.
+                            if !active {
+                                s.set_recording(None);
+                            }
                             let _ = s.paint();
                         }
                         None

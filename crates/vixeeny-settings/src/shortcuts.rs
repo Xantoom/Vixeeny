@@ -44,7 +44,8 @@ pub fn set(config: &mut Config, action: ActionId, slot: usize, text: &str) -> Re
     } else {
         let hotkey = Hotkey::parse(text).map_err(Refusal::Invalid)?;
         for (other, texts) in config.hotkeys.bindings() {
-            for (index, used) in texts.iter().enumerate() {
+            // Those past the slots are not used, nor shown.
+            for (index, used) in texts.iter().take(MAX_PER_ACTION).enumerate() {
                 if other == action && index == slot {
                     continue; // the slot being replaced
                 }
@@ -133,6 +134,14 @@ mod tests {
         assert_eq!(c.hotkeys.replay_toggle.len(), 2);
         set(&mut c, ActionId::ReplayToggle, 0, "").unwrap();
         assert_eq!(c.hotkeys.replay_toggle, ["Alt+F9"]);
+    }
+
+    #[test]
+    fn a_shortcut_past_the_slots_shown_is_free() {
+        let mut c = Config::default();
+        c.hotkeys.replay_toggle = ["Alt+F7", "Alt+F8", "Alt+F9"].map(String::from).into();
+        set(&mut c, ActionId::ReplayToggle, 0, "Alt+F9").unwrap();
+        assert_eq!(c.hotkeys.replay_toggle, ["Alt+F9", "Alt+F8"]);
     }
 
     #[test]

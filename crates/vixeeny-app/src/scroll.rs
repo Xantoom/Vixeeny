@@ -330,7 +330,7 @@ pub fn run(config: &Config, snapshot: Snapshot, zone: PhysicalRect) -> anyhow::R
         let settings = CaptureSettings {
             monitor: monitor.clone(),
             rect: relative,
-            max_height: config.scrolling.max_height.max(100),
+            max_height: config.scrolling.max_height.clamp(100, 100_000),
             show_cursor: config.image.scrolling.show_cursor,
         };
         std::thread::Builder::new().name("scroll-capture".into()).spawn(move || {

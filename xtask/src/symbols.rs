@@ -69,7 +69,8 @@ impl Map {
 
 /// `Vixeeny.exe` → `Vixeeny.map`.
 pub fn map_name(program: &str) -> String {
-    format!("{}.map", program.strip_suffix(".exe").unwrap_or(program))
+    let name = program.len().checked_sub(4).and_then(|at| program.split_at_checked(at));
+    format!("{}.map", name.filter(|(_, end)| end.eq_ignore_ascii_case(".exe")).map_or(program, |(name, _)| name))
 }
 
 /// The map of `program` in `source`, a folder of maps or a symbols archive; `None` when it holds none for it.
@@ -229,6 +230,7 @@ mod tests {
     #[test]
     fn the_map_of_a_program_is_named_after_it() {
         assert_eq!(map_name("Vixeeny.exe"), "Vixeeny.map");
+        assert_eq!(map_name("VIXEENY.EXE"), "VIXEENY.map");
         assert_eq!(map_name("vixeeny-app.exe"), "vixeeny-app.map");
     }
 }

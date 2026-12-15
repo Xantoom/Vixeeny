@@ -59,7 +59,8 @@ pub(super) enum Target {
     RowPreview(String),
     RowEdge(String, String),
     RowCorner(String, String),
-    RowCornerCustom(String),
+    /// The row, then the top and the height of its whole picture: the part in view may be shorter.
+    RowCornerCustom(String, i32, i32),
     RowSwatch(String, String),
     FlyoutItem(usize),
     ShortcutRecord(ActionId, usize),
@@ -140,6 +141,8 @@ pub(super) struct PaintOutput {
     pub sb_track: Box2,
     pub content_h: f32,
     pub view_h: f32,
+    /// Where the rows start under the top of the page (a notice, the state of the update are above them).
+    pub rows_top: f32,
 }
 
 fn section_icon(s: Section) -> &'static str {
@@ -245,7 +248,9 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
     let body_hits_start = hits.len();
     let body_tips_start = tip_zones.len();
     let view_y = (body_top, hf);
-    let mut y = body_top + page_y_off - inp.scroll_y;
+    let page_y = body_top + page_y_off - inp.scroll_y;
+    let mut y = page_y;
+    let mut rows_top = 0.0;
 
     if !inp.search_query.trim().is_empty() {
         y = paint_search_results(c, inp, col_x, y, col_w, &mut hits)?;
@@ -254,6 +259,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
             y = paint_info_bar(c, t, u, col_x, y, col_w, inp.notice)?;
             y += 16.0 * u;
         }
+        rows_top = y - page_y;
         match inp.section {
             Section::Shortcuts => {
                 y = paint_shortcuts(c, inp, (col_x, y, col_w), view_y, &mut hits, &mut tip_zones)?;
@@ -264,6 +270,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
             Section::Updates => {
                 y = paint_update_card(c, inp, anim, col_x, y, col_w, &mut hits)?;
                 y += 20.0 * u;
+                rows_top = y - page_y;
                 y = paint_rows(c, inp, anim, (col_x, y, col_w), view_y, &mut hits, &mut tip_zones)?;
                 if !inp.update.notes.is_empty() {
                     y += 20.0 * u;
@@ -345,7 +352,7 @@ pub(super) fn paint(c: &Canvas<'_>, inp: &PaintInput<'_>, anim: &mut Animator) -
         paint_tooltip(c, t, u, anchor, &text, wf, hf)?;
     }
 
-    Ok(PaintOutput { hits, flyout_hits, tip_zones, sb_track, content_h, view_h })
+    Ok(PaintOutput { hits, flyout_hits, tip_zones, sb_track, content_h, view_h, rows_top })
 }
 
 fn paint_caption_buttons(
@@ -1068,7 +1075,7 @@ fn paint_row(
                     if enabled && allow_custom {
                         hits.push(Hit {
                             rect: sb,
-                            target: Target::RowCornerCustom(row.id.clone()),
+                            target: Target::RowCornerCustom(row.id.clone(), sb.y.round() as i32, sb.h.round() as i32),
                             slider_range: None,
                         });
                     }
@@ -1123,7 +1130,7 @@ fn paint_row(
                 _ => *min,
             };
             let span = (*max - *min).max(1) as f32;
-            let raw_frac = (n - *min) as f32 / span;
+            let raw_frac = n.clamp(*min, (*max).max(*min)).saturating_sub(*min) as f32 / span;
             let target = Target::RowSlider(row.id.clone());
             let st = ctrl_state(&target, inp.hover, inp.pressed, enabled);
             let frac = anim.target(

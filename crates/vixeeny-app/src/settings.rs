@@ -286,10 +286,10 @@ fn grant_admin(handle: &PanelHandle, lang: Lang) {
         match result {
             Ok(true) => handle.close(),
             // The user said no to Windows.
-            Ok(false) => handle.set_extra(String::new()),
+            Ok(false) => handle.set_extra(Section::General, String::new()),
             Err(e) => {
                 tracing::error!("administrator's rights: {e:#}");
-                handle.set_extra(format!("{e:#}"));
+                handle.set_extra(Section::General, format!("{e:#}"));
             }
         }
     });
@@ -307,10 +307,13 @@ fn start_granting(handle: &PanelHandle, lang: Lang) -> anyhow::Result<bool> {
             let percent = (done * 100).checked_div(total).unwrap_or(0);
             if percent != shown {
                 shown = percent;
-                handle.set_extra(tr(Key::SetAdminDownloading, lang).replace("{percent}", &percent.to_string()));
+                handle.set_extra(
+                    Section::General,
+                    tr(Key::SetAdminDownloading, lang).replace("{percent}", &percent.to_string()),
+                );
             }
         })?;
-        handle.set_extra(String::new());
+        handle.set_extra(Section::General, String::new());
         // For all users, without its pages: it moves Vixeeny and starts it again.
         elevation::run_as_admin(&setup.path, "/ALLUSERS /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL")
     };
@@ -629,7 +632,6 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
             match section {
                 Section::About => {
                     handle.set_lines(about_lines(lang));
-                    handle.set_extra(String::new());
                 }
                 Section::Updates => {
                     let checked = update_state().checked_at;
@@ -686,7 +688,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                             Ok(_) => tr(Key::AboutReportReady, lang).to_owned(),
                             Err(e) => format!("{e:#}"),
                         };
-                        handle.set_extra(message);
+                        handle.set_extra(Section::About, message);
                     });
                 }
                 // Shipped beside the programs.

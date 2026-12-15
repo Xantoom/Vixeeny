@@ -1513,6 +1513,79 @@ mod tests {
         assert!(!after.iter().any(|i| i == "p:rc.quality"));
         assert!(after.iter().any(|i| i == "p:rc.bitrate"));
         assert!(after.iter().any(|i| i == "p:rc.maxrate"));
+        // The ceiling shown is the one encoded: never under the bitrate.
+        c.video.params.insert("rc.bitrate".into(), "30000".into());
+        assert_eq!(row(&rows(Section::Recording, &env(), &c), "p:rc.maxrate").value(&c), Value::Int(30_000));
+    }
+
+    #[test]
+    fn an_encoder_this_computer_lacks_shows_as_the_one_that_records() {
+        let mut c = Config::default();
+        c.video.encoder = "nvenc_av1".into();
+        let video = rows(Section::Recording, &with_nvenc(), &c);
+        assert_eq!(row(&video, "encoder").value(&c), Value::Text("nvenc_h264".into()));
+        // Without any hardware encoder, the kind follows the software one chosen; the hardware one waits aside.
+        let none = env().with_probe(Some(vixeeny_encode::probe::ProbeResult::default()), false);
+        row(&rows(Section::Recording, &none, &c), "encoder").apply(&mut c, Value::Text("libx265".into())).unwrap();
+        assert_eq!((c.video.encoder_kind.as_str(), c.video.encoder.as_str()), ("software", "libx265"));
+        assert_eq!(c.video.encoder_by_kind["hardware"], "nvenc_av1");
+    }
+
+    #[test]
+    fn the_kind_of_encoder_waits_for_the_search_to_end() {
+        let c = Config::default();
+        let looking = env().with_probe(None, true);
+        assert!(row(&rows(Section::Recording, &looking, &c), "encoder_kind").greyed);
+        assert!(!row(&rows(Section::Recording, &with_nvenc(), &c), "encoder_kind").greyed);
+    }
+
+    #[test]
+    fn a_replay_whose_encoders_could_not_be_looked_for_can_still_be_turned_off() {
+        let mut c = Config::default();
+        c.replay.enabled = true;
+        let replay = rows(Section::Replay, &env(), &c);
+        let switch = row(&replay, "replay_enabled");
+        assert!(!switch.warning.is_empty() && !switch.greyed);
+        switch.apply(&mut c, Value::Bool(false)).unwrap();
+        assert!(!c.replay.enabled);
+    }
+
+    #[test]
+    fn a_picture_ratio_of_the_settings_file_is_shown_and_kept() {
+        let mut c = Config::default();
+        c.video.aspect = "4:3".into();
+        let video = rows(Section::Recording, &env(), &c);
+        let aspect = row(&video, "aspect");
+        assert_eq!(aspect.value(&c), Value::Text("4:3".into()));
+        aspect.apply(&mut c, Value::Text("4:3".into())).unwrap();
+        assert_eq!(c.video.aspect, "4:3");
+    }
+
+    #[test]
+    fn programs_are_the_same_however_their_case_is_written() {
+        let mut c = Config::default();
+        c.replay.enabled = true;
+        c.replay.always = vec!["Game.exe".into()];
+        let program = AudioEntry { id: "game.exe".into(), name: "Game".into(), icon: None };
+        let e = env().with_open(["games".to_owned()].into()).with_audio(AudioDevices {
+            programs: vec![program],
+            games: vec!["game.exe".into()],
+            ..AudioDevices::default()
+        });
+        let replay = rows(Section::Replay, &e, &c);
+        assert_eq!(replay.iter().filter(|r| r.id.starts_with("game:")).count(), 1);
+        let game = row(&replay, "game:game.exe");
+        assert_eq!(game.value(&c), Value::Text("always".into()));
+        game.apply(&mut c, Value::Text("auto".into())).unwrap();
+        assert!(c.replay.always.is_empty());
+    }
+
+    #[test]
+    fn the_disk_alert_of_the_videos_goes_with_the_recording_widget() {
+        let mut c = Config::default();
+        assert!(has(Section::Recording, &c, "disk_alert:videos"));
+        c.recording_widget.enabled = false;
+        assert!(!has(Section::Recording, &c, "disk_alert:videos"));
     }
 
     #[test]

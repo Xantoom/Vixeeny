@@ -444,7 +444,13 @@ fn choose_encoder<'a>(
     size: (u32, u32),
     needs: validate::Needs,
 ) -> anyhow::Result<&'a Encoder> {
-    if profile.encoder == "auto" {
+    // One this computer does not have (settings from another one, a graphics card changed): the best of its kind, as
+    // the settings show.
+    let missing = |probe: &ProbeResult| {
+        registry.get(&profile.encoder).is_some_and(|e| e.kind != Kind::Software)
+            && !probe.is_available(&profile.encoder)
+    };
+    if profile.encoder == "auto" || probe.is_some_and(missing) {
         let family = Family::from_name(&profile.auto_codec);
         // The kind the user chose: software never picks a GPU encoder.
         if profile.encoder_kind == "software" {
@@ -1889,6 +1895,30 @@ mod tests {
 
     /// The buffer of a closed game, asked for while it is still written: saved under the name it was given, once
     /// written.
+    #[test]
+    fn an_encoder_this_computer_lacks_gives_way_to_one_it_has() {
+        use vixeeny_encode::probe::{EncoderProbe, FormatProbe};
+        let registry = Registry::builtin().unwrap();
+        let probe = ProbeResult {
+            encoders: vec![EncoderProbe {
+                id: "nvenc_h264".into(),
+                adapter: Some(0),
+                formats: vec![FormatProbe { depth: 8, chroma: Chroma::C420, uhd: true, hdr: false }],
+                tools: None,
+                max: None,
+            }],
+            ..ProbeResult::default()
+        };
+        let needs = validate::Needs { container: None, chroma: Chroma::C420, hdr: false };
+        let chosen = |encoder: &str| {
+            let profile = config::Video { encoder: encoder.into(), ..config::Video::default() };
+            choose_encoder(&registry, &profile, Some(&probe), (1920, 1080), needs).map(|e| e.id.clone()).ok()
+        };
+        assert_eq!(chosen("nvenc_av1").as_deref(), Some("nvenc_h264"));
+        assert_eq!(chosen("libx265").as_deref(), Some("libx265"));
+        assert_eq!(chosen("no-such-encoder"), None);
+    }
+
     #[test]
     fn a_parked_replay_is_saved_once_written() {
         let dir = scratch("parked-saved");

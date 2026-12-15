@@ -619,6 +619,10 @@ fn param_row(id: String, label: String, kind: Kind, key: String, default: String
     )
 }
 
+fn number_of(row: &Row, config: &Config) -> i64 {
+    if let Value::Int(n) = row.value(config) { n } else { 0 }
+}
+
 /// The options of the encoder set by hand: the rate control (only the fields of the chosen mode) and the speed /
 /// quality preset, then the encoder's other parameters (the expert ones).
 fn custom_rows(env: &Env, config: &Config, encoder: &str) -> (Vec<Row>, Vec<Row>) {
@@ -675,6 +679,15 @@ fn custom_rows(env: &Env, config: &Config, encoder: &str) -> (Vec<Row>, Vec<Row>
         rate(rate_keys::BITRATE, DEFAULT_BITRATE);
         if rc.uses(mode, "{maxrate}") {
             rate(rate_keys::MAXRATE, DEFAULT_MAXRATE);
+            // Never under the bitrate, as it is encoded.
+            if let [.., bitrate, maxrate] = rows.as_mut_slice() {
+                let own = std::mem::replace(&mut maxrate.get, Box::new(|_| Value::Int(0)));
+                let floor = number_of(bitrate, config);
+                maxrate.get = Box::new(move |c| match own(c) {
+                    Value::Int(n) => Value::Int(n.max(floor)),
+                    other => other,
+                });
+            }
         }
     }
     let mut expert = Vec::new();
@@ -785,14 +798,16 @@ fn video(env: &Env, config: &Config) -> Vec<Row> {
         video_extension(&config.video.container),
     ));
     rows.extend(video_settings(env, config, false));
-    // The widget's warning sign.
-    rows.extend(disk_alert_rows(
-        env,
-        "videos",
-        |c| &c.disk_alert.recordings,
-        |c| &mut c.disk_alert.recordings,
-        config.disk_alert.recordings.enabled,
-    ));
+    // The widget's warning sign. Shown by the recording widget: nothing to set without it.
+    if config.recording_widget.enabled {
+        rows.extend(disk_alert_rows(
+            env,
+            "videos",
+            |c| &c.disk_alert.recordings,
+            |c| &mut c.disk_alert.recordings,
+            config.disk_alert.recordings.enabled,
+        ));
+    }
     rows
 }
 
@@ -823,10 +838,17 @@ fn video_settings(env: &Env, config: &Config, replay: bool) -> Vec<Row> {
             vec![
                 opt("source", t(Key::OptAspectScreen).replace("{ratio}", &ratio)),
                 opt("16:9", t(Key::OptAspectCrop).replace("{ratio}", "16:9")),
-            ],
-            |c| match c.video.aspect.as_str() {
-                "16:9" => "16:9".to_owned(),
-                _ => "source".to_owned(),
+            ]
+            .into_iter()
+            // Another ratio, written in the settings file.
+            .chain(
+                (profile.aspect != "16:9" && validate::aspect(&profile.aspect).is_some())
+                    .then(|| opt(&profile.aspect, t(Key::OptAspectCrop).replace("{ratio}", &profile.aspect))),
+            )
+            .collect(),
+            |c| {
+                let own = &c.video.aspect;
+                if validate::aspect(own).is_some() { own.clone() } else { "source".to_owned() }
             },
             |c, v| c.video.aspect = v,
         );
@@ -908,7 +930,16 @@ fn video_settings(env: &Env, config: &Config, replay: bool) -> Vec<Row> {
     );
     // The replay always records on the graphics card (see `Config::replay_video`).
     if !replay {
-        rows.push(if no_hardware { crate::greyed(crate::warned(kind, t(Key::SetNoHardware))) } else { kind });
+        // While the hardware encoders are looked for, the options set by hand would change without the encoder they go
+        // with.
+        let looking = env.detecting && env.probe.is_none();
+        rows.push(if no_hardware {
+            crate::greyed(crate::warned(kind, t(Key::SetNoHardware)))
+        } else if looking {
+            crate::greyed(kind)
+        } else {
+            kind
+        });
     }
     let recommended = encoders::best(env, hardware, &profile.auto_codec).map(|e| e.id.clone());
     // One section per maker when there are several chips (a graphics card and the processor's).
@@ -926,6 +957,7 @@ fn video_settings(env: &Env, config: &Config, replay: bool) -> Vec<Row> {
     }
     let shown = current.clone();
     let resolved = current.clone();
+    let listed: Vec<String> = list.iter().map(|e| e.id.clone()).collect();
     if list.is_empty() {
         // Nothing to choose from yet: the hardware encoders are being looked for.
         rows.push(info("encoder", t(Key::SetEncoder), t(Key::SetDetecting)));
@@ -935,16 +967,22 @@ fn video_settings(env: &Env, config: &Config, replay: bool) -> Vec<Row> {
             t(Key::SetEncoder),
             Kind::Choice(options),
             Box::new(move |c| {
-                // `auto` (older files) shows the encoder it resolves to.
-                let own = c.video.encoder.clone();
-                Value::Text(if own == "auto" { shown.clone().unwrap_or_default() } else { own })
+                // `auto` (older files), or one this computer does not have: the encoder that records.
+                let own = &c.video.encoder;
+                Value::Text(if listed.contains(own) { own.clone() } else { shown.clone().unwrap_or_default() })
             }),
             Box::new(move |c, v| match v {
                 Value::Text(id) => {
                     // The one `auto` already stands for: still `auto`.
                     if !(c.video.encoder == "auto" && resolved.as_deref() == Some(id.as_str())) {
                         switch_params(c, resolved.as_deref(), Some(&id), advised_preset);
-                        c.video.encoder = id;
+                        let left = std::mem::replace(&mut c.video.encoder, id);
+                        // A computer without a hardware encoder: the kind follows the software one chosen.
+                        let kind = if hardware { "hardware" } else { "software" };
+                        if c.video.encoder_kind != kind {
+                            let was = std::mem::replace(&mut c.video.encoder_kind, kind.into());
+                            c.video.encoder_by_kind.insert(was, left);
+                        }
                     }
                     Ok(())
                 }
@@ -1244,11 +1282,11 @@ fn program_row(spec: String, label: String, icon: Option<crate::Icon>) -> Row {
         format!("src:{spec}"),
         label,
         Kind::Toggle,
-        Box::new(move |c| Value::Bool(c.video.audio.sources.contains(&read))),
+        Box::new(move |c| Value::Bool(c.video.audio.sources.iter().any(|s| s.eq_ignore_ascii_case(&read)))),
         Box::new(move |c, v| match v {
             Value::Bool(on) => {
                 let sources = &mut c.video.audio.sources;
-                sources.retain(|s| *s != spec);
+                sources.retain(|s| !s.eq_ignore_ascii_case(&spec));
                 if on {
                     sources.push(spec.clone());
                 }
@@ -1359,7 +1397,7 @@ fn audio(env: &Env, config: &Config) -> Vec<Row> {
                 rows.push(nested(program_row(format!("app:{}", p.id), p.name.clone(), p.icon.clone())));
             }
             for spec in chosen.iter().filter(|s| s.starts_with("app:")) {
-                if !env.audio.programs.iter().any(|p| format!("app:{}", p.id) == *spec) {
+                if !env.audio.programs.iter().any(|p| format!("app:{}", p.id).eq_ignore_ascii_case(spec)) {
                     let label = format!("{} ({})", absent_label(spec), t(Key::SrcClosed));
                     rows.push(nested(program_row(spec.clone(), label, None)));
                 }
@@ -1527,6 +1565,12 @@ pub fn replay(env: &Env, config: &Config) -> Vec<Row> {
         off.get = Box::new(|_| Value::Bool(false));
         return vec![off];
     }
+    // The search for them failed: one chosen by hand may still work.
+    let enabled = if env.probe.is_none() && !encoders::hardware_possible(env) {
+        crate::warned(enabled, t(Key::SetReplayNoHardware))
+    } else {
+        enabled
+    };
     // The rest only matters while the replay runs.
     if !config.replay.enabled {
         return vec![enabled];
@@ -1789,7 +1833,7 @@ fn game_rows(env: &Env, config: &Config) -> Vec<Row> {
         rows.push(nested(info("no_games", t(Key::GameNoneOpen), String::new())));
     }
     for exe in config.replay.always.iter().chain(&config.replay.never) {
-        if !programs.iter().any(|(id, ..)| id == exe) {
+        if !programs.iter().any(|(id, ..)| id.eq_ignore_ascii_case(exe)) {
             programs.push((exe.clone(), exe.trim_end_matches(".exe").to_owned(), None));
         }
     }
@@ -1805,9 +1849,9 @@ fn game_rows(env: &Env, config: &Config) -> Vec<Row> {
             ]),
             Box::new(move |c| {
                 Value::Text(
-                    if c.replay.always.contains(&read) {
+                    if listed(&c.replay.always, &read) {
                         "always"
-                    } else if c.replay.never.contains(&read) {
+                    } else if listed(&c.replay.never, &read) {
                         "never"
                     } else {
                         "auto"
@@ -1819,8 +1863,8 @@ fn game_rows(env: &Env, config: &Config) -> Vec<Row> {
                 let Value::Text(v) = v else {
                     return Err(Invalid);
                 };
-                c.replay.always.retain(|e| *e != exe);
-                c.replay.never.retain(|e| *e != exe);
+                c.replay.always.retain(|e| !e.eq_ignore_ascii_case(&exe));
+                c.replay.never.retain(|e| !e.eq_ignore_ascii_case(&exe));
                 match v.as_str() {
                     "always" => c.replay.always.push(exe.clone()),
                     "never" => c.replay.never.push(exe.clone()),
@@ -1834,6 +1878,11 @@ fn game_rows(env: &Env, config: &Config) -> Vec<Row> {
         rows.push(nested(r));
     }
     rows
+}
+
+/// Whether `programs` names `exe` (Windows does not tell the case of a file's name).
+fn listed(programs: &[String], exe: &str) -> bool {
+    programs.iter().any(|p| p.eq_ignore_ascii_case(exe))
 }
 
 /// How big the replay will be with the video settings, and where `auto` keeps it. `None` while the encoder is not
@@ -1857,6 +1906,8 @@ fn replay_estimate(env: &Env, config: &Config) -> Option<String> {
     );
     let key = match config.replay.storage.as_str() {
         "ram" | "disk" => Key::ReplayEstimate,
+        // Not read yet.
+        _ if env.machine.ram_bytes == 0 => Key::ReplayEstimate,
         _ if replay::fits_in_ram(bytes, env.machine.ram_bytes) => Key::ReplayEstimateRam,
         _ => Key::ReplayEstimateDisk,
     };
@@ -1914,7 +1965,7 @@ pub fn notifications(env: &Env, config: &Config) -> Vec<Row> {
     ));
     rows.push(Row {
         detail: t(Key::SetNotifyDurationDetail),
-        suffix: " s".into(),
+        unit: t(Key::UnitSeconds),
         ..slider(
             "notify_duration",
             t(Key::SetNotifyDuration),

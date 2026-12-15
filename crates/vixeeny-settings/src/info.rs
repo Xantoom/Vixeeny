@@ -10,11 +10,16 @@ use crate::encoders;
 
 /// The info of the row `id`, in the language of `env` (`None`: nothing to add).
 pub fn info(id: &str, env: &Env, config: &Config) -> Option<String> {
+    info_of(id, env, config, false)
+}
+
+/// `replay`: the row is about the replay's own video settings.
+fn info_of(id: &str, env: &Env, config: &Config, replay: bool) -> Option<String> {
     let fr = env.lang == Lang::Fr;
     let pick = |en: &str, f: &str| Some(if fr { f } else { en }.to_owned());
     // The replay's video and sound rows say what the videos' do, about the replay's own settings.
     if let Some(id) = id.strip_prefix(crate::pages::REPLAY_PREFIX) {
-        return info(id, env, &crate::pages::replay_view(config));
+        return info_of(id, env, &crate::pages::replay_view(config), true);
     }
     if let Some((kind, id)) = id.strip_prefix("image:").and_then(|id| id.split_once(':')) {
         if kind == "defaults" {
@@ -29,8 +34,8 @@ pub fn info(id: &str, env: &Env, config: &Config) -> Option<String> {
     let key = id;
     if id == "template" || id.starts_with("template:") {
         return pick(
-            "The name given to each file.\n{app}: the app's name.\n{date}: the day of the capture.\n{time}: the time of the capture.",
-            "Le nom donné à chaque fichier.\n{app} : nom de l'app.\n{date} : le jour de la capture.\n{time} : l'heure de la capture.",
+            "The name given to each file.\n{app}: the app's name.\n{date}: the day of the capture.\n{time}: the time of the capture.\n{title}: the window's title.\n{width}, {height}: the size of the picture.\n{monitor}: the screen.\n{ms}: the milliseconds.\n{counter}: a number that goes up.",
+            "Le nom donné à chaque fichier.\n{app} : nom de l'app.\n{date} : le jour de la capture.\n{time} : l'heure de la capture.\n{title} : le titre de la fenêtre.\n{width}, {height} : la taille de l'image.\n{monitor} : l'écran.\n{ms} : les millisecondes.\n{counter} : un numéro qui augmente.",
         );
     }
     match key {
@@ -188,6 +193,10 @@ pub fn info(id: &str, env: &Env, config: &Config) -> Option<String> {
             "Frames deduced from their neighbours: smaller files, more computing.",
             "Images déduites de leurs voisines : fichiers plus petits, plus de calcul.",
         ),
+        "p:keyint" if replay => pick(
+            "The gap between two complete frames.\nA replay starts on one of them.\nAuto: one every second.",
+            "Écart entre deux images complètes.\nUn replay commence sur l'une d'elles.\nAuto : une par seconde.",
+        ),
         "p:keyint" => pick(
             "The gap between two complete frames.\nShorter: more precise seeking in the video, heavier file.\nAuto: one every 2 seconds.",
             "Écart entre deux images complètes.\nPlus court : déplacement plus précis dans la vidéo, fichier plus lourd.\nAuto : une toutes les 2 secondes.",
@@ -201,12 +210,12 @@ pub fn info(id: &str, env: &Env, config: &Config) -> Option<String> {
             "Adapte l'encodeur à un type d'image (film, animation, grain…).\nAuto : le réglage par défaut de l'encodeur.\nPSNR, SSIM : pour les mesures ; l'image paraît plus plate.",
         ),
         "auto_update" => pick(
-            "Checks when the PC starts and each time it wakes up.\nA new version is downloaded in the background and installed at the next start.",
-            "Vérifie au démarrage du PC et à chaque sortie de veille.\nUne nouvelle version est téléchargée en arrière-plan et installée au prochain démarrage.",
+            "Checks when the PC starts and wakes up, at most every 12 hours.\nA new version is downloaded in the background and installed at the next start.",
+            "Vérifie au démarrage du PC et à la sortie de veille, au plus toutes les 12 heures.\nUne nouvelle version est téléchargée en arrière-plan et installée au prochain démarrage.",
         ),
         "replay_enabled" => pick(
-            "Keeps the last minutes of play in memory.\nThe shortcut saves them as a video.\nWorks only while a game is in full screen.",
-            "Garde en mémoire les dernières minutes de jeu.\nLe raccourci les enregistre en vidéo.\nFonctionne seulement pendant un jeu en plein écran.",
+            "Keeps the last minutes of play, in memory or on the disk.\nThe shortcut saves them as a video.\nWorks only while a game is in front.",
+            "Garde les dernières minutes de jeu, en mémoire ou sur le disque.\nLe raccourci les enregistre en vidéo.\nFonctionne seulement quand un jeu est au premier plan.",
         ),
         "replay_after" => pick(
             "Keeps recording for a few seconds after the shortcut is pressed: the end of the moment is in the replay.",
