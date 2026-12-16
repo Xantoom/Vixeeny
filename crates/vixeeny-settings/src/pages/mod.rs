@@ -319,9 +319,20 @@ pub fn image(env: &Env, config: &Config) -> Vec<Row> {
                 "clipboard",
                 t(Key::SetCopyClipboard),
                 |c| c.image.region.copy_to_clipboard,
-                |c, v| c.image.region.copy_to_clipboard = v,
+                |c, v| {
+                    c.image.region.copy_to_clipboard = v;
+                    c.image.region.keep_copy |= !v;
+                },
             ),
-            toggle("keep_copy", t(Key::SetKeepCopy), |c| c.image.region.keep_copy, |c, v| c.image.region.keep_copy = v),
+            toggle(
+                "keep_copy",
+                t(Key::SetKeepCopy),
+                |c| c.image.region.keep_copy,
+                |c, v| {
+                    c.image.region.keep_copy = v;
+                    c.image.region.copy_to_clipboard |= !v;
+                },
+            ),
             toggle(
                 "image_cursor",
                 t(Key::SetShowCursor),

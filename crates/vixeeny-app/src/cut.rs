@@ -872,7 +872,7 @@ impl Host {
             };
             let result = match anim_format(&dest) {
                 Some(format) => {
-                    let settings = crate::image_output(&config.image.region).1;
+                    let settings = animation_settings(&config);
                     write_animation(&clip, range, &dest, format, &settings, &tell, &stop)
                 }
                 None => write(&clip, range, &dest, &reencoders, reshape.is_none(), &tell, &stop),
@@ -903,12 +903,7 @@ impl Host {
         let filters: Vec<(&str, &str)> = owned.iter().map(|(l, e)| (l.as_str(), *e)).collect();
         let suggested = cut_name(&self.clip.path, &ext);
         let name = suggested.file_name().map(|n| n.to_string_lossy());
-        if let Some(mut dest) =
-            vixeeny_platform::dialog::save_file(title, suggested.parent(), name.as_deref(), &filters)
-        {
-            if dest.extension().is_none() {
-                dest.set_extension(&ext);
-            }
+        if let Some(dest) = vixeeny_platform::dialog::save_file(title, suggested.parent(), name.as_deref(), &filters) {
             self.save(cutter, dest);
         }
     }
@@ -998,6 +993,10 @@ fn write(
     Err(last)
 }
 
+fn animation_settings(config: &Config) -> vixeeny_image::Settings {
+    crate::image_output(&config.image.effective(config::ImageKind::Region)).1
+}
+
 /// The animated format `path` asks for, by its extension.
 fn anim_format(path: &Path) -> Option<AnimFormat> {
     AnimFormat::from_extension(path.extension()?.to_str()?)
@@ -1028,9 +1027,9 @@ fn write_animation(
     }
     let size = fit(clip.width, clip.height, format.max_side());
     // Written aside, then renamed: a cancelled or failed export leaves nothing behind.
-    let tmp = dest.with_extension(format!("{}.part", format.extension()));
-    let result = (|| {
-        let mut animation = Animation::new(format, size.0, size.1, settings, &tmp).map_err(|e| e.to_string())?;
+    let file = vixeeny_common::paths::PendingExport::new(dest).map_err(|e| e.to_string())?;
+    {
+        let mut animation = Animation::new(format, size.0, size.1, settings, file.path()).map_err(|e| e.to_string())?;
         let mut pictures = Pictures::open(clip).map_err(|e| e.to_string())?;
         pictures.seek(from).map_err(|e| e.to_string())?;
         while let Some((i, picture)) = pictures.read(size).map_err(|e| e.to_string())? {
@@ -1046,15 +1045,12 @@ fn write_animation(
             pictures.recycle(picture.bgra);
             progress((i - from + 1) as f32 / times.len() as f32);
         }
-        animation.finish(ms(clip.time(to) + clip.frame_seconds())).map_err(|e| e.to_string())
-    })();
-    match result {
-        Ok(()) => std::fs::rename(&tmp, dest).map_err(|e| e.to_string()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
+        animation.finish(ms(clip.time(to) + clip.frame_seconds())).map_err(|e| e.to_string())?;
     }
+    if !file.publish(cancel).map_err(|e| e.to_string())? {
+        return Err(CANCELLED.into());
+    }
+    Ok(())
 }
 
 /// `<name>-cut.<ext>` beside `original`, numbered when it is taken.
@@ -1221,6 +1217,20 @@ mod tests {
     }
 
     #[test]
+    fn animations_use_the_effective_image_quality() {
+        let mut cfg = Config::default();
+        cfg.image.defaults.webp.quality = 67;
+        cfg.image.defaults.avif.quality = 48;
+        cfg.image.region.webp.quality = 86;
+        cfg.image.region.avif.quality = 72;
+        let common = animation_settings(&cfg);
+        assert_eq!((common.webp.quality, common.avif.quality), (67.0, 48));
+        cfg.image.region.custom_encoding = true;
+        let own = animation_settings(&cfg);
+        assert_eq!((own.webp.quality, own.avif.quality), (86.0, 72));
+    }
+
+    #[test]
     fn a_part_of_a_clip_becomes_an_animation() {
         let dir = std::env::temp_dir().join(format!("vixeeny-cut-anim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1254,6 +1264,15 @@ mod tests {
         write_animation(&clip, (0, 59), &webp, AnimFormat::WebP, &settings, &|_| {}, &cancel).unwrap();
         assert!(std::fs::metadata(&webp).unwrap().len() > 0);
         assert_eq!(anim_format(&webp), Some(AnimFormat::WebP));
+        let original = std::fs::read(&webp).unwrap();
+        let stop_at_end = |p| {
+            if p >= 1.0 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let result = write_animation(&clip, (0, 29), &webp, AnimFormat::WebP, &settings, &stop_at_end, &cancel);
+        assert_eq!(result, Err(CANCELLED.to_owned()));
+        assert_eq!(std::fs::read(&webp).unwrap(), original);
         // Cancelled: no file, no leftover.
         cancel.store(true, Ordering::SeqCst);
         let gone = dir.join("gone.avif");

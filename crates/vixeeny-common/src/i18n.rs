@@ -457,6 +457,7 @@ Merci d’envoyer le contenu des dossiers « logs » et « crashes » à Xantoom
     ToastSettingsTooNew => "A newer version of Vixeeny wrote these settings: update Vixeeny to change them.",
         "Une version plus récente de Vixeeny a écrit ces réglages : mettez Vixeeny à jour pour les modifier.";
     ToastReplayNotStarted => "The replay could not start", "Le replay n'a pas pu démarrer";
+    ToastClipboardFailed => "Could not copy the image to the clipboard. Try again.", "Impossible de copier l’image dans le presse-papiers. Réessayez.";
     ToastNoWindow => "No window is in front.", "Aucune fenêtre n'est au premier plan.";
     ToastNoZone => "The zone is on no screen any more.", "La zone n'est plus sur aucun écran.";
     FolderMoveFailed => "Some files could not be moved and are still in {from}: {error}",

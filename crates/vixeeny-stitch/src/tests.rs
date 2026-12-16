@@ -171,7 +171,7 @@ fn height_limit_truncates() {
     let s = screen(&p, 100, 0, 0);
     let mut st = Stitcher::new(Config { max_height: 150, ..Config::default() });
     let mut last = Push::First;
-    for o in [0, 30, 60, 90, 120] {
+    for o in [0, 30, 60] {
         last = st.push(&s.frame(o)).unwrap();
     }
     assert_eq!(last, Push::Full);
@@ -185,7 +185,7 @@ fn height_limit_applies_to_the_first_frame() {
     let p = page(600, &[]);
     let s = screen(&p, 200, 0, 0);
     let mut st = Stitcher::new(Config { max_height: 100, ..Config::default() });
-    st.push(&s.frame(0)).unwrap();
+    assert_eq!(st.push(&s.frame(0)).unwrap(), Push::Full);
     let out = st.finish().unwrap();
     assert!(out.truncated);
     assert_eq!(out.frame.height, 100);
@@ -357,4 +357,18 @@ fn wide_searches_find_places_off_the_coarse_grid() {
         }
         assert_eq!(st.push(&s.frame(300)).unwrap(), Push::Unchanged, "{height}");
     }
+}
+
+#[test]
+fn an_exact_match_beats_a_similar_pattern_in_the_opposite_direction() {
+    let page: Vec<u8> = (0..200u32 * W)
+        .flat_map(|i| {
+            let v = (i.wrapping_mul(2_654_435_761) >> 24) as u8;
+            [v, v, v, 255]
+        })
+        .collect();
+    let s = screen(&page, 100, 0, 0);
+    let out = run(&s, &[0, 30]);
+    assert_eq!(out.frame.height, 130);
+    assert_eq!(out.frame.data, expected(&s, 30));
 }

@@ -60,6 +60,7 @@ pub struct Mixer {
     /// Master time and track index at which the current stretch (since the last resume) began.
     epoch_ns: i64,
     epoch_idx: u64,
+    resumed: bool,
     /// Track index of the next sample to emit.
     next: u64,
     state: State,
@@ -78,6 +79,7 @@ impl Mixer {
             sources: volumes.iter().map(|&volume| Source { volume, buf: VecDeque::new(), expected: None }).collect(),
             epoch_ns: origin_ns,
             epoch_idx: 0,
+            resumed: false,
             next: 0,
             state: State::Running,
         }
@@ -111,7 +113,7 @@ impl Mixer {
         let mut at = self.raw_idx(chunk.time_ns);
         let next = self.next;
         let first_of_stretch = self.sources.get(source).is_some_and(|s| s.expected.is_none());
-        if first_of_stretch {
+        if first_of_stretch && !self.resumed {
             // A stream that starts a few ms before the stretch keeps its first samples.
             at = at.max(self.epoch_idx as i64);
         }
@@ -229,6 +231,7 @@ impl Mixer {
         }
         self.epoch_ns = t_ns;
         self.epoch_idx = self.next;
+        self.resumed = true;
         self.state = State::Running;
         out
     }
@@ -407,6 +410,20 @@ mod tests {
         let expected = (t as f64 / 1e9 * 48_000.0) as i64;
         let error_ms = (emitted as i64 - expected).abs() as f64 / 48.0;
         assert!(error_ms < 20.0, "off by {error_ms:.2} ms");
+    }
+
+    #[test]
+    fn the_first_chunk_after_resume_drops_samples_from_the_pause() {
+        for channels in [2, 6, 8] {
+            let mut mixer = Mixer::with_channels(&[1.0], 0, channels);
+            mixer.pause(10_000_000);
+            mixer.resume(100_000_000);
+            let mut samples = vec![0.75; 480 * channels];
+            samples[240 * channels..].fill(0.25);
+            mixer.push(0, &AudioChunk { time_ns: 95_000_000, channels, samples });
+            let out: Vec<_> = mixer.finish(105_000_000).into_iter().flat_map(|b| b.samples).collect();
+            assert_eq!(out, vec![0.25; 240 * channels]);
+        }
     }
 
     #[test]

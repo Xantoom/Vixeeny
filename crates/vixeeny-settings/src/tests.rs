@@ -268,8 +268,10 @@ fn capture_settings_are_independent_and_reset_together() {
             .apply(&mut config, Value::Int(50 + index as i64))
             .unwrap();
         let profile = config.image.get(kind);
-        assert!(!profile.copy_to_clipboard && !profile.keep_copy && profile.show_cursor);
+        assert!(profile.copy_to_clipboard && !profile.keep_copy && profile.show_cursor);
         assert_eq!(profile.jpeg.quality, 50 + index as u8);
+        row(&page, &format!("image:{}:clipboard", kind.name())).apply(&mut config, Value::Bool(false)).unwrap();
+        assert!(config.image.get(kind).keep_copy);
         for other in ImageKind::ALL.into_iter().skip(index + 1) {
             assert_eq!(config.image.get(other), &vixeeny_common::config::Image::default());
         }

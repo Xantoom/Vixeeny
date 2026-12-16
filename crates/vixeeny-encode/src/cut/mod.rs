@@ -1075,17 +1075,13 @@ pub fn export(
     if !lossless && reencode.is_none() {
         return Err(RecordError::Config("this cut needs an encoder".into()));
     }
-    // Its own: two copies to the same name (two editors) never write into each other's file.
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let tmp = dest.with_extension(format!("{}-{}.part.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let result = write_cut(clip, (from, to), &tmp, dest, (!lossless).then_some(reencode).flatten(), progress, cancel);
-    match result {
-        Ok(()) => std::fs::rename(&tmp, dest).map_err(|e| RecordError::Io(e.to_string())),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
+    let io = |e: std::io::Error| RecordError::Io(e.to_string());
+    let file = vixeeny_common::paths::PendingExport::new(dest).map_err(io)?;
+    write_cut(clip, (from, to), file.path(), dest, (!lossless).then_some(reencode).flatten(), progress, cancel)?;
+    if !file.publish(cancel).map_err(io)? {
+        return Err(RecordError::Config("cancelled".into()));
     }
+    Ok(())
 }
 
 /// The frame rate a copy is written at: the clip's, or fewer frames.

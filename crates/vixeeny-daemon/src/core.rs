@@ -162,11 +162,18 @@ impl Core {
     }
 
     fn run(&mut self, action: ActionId, fx: &mut Vec<Effect>) {
+        // A second toggle can already mean stop before the app reports its first frame.
+        let retry = (!(action.toggles_recording()
+            && (self.recording_state() != RecState::Idle
+                || self.last_action.is_some_and(ActionId::toggles_recording)
+                    && self.current.is_some()
+                    && !self.exit_expected)))
+            .then_some(action);
         if self.connected && self.ready && !self.exit_expected {
-            self.last_action = Some(action);
+            self.last_action = retry;
             fx.push(Effect::SendToApp(DaemonToApp::RunAction { action, frozen: None }));
         } else if self.current.is_some() && !self.exit_expected {
-            self.last_action = Some(action);
+            self.last_action = retry;
             // Starting up: deliver once `Ready` arrives.
             self.queued.push(action);
         } else if matches!(
@@ -176,7 +183,7 @@ impl Core {
             // Nothing is recording or buffering when `vixeeny-app` is not running: avoid spawning a process (and
             // showing Windows' spinning app-start cursor) just to ignore the shortcut.
         } else {
-            self.last_action = Some(action);
+            self.last_action = retry;
             self.last_id += 1;
             self.current = Some(self.last_id);
             self.exit_expected = false;
@@ -197,6 +204,10 @@ impl Core {
                 }
             }
             AppToDaemon::RecordingStateChanged(state) => {
+                // Once started, the widget can stop the recording without another daemon action.
+                if self.last_action.is_some_and(ActionId::toggles_recording) {
+                    self.last_action = None;
+                }
                 self.recording = Some(state);
                 fx.push(Effect::SetRecording(state));
             }
@@ -336,6 +347,22 @@ mod tests {
         // Its exit later is a crash again if it says nothing first: automatically restarted.
         core.handle(Event::AppDisconnected);
         assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![spawn(2, ActionId::RecordToggle)]);
+    }
+
+    #[test]
+    fn a_crash_during_stop_never_starts_another_recording() {
+        for state in [RecState::Recording, RecState::Paused] {
+            for shortcut in [true, false] {
+                let mut core = ready_app();
+                core.handle(Event::Action(ActionId::RecordToggle));
+                core.handle(Event::App(AppToDaemon::RecordingStateChanged(state)));
+                if shortcut {
+                    core.handle(Event::Action(ActionId::RecordToggle));
+                }
+                core.handle(Event::AppDisconnected);
+                assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![Effect::ShowCrashDialog]);
+            }
+        }
     }
 
     #[test]

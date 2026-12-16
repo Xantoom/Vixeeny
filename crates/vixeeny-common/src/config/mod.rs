@@ -1299,6 +1299,18 @@ impl Config {
 
     /// The config, and whether some values could not be read.
     fn parse(text: &str) -> Result<(Self, bool), ConfigError> {
+        let (mut config, damaged) = Self::decode(text)?;
+        for kind in ImageKind::ALL {
+            let image = config.image.get_mut(kind);
+            // Older profiles could turn both destinations off. Avoid creating a file without consent.
+            if !image.keep_copy {
+                image.copy_to_clipboard = true;
+            }
+        }
+        Ok((config, damaged))
+    }
+
+    fn decode(text: &str) -> Result<(Self, bool), ConfigError> {
         // Fast path: current schema with no errors avoids building and cloning an intermediate `toml::Table`.
         if let Ok(header) = toml::from_str::<VersionOnly>(text)
             && header.schema_version == Some(SCHEMA_VERSION)

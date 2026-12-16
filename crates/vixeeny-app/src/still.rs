@@ -18,6 +18,8 @@ use vixeeny_platform::{ExeMetadata, MonitorInfo, PhysicalRect, WindowInfo, monit
 pub enum StillError {
     #[error("`{0:?}` is not a direct capture")]
     NotADirectCapture(ActionId),
+    #[error("clipboard: {0:#}")]
+    Clipboard(anyhow::Error),
     #[error("no monitor found")]
     NoMonitor,
     #[error("no window has the focus")]
@@ -84,11 +86,9 @@ fn zone_part(action: ActionId, snap: &Snapshot, size: (u32, u32)) -> Result<Opti
             let pad_x = size.0.saturating_sub(window.rect.width) / 2;
             (window.rect.x - pad_x as i32, window.rect.y)
         };
-        let x = (sub.x - origin_x).max(0) as u32;
-        let y = (sub.y - origin_y).max(0) as u32;
-        let w = sub.width.min(size.0.saturating_sub(x));
-        let h = sub.height.min(size.1.saturating_sub(y));
-        return Ok((w > 0 && h > 0).then_some((x, y, w, h)));
+        let bounds = PhysicalRect::new(origin_x, origin_y, size.0, size.1);
+        let part = sub.intersection(&bounds).ok_or(StillError::NoZone)?;
+        return Ok(Some(((part.x - origin_x) as u32, (part.y - origin_y) as u32, part.width, part.height)));
     }
     if action != ActionId::CaptureLastRegion {
         return Ok(None);
@@ -153,7 +153,7 @@ pub struct Destination<'a> {
 
 /// What [`Destination::after_save`] calls: the image, the file's bytes when they are it, and the file's name (without
 /// the folder or the extension). It may be called from another thread, while the file is written.
-pub type AfterSave<'a> = dyn Fn(&Bgra<'_>, Option<Encoded<'_>>, &str) + Sync + 'a;
+pub type AfterSave<'a> = dyn Fn(&Bgra<'_>, Option<Encoded<'_>>, &str) -> Result<(), StillError> + Sync + 'a;
 
 /// The image as encoded for its file, and that file once written (a copy for the clipboard alone writes none).
 #[derive(Clone, Copy)]
@@ -360,7 +360,7 @@ pub fn save_image(
     let path = write_named(action, snap, dest, format, metadata, (image.width, image.height), &bytes)?;
     if let Some(after) = dest.after_save {
         let file = dest.keep_copy.then_some(path.as_path());
-        after(image, Some(Encoded { bytes: &bytes, file }), &stem_of(&path));
+        after(image, Some(Encoded { bytes: &bytes, file }), &stem_of(&path))?;
     }
     Ok(path)
 }
@@ -388,17 +388,17 @@ pub fn save_hdr(
             scope.spawn(move || {
                 let sdr = image.to_sdr();
                 if !reuse {
-                    after(&Bgra::new(size.0, size.1, size.0 as usize * 4, &sdr), None, stem);
+                    after(&Bgra::new(size.0, size.1, size.0 as usize * 4, &sdr), None, stem)?;
                 }
-                sdr
+                Ok::<_, StillError>(sdr)
             })
         });
         let bytes = vixeeny_image::encode_hdr(format, &image, output.settings)?;
         let path = write_named(action, snap, dest, format, metadata, size, &bytes)?;
-        let sdr = sdr.and_then(|done| done.join().ok());
+        let sdr = sdr.map(|done| done.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).transpose()?;
         if let (true, Some(after), Some(sdr)) = (reuse, dest.after_save, sdr) {
             let encoded = Encoded { bytes: &bytes, file: dest.keep_copy.then_some(path.as_path()) };
-            after(&Bgra::new(size.0, size.1, size.0 as usize * 4, &sdr), Some(encoded), &stem_of(&path));
+            after(&Bgra::new(size.0, size.1, size.0 as usize * 4, &sdr), Some(encoded), &stem_of(&path))?;
         }
         Ok(path)
     })
@@ -521,6 +521,19 @@ mod tests {
     }
 
     #[test]
+    fn window_crop_intersects_all_edges_and_never_falls_back_to_the_whole_window() {
+        let mut snap = snapshot();
+        for (x, y, expected) in [(-2, -3, (0, 0, 3, 2)), (8, 9, (8, 9, 2, 1))] {
+            snap.zone = Some(PhysicalRect::new(x, y, 5, 5));
+            assert_eq!(zone_part(ActionId::CaptureWindow, &snap, (10, 10)).unwrap(), Some(expected));
+        }
+        for (x, y) in [(-5, 0), (0, -5), (10, 0), (0, 10)] {
+            snap.zone = Some(PhysicalRect::new(x, y, 5, 5));
+            assert!(matches!(zone_part(ActionId::CaptureWindow, &snap, (10, 10)), Err(StillError::NoZone)));
+        }
+    }
+
+    #[test]
     fn full_screen_follows_the_cursor() {
         assert_eq!(target_for(ActionId::CaptureFullscreen, &snapshot()).unwrap(), CaptureTarget::Monitor(MonitorId(2)));
     }
@@ -609,6 +622,7 @@ mod tests {
             let encoded = encoded.unwrap();
             assert!(encoded.file.is_none());
             *copied.lock().unwrap() = Some((image.width, image.height, encoded.bytes.to_vec(), name.to_owned()));
+            Ok(())
         };
         let dest = Destination {
             keep_copy: false,
@@ -700,6 +714,7 @@ mod tests {
         let copied = std::sync::Mutex::new(None);
         let copy = |image: &Bgra<'_>, _: Option<Encoded<'_>>, _: &str| {
             *copied.lock().unwrap() = Some((image.width, image.height));
+            Ok(())
         };
         let dest = Destination {
             keep_copy: true,
@@ -889,6 +904,7 @@ mod tests {
             *copied.lock().unwrap() = Some((image.width, image.data[0]));
             // The file written holds the bytes it comes with.
             *encoded.lock().unwrap() = file.map(|f| (f.bytes.to_vec(), std::fs::read(f.file.unwrap()).unwrap()));
+            Ok(())
         };
         let copied = || copied.lock().unwrap().take();
         let encoded = || encoded.lock().unwrap().take();

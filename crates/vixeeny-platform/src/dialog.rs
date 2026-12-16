@@ -9,8 +9,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
-    IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FOS_STRICTFILETYPES, FileOpenDialog,
+    FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
@@ -100,7 +101,8 @@ pub fn save_file(
     // SAFETY: all wide buffers (`title_w`, `name_w`, `filter_bufs`) stay alive across `Set*` and `Show`.
     unsafe {
         let opts = base.GetOptions().ok()?;
-        base.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST).ok()?;
+        base.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_STRICTFILETYPES)
+            .ok()?;
         base.SetTitle(PCWSTR(title_w.as_ptr())).ok()?;
         if let Some(dir) = initial_dir {
             set_folder(base, dir);
@@ -108,12 +110,49 @@ pub fn save_file(
         if let Some(name) = &name_w {
             base.SetFileName(PCWSTR(name.as_ptr())).ok()?;
         }
-        if !specs.is_empty() {
-            base.SetFileTypes(&specs).ok()?;
+        let Some((_, first)) = filters.first() else {
+            base.Show(None).ok()?;
+            return result_path(base);
+        };
+        base.SetFileTypes(&specs).ok()?;
+        let extension = wide(first);
+        base.SetDefaultExtension(PCWSTR(extension.as_ptr())).ok()?;
+        loop {
+            base.Show(None).ok()?;
+            let path = result_path(base)?;
+            let index = base.GetFileTypeIndex().ok()?.checked_sub(1)? as usize;
+            let selected = save_path(&path, filters.get(index)?.1);
+            if selected == path || !selected.try_exists().ok()? {
+                return Some(selected);
+            }
+            // Only the name shown by the shell has passed its overwrite prompt.
+            let name = wide(selected.file_name()?.to_str()?);
+            base.SetFileName(PCWSTR(name.as_ptr())).ok()?;
         }
-        base.Show(None).ok()?;
     }
-    result_path(base)
+}
+
+fn save_path(path: &Path, extension: &str) -> PathBuf {
+    if path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case(extension) || extension == "jpg" && ext.eq_ignore_ascii_case("jpeg")
+    }) {
+        path.to_owned()
+    } else {
+        path.with_extension(extension)
+    }
+}
+
+#[test]
+fn the_selected_filter_sets_the_suffix_even_for_a_prefilled_name() {
+    for (name, ext, expected) in [
+        ("clip.mp4", "gif", "clip.gif"),
+        ("clip", "webp", "clip.webp"),
+        ("image.JPG", "jpg", "image.JPG"),
+        ("image.jpeg", "jpg", "image.jpeg"),
+        ("image.jpg", "png", "image.png"),
+    ] {
+        assert_eq!(save_path(Path::new(name), ext), Path::new(expected));
+    }
 }
 
 /// Shows an informational Yes/No dialog and returns `true` when the user clicks Yes.

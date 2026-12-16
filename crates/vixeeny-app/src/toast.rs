@@ -233,6 +233,7 @@ pub fn hint(error: &anyhow::Error) -> Option<Key> {
         return Some(Key::ToastSettingsTooNew);
     }
     match error.downcast_ref() {
+        Some(crate::still::StillError::Clipboard(_)) => return Some(Key::ToastClipboardFailed),
         Some(crate::still::StillError::NoWindow) => return Some(Key::ToastNoWindow),
         Some(crate::still::StillError::NoZone) => return Some(Key::ToastNoZone),
         _ => {}

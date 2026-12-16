@@ -406,3 +406,16 @@ fn save_then_load() {
     assert_eq!(Config::load(&path).unwrap(), cfg);
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn imported_profiles_always_have_a_destination() {
+    for keep in [false, true] {
+        for copy in [false, true] {
+            let mut cfg = Config::default();
+            cfg.image.fullscreen.keep_copy = keep;
+            cfg.image.fullscreen.copy_to_clipboard = copy;
+            let image = Config::from_toml(&cfg.to_toml().unwrap()).unwrap().image.fullscreen;
+            assert_eq!((image.keep_copy, image.copy_to_clipboard), (keep, copy || !keep));
+        }
+    }
+}

@@ -305,12 +305,8 @@ fn direct_capture(
                     }
                 });
             }
-            if image_settings.copy_to_clipboard
-                && let Err(e) = clipboard::copy_bgra(image_settings, image, encoded, name)
-            {
-                tracing::warn!("clipboard: {e:#}");
-            }
-        });
+            clipboard::after_save(image_settings, image, encoded, name)
+        })
     };
     let destination =
         still::Destination { after_save: (image_settings.copy_to_clipboard || card).then_some(&after), ..destination };
@@ -606,17 +602,8 @@ const PARK_DURATION: Duration = Duration::from_secs(5 * 60);
 /// [`PARK_DURATION`] (deleted at once when another game starts, or when the time is over).
 struct ParkedReplay {
     exe: String,
-    /// `None` once handed to a save.
-    file: Option<std::sync::Arc<record::Parked>>,
+    file: std::sync::Arc<record::Parked>,
     expires_at: std::time::Instant,
-}
-
-impl Drop for ParkedReplay {
-    fn drop(&mut self) {
-        if let Some(file) = &self.file {
-            file.discard();
-        }
-    }
 }
 
 /// The recording started by `RecordToggle`, if any.
@@ -762,13 +749,12 @@ impl Recording {
                         "webm" => "webm",
                         _ => "mp4",
                     };
-                    let file = record::Parked::new(cache.join("parked-replay").join(format!("parked-{pid}.{ext}")));
+                    let stamp = vixeeny_platform::monotonic_ns();
+                    let file =
+                        record::Parked::new(cache.join("parked-replay").join(format!("parked-{pid}-{stamp}.{ext}")));
                     replay.park_to(std::sync::Arc::clone(&file));
-                    self.parked = Some(ParkedReplay {
-                        exe,
-                        file: Some(file),
-                        expires_at: std::time::Instant::now() + PARK_DURATION,
-                    });
+                    self.parked =
+                        Some(ParkedReplay { exe, file, expires_at: std::time::Instant::now() + PARK_DURATION });
                     tracing::info!("game closed: replay buffer parked on disk for up to 5 minutes");
                 } else {
                     tracing::info!("the game closed (or the replay was turned off): replay stopped");
@@ -858,7 +844,11 @@ impl Recording {
     /// Starts the replay for `game`; `false` (logged) when it cannot.
     fn start_replay(&mut self, config: &Config, game: &vixeeny_platform::WindowInfo) -> bool {
         let exe = game.exe_path.as_deref().and_then(vixeeny_platform::games::exe_name).unwrap_or_default();
-        let prefix = self.parked.as_ref().filter(|p| p.exe.eq_ignore_ascii_case(&exe)).and_then(|p| p.file.clone());
+        let prefix = self
+            .parked
+            .as_ref()
+            .filter(|p| p.exe.eq_ignore_ascii_case(&exe))
+            .map(|p| std::sync::Arc::downgrade(&p.file));
         match record::start_replay(config, game, prefix) {
             Ok(handle) => {
                 // The program, not the window title (which may be personal).
@@ -973,10 +963,8 @@ impl Recording {
             ActionId::ReplaySave | ActionId::ReplayEdit => {
                 let edit = action == ActionId::ReplayEdit;
                 // The buffer of a game that closed: saved as well, once (edited when no buffer runs).
-                let parked = self.parked.as_mut().and_then(|p| p.file.take());
-                if let Some(file) = parked {
-                    record::save_parked(file, config, edit && self.replay.is_none());
-                    self.parked = None;
+                if let Some(parked) = &self.parked {
+                    record::save_parked(parked.file.clone(), config, edit && self.replay.is_none());
                 }
                 match &self.replay {
                     Some(replay) if edit => replay.save_and_edit(),

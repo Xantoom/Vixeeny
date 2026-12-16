@@ -342,6 +342,15 @@ fn a_part_from_a_key_frame_is_copied_and_another_one_encoded_again() {
     // A cancelled export leaves nothing behind.
     let cancelled = dir.join("cancelled.mp4");
     let stop = AtomicBool::new(true);
+    let late = AtomicBool::new(false);
+    let cancel_at_end = |p| {
+        if p >= 1.0 {
+            late.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let original = std::fs::read(&copied).unwrap();
+    assert!(export(&clip, (30, 59), &copied, None, &cancel_at_end, &late).is_err());
+    assert_eq!(std::fs::read(&copied).unwrap(), original);
     assert!(export(&clip, (10, 40), &cancelled, Some(&reencode()), &|_| {}, &stop).is_err());
     assert!(!cancelled.exists());
     let left: Vec<_> = std::fs::read_dir(&*dir)

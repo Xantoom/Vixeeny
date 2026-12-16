@@ -71,7 +71,7 @@ pub enum Push {
     Unchanged,
     /// The content moved too far (or changed) to be placed: scroll back a little.
     Lost,
-    /// The height limit is reached; nothing more is added.
+    /// The height limit prevented at least one row from being added.
     Full,
 }
 
@@ -276,7 +276,7 @@ impl Stitcher {
                 self.canvas.push_below(frame.row(i), row_layer, RowMeta { sig, view: view(i, n) });
             }
             self.prev = sigs;
-            return Ok(Push::First);
+            return Ok(if self.truncated { Push::Full } else { Push::First });
         }
         let seen = self.seen(sigs);
         self.prev.clone_from(&seen.sigs);
@@ -390,9 +390,35 @@ impl Stitcher {
             });
             if let Some(p) = found {
                 // At the edge of a narrow search, a better place may lie beyond it.
-                if !narrow || (p > from || from == first) && (p < to || to == last) {
-                    return Some(p);
+                if narrow && (p == from && from != first || p == to && to != last) {
+                    continue;
                 }
+                // A similar pattern can hide an exact match outside the window. Reject other positions at
+                // their first different row, without scoring the whole page again on noisy captures.
+                if (narrow || coarse_scan) && scores.iter().any(|(pos, score)| *pos == p && score.cost != 0) {
+                    let (left, right) = if narrow { (around.0.max(first), around.1.min(last)) } else { (from, to) };
+                    let enough = self.enough(seen) as usize;
+                    let exact = (left..=right)
+                        .filter(|&pos| {
+                            let start = seen.sampled.partition_point(|&i| pos + (i as isize) < lo);
+                            let rows = &seen.sampled[start..];
+                            if rows.len() < enough || pos + rows[enough - 1] as isize >= hi {
+                                return false;
+                            }
+                            for &i in rows {
+                                let Some(row) = self.canvas.meta(pos + i as isize) else { break };
+                                if row.sig != seen.sigs[i] {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .min_by_key(|pos| pos.abs_diff(guess));
+                    if exact.is_some() {
+                        return exact;
+                    }
+                }
+                return Some(p);
             }
         }
         if self.lost {
@@ -466,9 +492,9 @@ impl Stitcher {
         }
         if (down + up) < wanted {
             self.truncated = true;
+            return Push::Full;
         }
         match (down, up) {
-            (0, 0) if wanted > 0 => Push::Full,
             (0, 0) => Push::Unchanged,
             (rows, 0) => Push::Added { rows, direction: Direction::Down },
             (_, rows) => Push::Added { rows, direction: Direction::Up },
@@ -581,8 +607,11 @@ fn best(scores: &[(isize, Score)], guess: isize, enough: u32, share: f32) -> Opt
     let (top, top_mean) =
         good.iter().copied().min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.abs_diff(guess).cmp(&b.0.abs_diff(guess))))?;
     // Places as good as the best, apart from its neighbours: the content repeats.
-    let alike: Vec<isize> =
-        good.iter().filter(|(p, m)| p.abs_diff(top) > 2 && *m < top_mean + MARGIN).map(|(p, _)| *p).collect();
+    let alike: Vec<isize> = good
+        .iter()
+        .filter(|(p, m)| p.abs_diff(top) > 2 && (*m == top_mean || top_mean > 0.0 && *m < top_mean + MARGIN))
+        .map(|(p, _)| *p)
+        .collect();
     if alike.is_empty() {
         return Some(top);
     }

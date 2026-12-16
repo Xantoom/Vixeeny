@@ -134,13 +134,12 @@ pub fn output_command(
         Command::CopyText => {
             let img = session.export()?;
             vixeeny_overlay::step_aside();
-            copy_text(config, img);
-            Some(true)
+            Some(copy_text(config, img))
         }
         Command::Save | Command::SaveAs => {
             let img = session.export()?;
             let chosen = if command == Command::SaveAs {
-                match save_as_dialog(config) {
+                match save_as_dialog(config, action) {
                     Some(path) => Some(path),
                     None => return Some(false), // cancelled: stay in the editor
                 }
@@ -251,7 +250,7 @@ fn tell_failure(config: &Config, e: &anyhow::Error) {
 }
 
 /// Reads the text of `img` and puts it on the clipboard; a card says what was copied, or why nothing was.
-fn copy_text(config: &Config, img: RgbaImage) {
+fn copy_text(config: &Config, img: RgbaImage) -> bool {
     use crate::toast::{Failed, Toast, notify};
     use vixeeny_common::i18n::{Key, tr};
     use vixeeny_platform::ocr::{OcrError, recognize};
@@ -271,6 +270,7 @@ fn copy_text(config: &Config, img: RgbaImage) {
         }
     };
     notify(config, &toast);
+    matches!(toast, Toast::TextCopied(_))
 }
 
 /// Writes `bitmap` to the images folder (or to `chosen`, whose extension picks the format); `hdr`, the same picture as
@@ -288,11 +288,7 @@ pub fn save_bgra(
     let (default_format, settings) = crate::image_output(image_settings);
     // Once saved, the image goes to the clipboard as well when the settings say so.
     let copy = |image: &Bgra<'_>, encoded: Option<still::Encoded<'_>>, name: &str| {
-        if image_settings.copy_to_clipboard
-            && let Err(e) = copy_bgra(image_settings, image, encoded, name)
-        {
-            tracing::warn!("clipboard: {e:#}");
-        }
+        crate::clipboard::after_save(image_settings, image, encoded, name)
     };
     let output = |format| still::Output {
         format,
@@ -329,7 +325,7 @@ pub fn save_bgra(
             };
             still::write_atomic(&path, &bytes)?;
             if same {
-                copy(bitmap, Some(still::Encoded { bytes: &bytes, file: Some(&path) }), &name);
+                copy(bitmap, Some(still::Encoded { bytes: &bytes, file: Some(&path) }), &name)?;
             }
             Ok(path)
         });
@@ -359,14 +355,16 @@ pub fn save_bgra(
     })
 }
 
-fn save_as_dialog(config: &Config) -> Option<PathBuf> {
+fn save_as_dialog(config: &Config, action: ActionId) -> Option<PathBuf> {
     let dir = vixeeny_common::paths::ready_dir(&config.paths.images, vixeeny_common::paths::DEFAULT_IMAGES);
-    let owned: Vec<(String, &'static str)> =
+    let mut owned: Vec<(String, &'static str)> =
         [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Avif, ImageFormat::Jxl]
             .into_iter()
             .filter(|f| f.available())
             .map(|f| (f.extension().to_uppercase(), f.extension()))
             .collect();
+    let default = crate::image_output(&config.image.for_action(action)).0.extension();
+    owned.sort_by_key(|(_, ext)| *ext != default);
     let filters: Vec<(&str, &str)> = owned.iter().map(|(l, e)| (l.as_str(), *e)).collect();
     // The overlay lowers its windows for the time of the dialog.
     vixeeny_platform::dialog::save_file("Vixeeny", dir.as_deref(), None, &filters)
@@ -692,6 +690,19 @@ pub fn pick_zone(config: &Config) -> anyhow::Result<Option<vixeeny_platform::Phy
     Ok(pick(config, Mode::Record, None)?.map(|(zone, _)| zone))
 }
 
+fn remembers_zone(command: Command, completed: bool) -> bool {
+    completed && matches!(command, Command::Copy | Command::CopyText | Command::Save | Command::SaveAs)
+}
+
+#[test]
+fn cancelled_and_failed_commands_leave_the_previous_zone_alone() {
+    for command in [Command::Copy, Command::CopyText, Command::Save, Command::SaveAs] {
+        assert!(!remembers_zone(command, false));
+        assert!(remembers_zone(command, true));
+    }
+    assert!(!remembers_zone(Command::Close, true));
+}
+
 /// Remembers the zone of a capture, for the shortcut that takes it again. A failure only costs that shortcut.
 fn remember_zone(zone: vixeeny_platform::PhysicalRect) {
     let Some(path) = vixeeny_common::paths::last_zone_file() else {
@@ -801,12 +812,6 @@ fn pick(
         &screens,
         crate::settings::look_of(&config),
         move |command, session| {
-            // The zone copied or saved is the one the shortcut of the last zone takes again.
-            if matches!(command, Command::Copy | Command::CopyText | Command::Save | Command::SaveAs)
-                && let Some(zone) = session.zone()
-            {
-                remember_zone(desktop_zone(origin, zone));
-            }
             if let Some(close) = output_command(
                 &config,
                 &snapshot,
@@ -816,6 +821,11 @@ fn pick(
                 hdr.borrow().as_ref(),
                 None,
             ) {
+                if remembers_zone(command, close)
+                    && let Some(zone) = session.zone()
+                {
+                    remember_zone(desktop_zone(origin, zone));
+                }
                 return close;
             }
             match command {

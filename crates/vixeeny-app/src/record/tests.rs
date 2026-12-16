@@ -7,18 +7,16 @@ use super::*;
 fn a_failed_replay_save_leaves_no_file() {
     let dir = scratch("failed-save");
     let path = dir.join("Replays").join("Game.mp4");
-    assert!(reserve(&path));
-    assert!(!reserve(&path), "taken");
-    let failed = written_or_removed(&path, true, || {
-        std::fs::write(&path, b"half")?;
+    let fail = |path: &std::path::Path| -> anyhow::Result<()> {
+        std::fs::write(path, b"half")?;
         anyhow::bail!("disk full")
-    });
-    assert!(failed.is_err());
+    };
+    assert!(write_replay(&path, fail).is_err());
     assert!(!path.exists());
-    // A file it did not make stays.
     std::fs::write(&path, b"someone's").unwrap();
-    assert!(written_or_removed(&path, false, || anyhow::bail!("disk full")).is_err());
-    assert!(path.exists());
+    assert!(write_replay(&path, fail).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"someone's");
+    assert!(!dir.join("Replays/Game (2).mp4").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -72,35 +70,56 @@ fn a_parked_replay_is_saved_once_written() {
     assert_eq!(parked.deliver().unwrap(), name);
     writer.join().unwrap();
     assert_eq!(std::fs::read(&name).unwrap(), b"footage");
-    assert!(!parked.path.exists());
-    // Once.
-    assert!(parked.deliver().is_err());
+    assert_eq!(std::fs::read(parked.ready_path().unwrap()).unwrap(), b"footage");
+    let temp = parked.path.clone();
+    drop(parked);
+    assert!(!temp.exists());
+    assert!(name.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Not wanted any more (another game, the time is over) while it is written: the file goes once it is.
 #[test]
-fn a_parked_replay_nobody_wants_leaves_no_file() {
+fn a_failed_delivery_can_retry_without_overwriting_a_later_replay() {
+    let dir = scratch("parked-retry");
+    let parked = Parked::new(dir.join("temp.mp4"));
+    let folder = dir.join("Replays");
+    std::fs::write(&folder, b"blocked").unwrap();
+    std::fs::write(&parked.path, b"original").unwrap();
+    let name = folder.join("Game.mp4");
+    parked.finish(Some(name.clone()));
+    assert!(parked.deliver().is_err());
+    let prefix = parked.ready_path().unwrap();
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&name, b"later").unwrap();
+    let saved = parked.deliver().unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), b"original");
+    assert_eq!(std::fs::read(name).unwrap(), b"later");
+    assert_eq!(std::fs::read(prefix).unwrap(), b"original");
+    drop(parked);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_abandoned_writer_releases_waiters_and_cleans_up_after_the_last_reader() {
     let dir = scratch("parked-unwanted");
-    let parked = Parked::new(dir.join("parked-2.mp4"));
-    parked.discard();
-    std::fs::write(&parked.path, b"footage").unwrap();
-    parked.finish(Some(dir.join("never.mp4")));
-    assert!(!parked.path.exists());
+    let path = dir.join("temp.mp4");
+    let parked = Parked::new(path.clone());
+    let (tx, rx) = channel();
+    tx.send(Ctl::Park(ParkWriter(parked.clone()))).unwrap();
+    std::fs::write(&path, b"half").unwrap();
+    drop(rx);
+    assert_eq!(*parked.phase.lock().unwrap(), ParkPhase::Failed);
     assert!(parked.deliver().is_err());
-    // Written, then not wanted.
-    let parked = Parked::new(dir.join("parked-3.mp4"));
-    std::fs::write(&parked.path, b"footage").unwrap();
-    parked.finish(Some(dir.join("never.mp4")));
-    parked.discard();
-    assert!(!parked.path.exists());
-    // A writing that failed leaves nothing either.
-    let parked = Parked::new(dir.join("parked-4.mp4"));
-    std::fs::write(&parked.path, b"half").unwrap();
-    parked.finish(None);
-    assert!(!parked.path.exists());
-    assert!(parked.deliver().is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(parked);
+    assert!(!path.exists());
+    let parked = Parked::new(path.clone());
+    let writer = ParkWriter(parked.clone());
+    drop(parked);
+    std::fs::write(&path, b"late").unwrap();
+    drop(writer);
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A wait of the loop that lasted through a sleep, the first frame after it, then a second of 60 fps: left out at

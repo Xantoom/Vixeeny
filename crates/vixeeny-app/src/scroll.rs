@@ -257,7 +257,12 @@ fn capture_loop(
                 Push::Full if !warned_full => {
                     warned_full = true;
                     let msg = tr(Key::ScrollTruncated, lang).replace("{height}", &stitcher.height().to_string());
-                    preview.show_status(msg, true);
+                    unshown = false;
+                    if let Some(p) = stitcher.preview(preview_box.0, preview_box.1) {
+                        preview.show_preview(p.width, p.height, to_rgba(&p), msg, true);
+                    } else {
+                        preview.show_status(msg, true);
+                    }
                 }
                 // A frame that cannot be placed is found again as soon as it can; the user is told meanwhile.
                 Push::Lost if !lost && !warned_full => {

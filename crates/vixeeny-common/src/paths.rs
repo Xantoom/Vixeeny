@@ -265,9 +265,87 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// A video or animation written beside its destination. Only the writer owning the temporary file removes it.
+pub struct PendingExport<'a> {
+    dest: &'a Path,
+    temp: PathBuf,
+    replace: bool,
+}
+
+impl<'a> PendingExport<'a> {
+    pub fn new(dest: &'a Path) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let replace = dest.try_exists()?;
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let temp = dest.with_file_name(format!(".vixeeny-{}-{n}.part.tmp", std::process::id()));
+            if temp == dest {
+                continue;
+            }
+            match std::fs::File::create_new(&temp) {
+                Ok(_) => return Ok(Self { dest, temp, replace }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.temp
+    }
+
+    /// Check cancellation after codecs have flushed. A concurrent export may have taken a previously free name.
+    pub fn publish(mut self, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<bool> {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if !self.replace {
+            std::fs::File::create_new(self.dest)?;
+        }
+        std::fs::rename(&self.temp, self.dest).inspect_err(|_| {
+            if !self.replace {
+                let _ = std::fs::remove_file(self.dest);
+            }
+        })?;
+        self.temp.clear();
+        Ok(true)
+    }
+}
+
+impl Drop for PendingExport<'_> {
+    fn drop(&mut self) {
+        if !self.temp.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_exports_and_late_cancellation_leave_the_winning_file_intact() {
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("vix-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("clip.gif");
+        let first = PendingExport::new(&dest).unwrap();
+        let second = PendingExport::new(&dest).unwrap();
+        let other = second.path().to_owned();
+        assert_ne!(first.path(), other);
+        std::fs::write(first.path(), b"first").unwrap();
+        assert!(first.publish(&AtomicBool::new(false)).unwrap());
+        assert!(second.publish(&AtomicBool::new(false)).is_err());
+        assert!(!other.exists());
+        let cancelled = PendingExport::new(&dest).unwrap();
+        std::fs::write(cancelled.path(), b"second").unwrap();
+        assert!(!cancelled.publish(&AtomicBool::new(true)).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_last_zone_reads_back_and_nothing_else_does() {

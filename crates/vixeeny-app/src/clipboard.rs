@@ -10,6 +10,36 @@ use vixeeny_platform::clipboard::ImageClip;
 
 use crate::still::Encoded;
 
+/// A file also saved remains usable if another application holds the clipboard.
+pub fn after_save(
+    settings: &Image,
+    image: &Bgra<'_>,
+    encoded: Option<Encoded<'_>>,
+    name: &str,
+) -> Result<(), crate::still::StillError> {
+    if settings.copy_to_clipboard {
+        copy_result(settings.keep_copy, copy_bgra(settings, image, encoded, name))?;
+    }
+    Ok(())
+}
+
+fn copy_result(saved: bool, result: anyhow::Result<()>) -> Result<(), crate::still::StillError> {
+    if let Err(e) = result {
+        if !saved {
+            return Err(crate::still::StillError::Clipboard(e));
+        }
+        tracing::warn!("clipboard: {e:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn clipboard_failure_is_fatal_only_without_a_saved_file() {
+    assert!(copy_result(false, Err(anyhow::anyhow!("busy"))).is_err());
+    assert!(copy_result(true, Err(anyhow::anyhow!("busy"))).is_ok());
+    assert!(copy_result(false, Ok(())).is_ok());
+}
+
 /// Copies `image`: as PNG (lossless) or, in another chosen format, as a file of that format (see
 /// `vixeeny_platform::clipboard`). A bitmap goes along in every case. `encoded`: the image already encoded with the
 /// image settings (the file just saved), not encoded again then, and the clipboard's file is that one when it was
