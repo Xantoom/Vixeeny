@@ -17,7 +17,7 @@ use vixeeny_overlay::toast::{ToastContent, ToastEvent, Toasts};
 pub enum Toast {
     /// A file was written.
     Saved(Saved, PathBuf),
-    /// A recording or a replay was written, with frames lost (the encoder could not keep up).
+    /// A recording or a replay was written, with frames lost.
     Lossy(Saved, PathBuf, u64),
     /// Something failed; the message is already user-facing.
     Failed(Failed, String),
@@ -553,7 +553,11 @@ fn content_of(toast: &Toast, thumb: Option<Thumb>) -> ToastContent {
     };
     content.clickable = clickable(toast);
     content.place = vixeeny_overlay::toast::Place::from_name(&config.notifications.place);
-    content.lifetime_ms = config.notifications.duration_ms();
+    content.lifetime_ms = if matches!(toast, Toast::Sample(_)) {
+        vixeeny_overlay::PREVIEW_MS
+    } else {
+        config.notifications.duration_ms()
+    };
     static APP_ICON: std::sync::OnceLock<Option<Thumb>> = std::sync::OnceLock::new();
     content.app_icon = APP_ICON
         .get_or_init(|| {
@@ -794,6 +798,11 @@ Merci"
         let bad = encode(&toast, Some(&Thumb { width: 2, height: 3, data: vec![0; 5], bgra: false }));
         assert_eq!(bad, encode_line(&toast.to_args()).into_bytes());
         assert_eq!(decode_line("saved-image\tx\t5000x2"), None);
+    }
+
+    #[test]
+    fn samples_have_a_three_second_deadline() {
+        assert_eq!(content_of(&Toast::Sample(Sample::Recording), None).lifetime_ms, 3000);
     }
 
     #[test]

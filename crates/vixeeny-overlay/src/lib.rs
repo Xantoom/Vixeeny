@@ -28,6 +28,9 @@ pub mod whats_new;
 pub mod widget;
 mod window;
 
+/// Settings previews stay under the pointer past this deadline.
+pub const PREVIEW_MS: u32 = 3000;
+
 pub use drawing::ScreenPart;
 pub use overlay::{Overlay, OverlayError, Screen, Screens, Wake, close, post, step_aside};
 pub use theme::{Look, dark_theme};

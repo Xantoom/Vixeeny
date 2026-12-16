@@ -120,6 +120,14 @@ pub fn depth(encoder: &Encoder, chroma: Chroma, hdr: bool, probe: Option<&ProbeR
     if can { 10 } else { 8 }
 }
 
+/// The preferred SDR depth may only be supported by another adapter of the same vendor.
+pub fn adapter_depth(encoder: &Encoder, chroma: Chroma, hdr: bool, entry: Option<&crate::probe::EncoderProbe>) -> u8 {
+    if !hdr && entry.is_some_and(|e| !e.formats.iter().any(|f| f.depth == 10 && f.chroma == chroma)) {
+        return 8;
+    }
+    depth(encoder, chroma, hdr, None)
+}
+
 /// An `aspect` setting: `source` (`None`) or `W:H`.
 pub fn aspect(setting: &str) -> Option<(u32, u32)> {
     let (w, h) = setting.split_once(':')?;
@@ -339,13 +347,16 @@ pub fn pick_auto_for<'a>(
     let best = probe.and_then(|probe| {
         registry
             .encoders()
-            .filter(|e| {
-                e.kind == Kind::Hardware
-                    && needs.met_by(e)
-                    && probe.supports(&e.id, needs.depth(), needs.chroma, needs.hdr)
+            .filter(|e| e.kind == Kind::Hardware && needs.met_by(e))
+            .filter_map(|e| {
+                let entry = probe.best(e, (needs.depth(), needs.chroma, needs.hdr), size.unwrap_or_default())?;
+                let integrated = probe.adapter_for(e.vendor, entry).is_some_and(|a| a.integrated);
+                Some((e, integrated))
             })
-            .filter(|e| size.is_none_or(|size| probe.fits(&e.id, size)))
-            .min_by_key(|e| (Some(e.family) != family, e.family.preference(), e.vendor.preference()))
+            .min_by_key(|(e, integrated)| {
+                (Some(e.family) != family, *integrated, e.family.preference(), e.vendor.preference())
+            })
+            .map(|(e, _)| e)
     });
     best.or_else(|| {
         family.and_then(|f| registry.encoders().find(|e| e.kind == Kind::Software && e.family == f && needs.met_by(e)))

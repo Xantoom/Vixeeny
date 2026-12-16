@@ -393,3 +393,74 @@ fn a_zone_of_the_screen_is_recorded_on_the_gpu() {
     let summary = rec.stop(10 * 1_000 * MS / 30).unwrap();
     assert_colour(centre(&summary.files[0]), "a zone via the GPU");
 }
+
+/// Feed one second of synthetic 1440p60 video as a burst. The queue holds the entire burst so the test
+/// checks the selected adapter, format and replay packets independently of the test machine's load.
+#[test]
+#[ignore = "hardware: exercises each available NVENC AV1 and AMF H.264 device"]
+fn balanced_1440p60_records_and_saves_replay_on_each_adapter() {
+    use vixeeny_encode::{ffmpeg_probe, probe, validate};
+    let registry = Registry::builtin().unwrap();
+    let prober = ffmpeg_probe::FfmpegProber::new(ffmpeg_probe::adapters());
+    let result = probe::probe(&registry, &prober, "test");
+    let size = (2560, 1440);
+    for entry in &result.encoders {
+        if !matches!(entry.id.as_str(), "nvenc_av1" | "amf_h264")
+            || entry.max.is_some_and(|(w, h)| w < size.0 || h < size.1)
+        {
+            continue;
+        }
+        let mut cfg = crate::common::config(&registry, &entry.id, PresetName::Balanced);
+        let adapter = result.adapter_for(cfg.encoder.vendor, entry).unwrap();
+        let (device, context) = d3d::create_device_at(Some((adapter.vendor_id, adapter.index as usize))).unwrap();
+        cfg.depth = validate::adapter_depth(&cfg.encoder, cfg.chroma, false, Some(entry));
+        cfg.output_size = size;
+        cfg.fps = Fps::whole(60);
+        cfg.queue = 64;
+        cfg.replay_seconds = Some(5);
+        let mut options = cfg.encoder.preset_options(PresetName::Balanced, size, 60, entry.tools);
+        cfg.encoder.fit_tools(&mut options, entry.tools, true, 2560 * 1440 * 60);
+        cfg.encoder.fit_depth(&mut options, cfg.depth);
+        cfg.options = options.into_iter().collect();
+        let pipeline = Arc::new(
+            GpuPipeline::new(
+                &device,
+                &context,
+                Source { size, texture: size, hdr: None },
+                size,
+                cfg.fps,
+                false,
+                cfg.depth == 10,
+                cfg.chroma,
+                Feed::Direct,
+            )
+            .unwrap(),
+        );
+        cfg.gpu = Some(Arc::clone(&pipeline));
+        let pixels = COLOUR.repeat((size.0 * size.1) as usize);
+        let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+        let source = vixeeny_platform::d3d::texture(
+            &device,
+            size,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            bind,
+            0,
+            Some((&pixels, size.0 * 4)),
+        )
+        .unwrap();
+        let dir = scratch(&entry.id);
+        let rec = Recorder::start(cfg, namer(&dir, "mkv")).unwrap();
+        let rect = Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
+        let start = std::time::Instant::now();
+        for i in 0..60 {
+            assert!(rec.push_hw(i * 1000 * MS / 60, pipeline.convert(&source, rect).unwrap()));
+        }
+        let replay = rec.save_replay(dir.join("replay.mkv")).unwrap();
+        let summary = rec.stop(1000 * MS).unwrap();
+        eprintln!("{} {}: {:?} for 60 frames", adapter.name, entry.id, start.elapsed());
+        assert_eq!(summary.frames, 60);
+        assert_eq!(summary.dropped_by_queue, 0);
+        assert_colour(centre(&summary.files[0]), "recording");
+        assert_colour(centre(&replay.wait().unwrap()), "replay");
+    }
+}

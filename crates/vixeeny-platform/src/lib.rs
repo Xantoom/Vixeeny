@@ -37,6 +37,7 @@ pub use windows_impl::{
 /// A graphics adapter as the OS reports it (the encoder probe derives its own view from it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuInfo {
+    pub integrated: bool,
     pub name: String,
     pub vendor_id: u32,
     pub device_id: u32,

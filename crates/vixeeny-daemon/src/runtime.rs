@@ -410,7 +410,8 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
                     }
                 };
                 if !sent {
-                    tracing::warn!("{action:?} not delivered");
+                    tracing::warn!("{action:?} not delivered, queued for the next connection");
+                    self.core.undelivered(action);
                 }
                 if !sent && carries_frozen {
                     self.thaw();

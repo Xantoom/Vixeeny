@@ -701,6 +701,7 @@ pub fn paint_tip(c: &Canvas<'_>, t: &Theme, u: f32, tip: &Tip, bubble: (f32, f32
     c.text(&tip.shortcut, inner, 12.0 * u, t.text_2, Align::Trailing)
 }
 
+const PREVIEW_TIMER: usize = 3;
 const ENTER_TIMER: usize = 1;
 const EXIT_TIMER: usize = 2;
 /// [`WM_POPUP`] parameter: a click elsewhere.
@@ -715,6 +716,7 @@ struct Inner {
     model: RefCell<Strip>,
     animate: bool,
     /// The slide-in is over: the label may show.
+    preview_expired: Cell<bool>,
     entered: Cell<bool>,
     exiting: Cell<bool>,
     done: Cell<bool>,
@@ -807,6 +809,9 @@ impl Inner {
 
     /// After input: starts the exit once the strip goes, and shows the new state.
     fn after_input(&self) {
+        if self.preview_expired.get() && matches!(self.model.borrow().hover, None | Some(Target::Outside)) {
+            self.model.borrow_mut().close();
+        }
         let closing = self.model.borrow().closing;
         if closing && !self.exiting.replace(true) {
             let (rest, out) = self.model.borrow().layout.travel();
@@ -833,6 +838,10 @@ impl Inner {
                     ENTER_TIMER => {
                         self.entered.set(true);
                         self.refresh();
+                    }
+                    PREVIEW_TIMER => {
+                        self.preview_expired.set(true);
+                        self.after_input();
                     }
                     EXIT_TIMER => self.done.set(true),
                     _ => {}
@@ -944,6 +953,7 @@ impl SidePanel {
             tip,
             model: RefCell::new(Strip::new(entries, layout, state.pinned)),
             animate: state.animate,
+            preview_expired: Cell::new(false),
             entered: Cell::new(!state.animate),
             exiting: Cell::new(false),
             done: Cell::new(false),
@@ -971,6 +981,14 @@ impl SidePanel {
             // SAFETY: plain call; a window that is gone makes it fail, nothing else.
             let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), popup::WM_POPUP, WPARAM(DISMISS), LPARAM(0)) };
         }
+    }
+
+    pub fn preview(&self) -> Result<()> {
+        self.run_with(|_| {
+            // SAFETY: one deadline for this live preview window, cancelled on delivery.
+            unsafe { SetTimer(Some(self.inner.popup.hwnd), PREVIEW_TIMER, crate::PREVIEW_MS, None) };
+        })
+        .map(|_| ())
     }
 
     /// Shows the strip, slides it in, and runs until something is picked, Escape is pressed, or the user goes
@@ -1005,6 +1023,20 @@ mod tests {
 
     pub(crate) fn state() -> SideState {
         SideState { recording: false, replay: false, dark: true, edge: Edge::Right, animate: false, pinned: false }
+    }
+
+    #[test]
+    fn preview_expires_after_hover_even_if_pinned() {
+        let mut sample = state();
+        sample.animate = false;
+        sample.pinned = true;
+        let panel = SidePanel::new(&texts(), &sample, PhysicalRect::new(-32000, -32000, 400, 700), 96).unwrap();
+        let inner = &panel.inner;
+        inner.model.borrow_mut().hover = Some(Target::Strip);
+        inner.message(WM_TIMER, WPARAM(PREVIEW_TIMER), LPARAM(0));
+        assert!(!inner.done.get());
+        inner.message(popup::WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        assert!(inner.done.get());
     }
 
     #[test]

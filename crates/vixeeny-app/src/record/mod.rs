@@ -788,7 +788,19 @@ fn plan(
     // The GPU the probe found able to do it: with two of one vendor, not always the first.
     let on_gpu = probe
         .as_ref()
-        .and_then(|p| p.best(&encoder.id, (if keeps_hdr { 10 } else { 8 }, needs.chroma, keeps_hdr), output_size));
+        .and_then(|p| p.best(&encoder, (if keeps_hdr { 10 } else { 8 }, needs.chroma, keeps_hdr), output_size));
+    if encoder.kind == Kind::Hardware && probe.is_some() && on_gpu.is_none() {
+        anyhow::bail!("no adapter supports {} at {output_size:?} with {needs:?}", encoder.id);
+    }
+    if let Some(adapter) = probe.as_ref().and_then(|p| p.adapter_for(encoder.vendor, on_gpu?)) {
+        tracing::info!(
+            "{} on {} (vendor index {}, integrated={}, replay={replay})",
+            encoder.id,
+            adapter.name,
+            adapter.index,
+            adapter.integrated
+        );
+    }
     let index = on_gpu.and_then(|e| e.adapter).unwrap_or(0);
     let gpu_at = vendor_of(&encoder).map(|vendor| (vendor, index as usize));
     // The replay runs beside a game: without a hardware encoder, none.
@@ -829,7 +841,7 @@ fn plan(
     );
     // An SDR monitor has nothing to preserve: such a recording stays SDR.
     let hdr = keeps_hdr;
-    let depth = validate::depth(&encoder, chroma, hdr, probe.as_ref());
+    let depth = validate::adapter_depth(&encoder, chroma, hdr, on_gpu);
     encoder.fit_depth(&mut options, depth);
     let options: Vec<(String, String)> = options.into_iter().collect();
     let (mut audio, unknown) = vixeeny_audio::plan_tracks(&with_target(&profile.audio));
@@ -1277,6 +1289,7 @@ fn launch(plan: Plan, prefix: Option<Arc<Parked>>) -> anyhow::Result<Handle> {
                 let reading = Arc::clone(&reading);
                 let gpu_queued = Arc::new(AtomicUsize::new(0));
                 let (crop, zone) = (plan.config.crop, plan.config.zone);
+                let mut conversion_failed = false;
                 let sink: vixeeny_capture::TextureSink = Box::new(move |texture, content, time_ns| {
                     if !reading.load(Ordering::Acquire) {
                         return false;
@@ -1295,9 +1308,16 @@ fn launch(plan: Plan, prefix: Option<Arc<Parked>>) -> anyhow::Result<Handle> {
                         bottom: (top + height) as i32,
                     };
                     // A refused conversion (pool exhausted, GPU busy) is a dropped frame.
-                    let sent = pipeline
-                        .convert(texture, rect)
-                        .is_ok_and(|frame| tx.try_send(Some((time_ns, frame, slot))).is_ok());
+                    let sent = match pipeline.convert(texture, rect) {
+                        Ok(frame) => tx.try_send(Some((time_ns, frame, slot))).is_ok(),
+                        Err(error) => {
+                            if !conversion_failed {
+                                tracing::warn!("GPU frame conversion failed: {error}");
+                                conversion_failed = true;
+                            }
+                            false
+                        }
+                    };
                     if !sent {
                         lost.fetch_add(1, Ordering::Relaxed);
                     }

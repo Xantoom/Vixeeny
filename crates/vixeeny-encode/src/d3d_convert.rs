@@ -87,9 +87,12 @@ pub fn create_device(vendor_id: Option<u32>) -> Result<(ID3D11Device, ID3D11Devi
 /// [`create_device`] on the `index`-th adapter of the vendor of `gpu` (`(vendor, index)`, the order of DXGI): with two
 /// GPUs of one vendor, the one whose encoder was found able.
 pub fn create_device_at(gpu: Option<(u32, usize)>) -> Result<(ID3D11Device, ID3D11DeviceContext), D3dError> {
-    let adapter = gpu.and_then(|(vendor, index)| {
-        vixeeny_platform::d3d::adapter(vendor, index).or_else(|| vixeeny_platform::d3d::adapter(vendor, 0))
-    });
+    let adapter = gpu
+        .map(|(vendor, index)| {
+            vixeeny_platform::d3d::adapter(vendor, index)
+                .ok_or(D3dError::Missing("selected graphics adapter unavailable"))
+        })
+        .transpose()?;
     let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     let (device, context) = vixeeny_platform::d3d::device(adapter.as_ref(), D3D_DRIVER_TYPE_HARDWARE, flags)?;
     if let Ok(mt) = device.cast::<ID3D11Multithread>() {

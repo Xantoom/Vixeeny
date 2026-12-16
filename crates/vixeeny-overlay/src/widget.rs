@@ -362,6 +362,7 @@ pub fn tip_origin(widget: RECT, anchor_x: i32, size: (u32, u32), work: RECT) -> 
     popup::keep_inside((anchor_x - w / 2, y), (w, h), work)
 }
 
+const PREVIEW_TIMER: usize = 6;
 const TICK_TIMER: usize = 1;
 const FADE_TIMER: usize = 2;
 const TIP_TIMER: usize = 3;
@@ -414,6 +415,7 @@ struct Inner {
     alert_text: RefCell<String>,
     tip: RefCell<Option<TipWindow>>,
     press: Cell<Option<WidgetTarget>>,
+    preview_expired: Cell<bool>,
     hovered: Cell<bool>,
     /// Faded out (auto-hide).
     faded: Cell<bool>,
@@ -792,6 +794,14 @@ impl Inner {
         let (x, y) = popup::point(lparam);
         match msg {
             WM_TIMER => match wparam.0 {
+                PREVIEW_TIMER => {
+                    self.timer(PREVIEW_TIMER, None);
+                    self.preview_expired.set(true);
+                    if !self.hovered.get() {
+                        self.leave(Then::Close);
+                    }
+                    return Some(LRESULT(0));
+                }
                 TICK_TIMER => {
                     {
                         let mut look = self.look.borrow_mut();
@@ -856,6 +866,10 @@ impl Inner {
             }
             popup::WM_MOUSELEAVE => {
                 self.hovered.set(false);
+                if self.preview_expired.get() {
+                    self.leave(Then::Close);
+                    return Some(LRESULT(0));
+                }
                 self.look.borrow_mut().hover = None;
                 self.hide_tip();
                 if self.auto_hide {
@@ -963,6 +977,7 @@ impl Widget {
             alert_text: RefCell::default(),
             tip: RefCell::default(),
             press: Cell::new(None),
+            preview_expired: Cell::new(false),
             hovered: Cell::new(false),
             faded: Cell::new(false),
             opacity: Cell::new(1.0),
@@ -1024,9 +1039,26 @@ impl Widget {
     /// Shows the bar, rising into place (with [`Display::Alerts`], once something goes wrong), and runs until
     /// [`Widget::close`].
     pub fn run(&self) -> Result<()> {
+        self.show(false)
+    }
+
+    pub fn toggle_pause(&self) {
+        let clock = self.inner.clock.get();
+        self.set_state(!clock.paused, clock.elapsed(Instant::now()));
+    }
+
+    pub fn preview(&self) -> Result<()> {
+        self.set_state(false, Duration::from_secs(12));
+        self.show(true)
+    }
+
+    fn show(&self, preview: bool) -> Result<()> {
         let inner = &self.inner;
         if !inner.alerts_only || inner.look.borrow().alert != Alert::None {
             inner.appear()?;
+        }
+        if preview {
+            inner.timer(PREVIEW_TIMER, Some(crate::PREVIEW_MS));
         }
         popup::pump_while(|| !inner.closed.get());
         inner.timer(TICK_TIMER, None);
@@ -1090,6 +1122,18 @@ mod tests {
         assert!(!ticking(&shown));
         shown.inner.message(hold, WPARAM(0), LPARAM(0));
         assert!(ticking(&shown));
+    }
+
+    #[test]
+    fn preview_stays_until_the_pointer_leaves() {
+        let at = PhysicalRect::new(-32000, -32000, 300, 60);
+        let widget = Widget::new(at, (1.0, 0.0), 96, Look::default(), Display::Always).unwrap();
+        let inner = &widget.inner;
+        inner.hovered.set(true);
+        inner.message(WM_TIMER, WPARAM(PREVIEW_TIMER), LPARAM(0));
+        assert!(!inner.closed.get());
+        inner.message(popup::WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        assert!(inner.closed.get());
     }
 
     #[test]

@@ -399,8 +399,8 @@ keys! {
     CutNoMatch => "No result", "Aucun résultat";
     CutMax => "max", "max";
     UnitGb => "GB", "Go";
-    WidgetFrameLost => "1 frame lost: the encoder cannot keep up", "1 image perdue : l’encodeur ne suit pas";
-    WidgetFramesLost => "{n} frames lost: the encoder cannot keep up", "{n} images perdues : l’encodeur ne suit pas";
+    WidgetFrameLost => "1 frame lost", "1 image perdue";
+    WidgetFramesLost => "{n} frames lost", "{n} images perdues";
     UiSearch => "Search", "Rechercher";
     UiResetAll => "Reset all settings", "Réinitialiser tous les paramètres";
     UiResetAllTitle => "Reset all settings?", "Réinitialiser tous les paramètres ?";

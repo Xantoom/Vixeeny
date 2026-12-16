@@ -54,21 +54,34 @@ fn to_global(hotkey: &Hotkey) -> Result<HotKey, String> {
 
 impl HotkeyBackend for Hotkeys {
     fn apply(&mut self, bindings: &[(ActionId, Hotkey)]) -> Vec<(Hotkey, String)> {
-        // Forget the previous set first; a failure here only means it was not registered.
-        let _ = self.manager.unregister_all(&self.registered);
-        self.registered.clear();
+        // Keep unchanged shortcuts registered through a reload. One stale registration must not prevent
+        // Windows from releasing the remaining keys when the shortcut editor opens.
+        let desired: Vec<_> = bindings.iter().map(|(_, key)| to_global(key)).collect();
+        self.registered.retain(|key| {
+            if desired.iter().any(|entry| entry.as_ref().ok() == Some(key)) {
+                return true;
+            }
+            if let Err(error) = self.manager.unregister(*key) {
+                tracing::warn!("cannot release {key:?}: {error}");
+            }
+            false
+        });
         let Ok(mut actions) = self.actions.lock() else {
             return bindings.iter().map(|(_, h)| (h.clone(), "hotkey table poisoned".into())).collect();
         };
         actions.clear();
         let mut failures = Vec::new();
-        for (action, hotkey) in bindings {
-            let result = to_global(hotkey)
-                .and_then(|global| self.manager.register(global).map(|()| global).map_err(|e| e.to_string()));
+        for ((action, hotkey), key) in bindings.iter().zip(desired) {
+            let result = key.and_then(|global| {
+                if !self.registered.contains(&global) {
+                    self.manager.register(global).map_err(|e| e.to_string())?;
+                    self.registered.push(global);
+                }
+                Ok(global)
+            });
             match result {
                 Ok(global) => {
                     actions.insert(global.id(), *action);
-                    self.registered.push(global);
                 }
                 Err(e) => failures.push((hotkey.clone(), format!("{action:?}: {e}"))),
             }

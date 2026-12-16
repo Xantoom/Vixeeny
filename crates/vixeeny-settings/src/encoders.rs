@@ -86,7 +86,15 @@ pub fn best<'a>(env: &'a Env, hardware: bool, auto_codec: &str) -> Option<&'a En
     let screen = crate::pages::main_screen(env);
     let fits = |e: &EncoderInfo| env.probe.as_ref().is_none_or(|p| !e.hardware || p.fits(&e.id, screen));
     let family = Family::from_name(auto_codec);
-    choices(env, hardware).into_iter().min_by_key(|e| (!fits(e), Some(e.family) != family, e.rank))
+    let integrated = |e: &EncoderInfo| {
+        let Some(probe) = env.probe.as_ref() else { return false };
+        let Some(encoder) = registry().and_then(|r| r.get(&e.id)) else { return false };
+        probe
+            .best(encoder, (8, vixeeny_encode::registry::Chroma::C420, false), screen)
+            .and_then(|entry| probe.adapter_for(encoder.vendor, entry))
+            .is_some_and(|a| a.integrated)
+    };
+    choices(env, hardware).into_iter().min_by_key(|e| (!fits(e), Some(e.family) != family, integrated(e), e.rank))
 }
 
 /// Whether this computer may have a hardware encoder: one was found, or they are still being looked for.

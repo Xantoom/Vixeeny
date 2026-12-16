@@ -84,11 +84,14 @@ pub fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, D3d
 pub fn adapter(vendor_id: u32, index: usize) -> Option<IDXGIAdapter> {
     // SAFETY: plain DXGI enumeration; every call is checked.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut seen = Vec::new();
     (0..)
         // SAFETY: `factory` is live; the index runs until the enumeration reports the end.
         .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
-        // SAFETY: a live adapter.
-        .filter(|a: &IDXGIAdapter1| unsafe { a.GetDesc1() }.is_ok_and(|d| d.VendorId == vendor_id))
+        .filter(|a: &IDXGIAdapter1| {
+            // SAFETY: a live adapter.
+            unsafe { a.GetDesc1() }.is_ok_and(|d| d.VendorId == vendor_id && crate::machine::first_sight(&mut seen, &d))
+        })
         .nth(index)
         .and_then(|a| a.cast().ok())
 }

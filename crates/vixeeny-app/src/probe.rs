@@ -5,38 +5,14 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use vixeeny_encode::probe::{
-    Adapter, Partial, ProbeResult, ProbeScope, cached_or_probe, run_isolated, vendor_from_pci,
-};
+pub use vixeeny_encode::ffmpeg_probe::adapters;
+use vixeeny_encode::probe::{Partial, ProbeResult, ProbeScope, cached_or_probe, run_isolated};
 use vixeeny_encode::registry::Registry;
 
 /// How long the child may take before it is killed (the target is under 5 s).
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Serialises concurrent probes across `--warm-probe`, replay startup and settings.
 const PROBE_LOCK: &str = "Vixeeny.HwProbe";
-
-/// The GPUs of this machine; `index` counts the adapters of the same vendor.
-pub fn adapters() -> Vec<Adapter> {
-    let mut counts = std::collections::HashMap::<u32, u32>::new();
-    vixeeny_platform::gpu_adapters()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|g| {
-            let n = counts.entry(g.vendor_id).or_default();
-            let index = *n;
-            *n += 1;
-            Adapter {
-                index,
-                vendor: vendor_from_pci(g.vendor_id),
-                name: g.name,
-                vendor_id: g.vendor_id,
-                device_id: g.device_id,
-                driver_version: g.driver_version,
-                software: g.software,
-            }
-        })
-        .collect()
-}
 
 /// The child process: probes (all GPUs, one `--adapter N`, or `--software-only`) and prints the result on stdout.
 pub fn child(args: &[String]) -> anyhow::Result<()> {

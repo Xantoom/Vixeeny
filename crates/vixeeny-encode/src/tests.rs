@@ -303,6 +303,7 @@ fn gpu(index: u32, name: &str, vendor_id: u32, driver: &str) -> Adapter {
         vendor_id,
         device_id: 0x2684,
         driver_version: driver.into(),
+        integrated: vendor_id == 0x8086,
         software: vendor_id == 0x1414,
     }
 }
@@ -412,6 +413,45 @@ fn a_system_without_a_gpu_only_offers_software() {
     let r = registry();
     assert_eq!(pick_auto(&r, Some(&result), None, None).map(|e| e.id.as_str()), Some("libx264"));
     assert_eq!(pick_auto(&r, None, None, None).map(|e| e.id.as_str()), Some("libx264"));
+}
+
+#[test]
+fn amd_integrated_and_nvidia_discrete_do_not_share_vendor_index_zero() {
+    let r = registry();
+    let mut machine = multi_gpu();
+    machine.adapters = vec![
+        Adapter { integrated: true, ..gpu(0, "Radeon Graphics", 0x1002, "1") },
+        gpu(0, "RTX 4070 Ti", 0x10de, "2"),
+    ];
+    let mut result = probe(&r, &machine, "0.1");
+    result.encoders.push(EncoderProbe {
+        id: "amf_h264".into(),
+        adapter: Some(0),
+        formats: vec![FormatProbe { depth: 8, chroma: Chroma::C420, uhd: true, hdr: false }],
+        tools: None,
+        max: Some((4096, 2160)),
+    });
+    let size = (2560, 1440);
+    let automatic = pick_auto(&r, Some(&result), Some(size), None).unwrap();
+    assert_eq!(automatic.id, "nvenc_av1");
+    for (encoder, integrated) in [(automatic, false), (r.get("amf_h264").unwrap(), true)] {
+        let entry = result.best(encoder, (8, Chroma::C420, false), size).unwrap();
+        assert_eq!(result.adapter_for(encoder.vendor, entry).unwrap().integrated, integrated);
+    }
+    assert!(result.best(r.get("amf_h264").unwrap(), (10, Chroma::C420, true), size).is_none());
+}
+
+#[test]
+fn automatic_selection_prefers_a_discrete_card_but_respects_the_requested_codec() {
+    let r = registry();
+    let mut result = probe(&r, &multi_gpu(), "0.1");
+    result.encoders.retain(|e| e.id != "nvenc_av1");
+    assert_eq!(pick_auto(&r, Some(&result), None, None).unwrap().id, "nvenc_hevc");
+    assert_eq!(pick_auto(&r, Some(&result), None, Some(Family::Av1)).unwrap().id, "qsv_av1");
+    let mut swapped = result.adapters.clone();
+    swapped[0].index = 1;
+    swapped[1].index = 0;
+    assert_ne!(cache_key(&swapped, "0.1"), result.key);
 }
 
 #[test]
@@ -573,11 +613,15 @@ fn of_two_gpus_of_a_vendor_the_one_that_can_records() {
         encoders: vec![of(0, (4096, 2176), true), of(1, (8192, 4352), true), of(2, (8192, 4352), false)],
         ..ProbeResult::default()
     };
-    let on = |format, size| result.best("amf_hevc", format, size).and_then(|e| e.adapter);
+    let registry = registry();
+    let on = |format, size| result.best(registry.get("amf_hevc").unwrap(), format, size).and_then(|e| e.adapter);
+    let mut eight = of(0, (4096, 2176), false);
+    eight.formats[0].depth = 8;
+    assert_eq!(crate::validate::adapter_depth(registry.get("amf_hevc").unwrap(), Chroma::C420, false, Some(&eight)), 8);
     let hdr = (10, Chroma::C420, true);
     assert_eq!(on(hdr, (3840, 2160)), Some(0));
     assert_eq!(on(hdr, (5120, 1440)), Some(1));
-    assert_eq!(on(hdr, (16384, 1440)), Some(0), "none takes it: the first with the format");
+    assert_eq!(on(hdr, (16384, 1440)), None, "no adapter takes both");
 }
 
 #[test]

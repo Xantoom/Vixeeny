@@ -435,8 +435,7 @@ fn preview_overlay(config: Config, widget: bool) {
         return;
     }
     std::thread::spawn(move || {
-        let result =
-            if widget { preview_widget(&config) } else { crate::side::run(&config, false, false, false).map(|_| ()) };
+        let result = if widget { preview_widget(&config) } else { crate::side::preview(&config) };
         if let Err(e) = result {
             tracing::warn!("overlay preview: {e:#}");
         }
@@ -445,35 +444,31 @@ fn preview_overlay(config: Config, widget: bool) {
 }
 
 fn preview_widget(config: &Config) -> anyhow::Result<()> {
-    use crate::widget_math::FromWidget;
-    use std::time::{Duration, Instant};
+    use crate::widget_math::{corner_fraction, corner_geometry};
+    use vixeeny_overlay::widget::{Display, Widget, WidgetEvent};
+    vixeeny_platform::ensure_dpi_aware();
     let monitors = vixeeny_platform::monitor_layout()?;
     let (x, y) = vixeeny_platform::cursor_position()?;
     let monitor = vixeeny_platform::monitor_at(&monitors, x, y).or_else(|| monitors.first()).context("no monitor")?;
-    let mut settings = config.recording_widget.clone();
-    // Show the sample even in the visibility mode that only shows alerts.
-    settings.display = "always".into();
-    let (send, receive) = std::sync::mpsc::channel();
-    let mut sample = crate::widget::Widget::spawn(&settings, monitor, move |press| {
-        let _ = send.send(press);
-    })?;
-    let start = Instant::now();
-    let mut paused = false;
-    let mut elapsed = Duration::from_secs(12);
-    let mut last = start;
-    while start.elapsed() < Duration::from_secs(8) {
-        if !paused {
-            elapsed += last.elapsed();
+    let settings = &config.recording_widget;
+    let geometry = corner_geometry(&settings.corner, settings.custom, monitor.work, monitor.dpi);
+    let anchor = corner_fraction(&settings.corner, settings.custom);
+    let look = vixeeny_overlay::Look::new(
+        crate::dark(config),
+        vixeeny_platform::system_accent(),
+        vixeeny_platform::animations_enabled(),
+    );
+    let bar = std::rc::Rc::new(Widget::new(geometry, anchor, monitor.dpi, look, Display::Always)?);
+    let weak = std::rc::Rc::downgrade(&bar);
+    bar.on_event(move |event| {
+        if let Some(bar) = weak.upgrade() {
+            match event {
+                WidgetEvent::Stop => bar.close(),
+                WidgetEvent::TogglePause => bar.toggle_pause(),
+            }
         }
-        last = Instant::now();
-        sample.state(paused, elapsed);
-        match receive.recv_timeout(Duration::from_millis(100)) {
-            Ok(FromWidget::Stop) => break,
-            Ok(FromWidget::TogglePause) => paused = !paused,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    }
+    });
+    bar.preview()?;
     Ok(())
 }
 

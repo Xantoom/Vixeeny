@@ -75,6 +75,14 @@ pub fn dismiss_open() -> bool {
 
 /// Shows the overlay until the user picks, dismisses it, or clicks elsewhere.
 pub fn run(config: &Config, recording: bool, replay: bool, pinned: bool) -> anyhow::Result<Outcome> {
+    show(config, recording, replay, pinned, false)
+}
+
+pub fn preview(config: &Config) -> anyhow::Result<()> {
+    show(config, false, false, false, true).map(|_| ())
+}
+
+fn show(config: &Config, recording: bool, replay: bool, pinned: bool, preview: bool) -> anyhow::Result<Outcome> {
     vixeeny_platform::ensure_dpi_aware();
     let monitors = vixeeny_platform::monitor_layout()?;
     let (x, y) = vixeeny_platform::cursor_position()?;
@@ -93,6 +101,11 @@ pub fn run(config: &Config, recording: bool, replay: bool, pinned: bool) -> anyh
     let texts = texts(config, lang);
     let geometry = panel_geometry(state.edge, monitor.rect, monitor.dpi, &entries(&texts, &state));
     let panel = SidePanel::new(&texts, &state, geometry, monitor.dpi)?;
+
+    if preview {
+        panel.preview()?;
+        return Ok(Outcome::default());
+    }
 
     // A click elsewhere closes it. Losing the focus says so only when Windows let the strip take it, which it does not
     // always do for a window opened by a shortcut: the clicks are watched directly. The strip closes on the next turn

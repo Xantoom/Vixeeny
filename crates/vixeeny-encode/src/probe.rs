@@ -30,6 +30,8 @@ pub struct Adapter {
     pub driver_version: String,
     /// A software renderer (WARP): never used for encoding.
     pub software: bool,
+    #[serde(default)]
+    pub integrated: bool,
 }
 
 /// PCI vendor ids.
@@ -142,18 +144,26 @@ impl ProbeResult {
             .any(|e| e.formats.iter().any(|f| f.depth == depth && f.chroma == chroma && (!hdr || f.hdr)))
     }
 
-    /// `encoder` on the GPU to record `size` with in `depth`-bit `chroma` (HDR when `hdr`): the first that takes both,
-    /// else the first with the format, else the first that has it.
+    pub fn adapter_for(&self, vendor: Vendor, entry: &EncoderProbe) -> Option<&Adapter> {
+        let index = entry.adapter?;
+        self.adapters.iter().find(|a| a.vendor == vendor && a.index == index && !a.software)
+    }
+
+    /// Prefer a dedicated GPU among those that can handle both the format and the size.
     pub fn best(
         &self,
-        encoder: &str,
+        encoder: &Encoder,
         (depth, chroma, hdr): (u8, Chroma, bool),
         size: (u32, u32),
     ) -> Option<&EncoderProbe> {
-        let mine = || self.encoders.iter().filter(|e| e.id == encoder);
-        let format =
-            |e: &&EncoderProbe| e.formats.iter().any(|f| f.depth == depth && f.chroma == chroma && (!hdr || f.hdr));
-        mine().filter(format).find(|e| e.takes(size)).or_else(|| mine().find(format)).or_else(|| mine().next())
+        self.encoders
+            .iter()
+            .filter(|e| {
+                e.id == encoder.id
+                    && e.takes(size)
+                    && e.formats.iter().any(|f| f.depth == depth && f.chroma == chroma && (!hdr || f.hdr))
+            })
+            .min_by_key(|e| self.adapter_for(encoder.vendor, e).is_some_and(|a| a.integrated))
     }
 
     /// Whether `encoder` takes pictures of `size` on a GPU that has it (always when its driver does not say how large).
@@ -363,7 +373,12 @@ pub fn merge_results(adapters: Vec<Adapter>, version: &str, parts: Vec<ProbeResu
 pub fn cache_key(adapters: &[Adapter], version: &str) -> String {
     let mut parts: Vec<String> = adapters
         .iter()
-        .map(|a| format!("{:04x}:{:04x}:{}:{}", a.vendor_id, a.device_id, a.name, a.driver_version))
+        .map(|a| {
+            format!(
+                "{:04x}:{:04x}:{}:{}:{}:{}",
+                a.vendor_id, a.device_id, a.index, a.integrated, a.name, a.driver_version
+            )
+        })
         .collect();
     parts.sort();
     format!("vixeeny {version}; {}", parts.join("; "))

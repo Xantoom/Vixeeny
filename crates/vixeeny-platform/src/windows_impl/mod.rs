@@ -1626,6 +1626,7 @@ pub fn exe_metadata(path: &str) -> crate::ExeMetadata {
 
 /// The graphics adapters, in DXGI order, each card once.
 pub fn gpu_adapters() -> Result<Vec<crate::GpuInfo>> {
+    let dxcore = crate::machine::DxCore::load();
     use windows::core::Interface;
     // SAFETY: plain DXGI enumeration; every interface is released when dropped.
     unsafe {
@@ -1646,6 +1647,10 @@ pub fn gpu_adapters() -> Result<Vec<crate::GpuInfo>> {
             let driver =
                 adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map(crate::format_driver_version).unwrap_or_default();
             out.push(crate::GpuInfo {
+                integrated: dxcore
+                    .as_ref()
+                    .and_then(|d| d.is_integrated(&desc.AdapterLuid))
+                    .unwrap_or(desc.DedicatedVideoMemory == 0),
                 name: String::from_utf16_lossy(&desc.Description[..len]),
                 vendor_id: desc.VendorId,
                 device_id: desc.DeviceId,

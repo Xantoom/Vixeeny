@@ -291,14 +291,14 @@ impl Drop for LoadedDll {
 
 /// Queries adapter topology through DXCore (Windows 10 1903+), which reads WDDM metadata without creating a Direct3D
 /// device or loading any GPU user-mode driver. Loaded dynamically so older Windows 10 builds degrade cleanly.
-struct DxCore {
+pub(crate) struct DxCore {
     // Dropped before `_module` is freed (field drop order).
     factory: IDXCoreAdapterFactory,
     _module: LoadedDll,
 }
 
 impl DxCore {
-    fn load() -> Option<Self> {
+    pub(crate) fn load() -> Option<Self> {
         type CreateFactory = unsafe extern "system" fn(*const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
         // SAFETY: `dxcore.dll` is a Windows system library; freed when `module` drops.
         let module = LoadedDll(unsafe { LoadLibraryW(w!("dxcore.dll")) }.ok()?);
@@ -318,7 +318,7 @@ impl DxCore {
     }
 
     /// Whether the adapter identified by `luid` is integrated (UMA), without loading a Direct3D driver.
-    fn is_integrated(&self, luid: &LUID) -> Option<bool> {
+    pub(crate) fn is_integrated(&self, luid: &LUID) -> Option<bool> {
         // SAFETY: `luid` is a valid adapter LUID from DXGI.
         let adapter: IDXCoreAdapter = unsafe { self.factory.GetAdapterByLuid(luid) }.ok()?;
         // SAFETY: `adapter` is valid.

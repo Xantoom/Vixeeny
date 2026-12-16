@@ -155,6 +155,12 @@ impl Core {
         fx
     }
 
+    /// The pipe closed before the action was sent. Keep it until the process exits or reconnects.
+    pub fn undelivered(&mut self, action: ActionId) {
+        self.ready = false;
+        self.queued.push(action);
+    }
+
     fn run(&mut self, action: ActionId, fx: &mut Vec<Effect>) {
         if self.connected && self.ready && !self.exit_expected {
             self.last_action = Some(action);
@@ -209,7 +215,7 @@ impl Core {
         self.current = None;
         self.connected = false;
         self.ready = false;
-        self.queued.clear();
+        let pending = std::mem::take(&mut self.queued);
         self.reset_recording(fx);
         // Only a crash starts the last action again: one ended on purpose (a recording stopped by killing the app) must
         // not start once more.
@@ -232,6 +238,11 @@ impl Core {
             self.consecutive_crashes = 0;
         }
         self.exit_expected = false;
+        if !crashed {
+            for action in pending {
+                self.run(action, fx);
+            }
+        }
     }
 
     /// A vanished app cannot still be recording: clear the tray dot.
@@ -277,6 +288,17 @@ mod tests {
         let mut core = Core::new();
         core.handle(Event::Action(ActionId::OpenSettings));
         assert!(core.handle(Event::Action(ActionId::CaptureRegion)).is_empty());
+        core.handle(Event::AppConnected);
+        assert_eq!(core.handle(Event::App(AppToDaemon::Ready)), vec![run(ActionId::CaptureRegion)]);
+    }
+
+    #[test]
+    fn shortcuts_during_disconnect_survive_a_clean_exit_in_order() {
+        let mut core = ready_app();
+        core.undelivered(ActionId::CaptureWindow);
+        core.handle(Event::AppDisconnected);
+        assert!(core.handle(Event::Action(ActionId::CaptureRegion)).is_empty());
+        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: false }), vec![spawn(2, ActionId::CaptureWindow)]);
         core.handle(Event::AppConnected);
         assert_eq!(core.handle(Event::App(AppToDaemon::Ready)), vec![run(ActionId::CaptureRegion)]);
     }

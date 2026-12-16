@@ -21,6 +21,12 @@ fn to_bgra(img: RgbaImage) -> Vec<u8> {
     img.into_bgra()
 }
 
+fn clipboard_pixels(img: RgbaImage, scale: u8) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (img.width, img.height);
+    let bytes = to_bgra(img);
+    vixeeny_image::scale::downscale_bgra(&Bgra::new(w, h, w as usize * 4, &bytes), scale).unwrap_or((w, h, bytes))
+}
+
 /// Copies the editor's picture under the name it would be saved under.
 fn copy_to_clipboard(config: &Config, snap: &Snapshot, action: ActionId, img: RgbaImage) -> anyhow::Result<()> {
     let now = vixeeny_platform::local_time();
@@ -34,10 +40,10 @@ fn copy_to_clipboard(config: &Config, snap: &Snapshot, action: ActionId, img: Rg
         now: &now,
         after_save: None,
     };
-    let name = still::file_stem(action, snap, &dest, &vixeeny_platform::exe_metadata, (img.width, img.height));
-    let (width, height) = (img.width, img.height);
-    let bgra = to_bgra(img);
-    copy_bgra(&config.image.for_action(action), &Bgra::new(width, height, width as usize * 4, &bgra), None, &name)
+    let settings = config.image.for_action(action);
+    let (width, height, bgra) = clipboard_pixels(img, settings.scale);
+    let name = still::file_stem(action, snap, &dest, &vixeeny_platform::exe_metadata, (width, height));
+    copy_bgra(&settings, &Bgra::new(width, height, width as usize * 4, &bgra), None, &name)
 }
 
 pub use crate::clipboard::copy_bgra;
@@ -1003,6 +1009,14 @@ mod tests {
     use vixeeny_editor::{Modifiers, Point, Tool};
 
     use super::*;
+
+    #[test]
+    fn editor_copy_scales_the_pixels_before_encoding() {
+        let img = RgbaImage::filled(160, 100, vixeeny_editor::Color::rgb(10, 20, 30));
+        let (w, h, data) = clipboard_pixels(img, 50);
+        assert_eq!((w, h), (80, 50));
+        assert_eq!(data, [30, 20, 10, 255].repeat(80 * 50));
+    }
 
     #[test]
     fn hdr_annotation_channels_match_the_transfer_function_for_every_byte() {
