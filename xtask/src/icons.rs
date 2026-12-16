@@ -18,8 +18,6 @@ const TILE_BOTTOM: (u8, u8, u8) = (0x1c, 0x1d, 0x23);
 const SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 /// The sizes also written as PNG files.
 const PNGS: [u32; 4] = [48, 64, 128, 256];
-/// Below this size the capture corners would blur into the letter: the small icons show the V alone, larger.
-const DETAILED_FROM: u32 = 32;
 
 fn out_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../packaging/icons")
@@ -108,13 +106,11 @@ pub fn pixmap(size: u32) -> Result<Pixmap> {
     let scale = Transform::from_scale(size as f32 / 32.0, size as f32 / 32.0);
     pixmap.fill_path(&tile().context("tile")?, &tile_paint()?, FillRule::Winding, scale, None);
     let white = paint(255, 255, 255, 255);
-    if size >= DETAILED_FROM {
-        let stroke = Stroke { width: 1.7, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-        pixmap.stroke_path(&corners().context("corners")?, &white, &stroke, scale, None);
-        pixmap.fill_path(&letter(1.12).context("letter")?, &white, FillRule::Winding, scale, None);
-    } else {
-        pixmap.fill_path(&letter(1.55).context("letter")?, &white, FillRule::Winding, scale, None);
-    }
+    // Keep the capture frame at least one pixel thick in the notification area.
+    let width = 1.7_f32.max(32.0 / size as f32);
+    let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+    pixmap.stroke_path(&corners().context("corners")?, &white, &stroke, scale, None);
+    pixmap.fill_path(&letter(1.12).context("letter")?, &white, FillRule::Winding, scale, None);
     Ok(pixmap)
 }
 
@@ -167,6 +163,20 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_icons_keep_the_capture_frame() {
+        for size in [16, 20, 24] {
+            let icon = pixmap(size).unwrap();
+            let lo = size * 6 / 32;
+            let hi = size - 1 - lo;
+            for x in [lo, hi] {
+                for y in [lo, hi] {
+                    assert!(icon.pixel(x, y).unwrap().red() > 120, "{size}px corner at ({x}, {y})");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_containers_have_valid_headers() {
