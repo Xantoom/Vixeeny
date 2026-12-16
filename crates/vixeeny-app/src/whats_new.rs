@@ -10,8 +10,8 @@ use vixeeny_updater::state::{self, State};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-/// Called as Vixeeny starts: records the version running, and opens the window when it is new since the last start and
-/// the user wants it.
+/// Called as Vixeeny starts: records the version running. When it is new since the last start, opens the window if the
+/// user wants it, and has Windows show the icon of this version.
 pub fn on_start(config: &Config) {
     let Some(path) = state::file() else {
         return;
@@ -34,6 +34,10 @@ pub fn on_start(config: &Config) {
             Ok(child) => crate::watch_child(child, "whats-new"),
             Err(e) => tracing::warn!("cannot show what's new: {e}"),
         }
+    }
+    // Last: the window above does not wait for Explorer.
+    if arrived {
+        vixeeny_platform::refresh_shell_icons();
     }
 }
 

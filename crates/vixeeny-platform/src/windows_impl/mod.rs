@@ -1301,6 +1301,15 @@ pub fn set_app_id() -> Result<()> {
         .map_err(|e| os_err("SetCurrentProcessExplicitAppUserModelID", e))
 }
 
+/// Has Windows read the icons of programs again. Explorer keeps them in memory by path, and an update replaces
+/// `Vixeeny.exe` at the same path: until told, the taskbar and the Start menu show the icon of the previous version.
+/// Explorer redraws its icons once; the call returns when it has been told.
+pub fn refresh_shell_icons() {
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify};
+    // SAFETY: this event takes no item: both pointers are null, as documented.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None) };
+}
+
 /// Gives `id` the icon of this program's executable (its resource 1), large and small: the taskbar and Alt+Tab show it.
 /// Each size is drawn from the icon file's own images.
 pub fn set_exe_icon(id: WindowId) {
