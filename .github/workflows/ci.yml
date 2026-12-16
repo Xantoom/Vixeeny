@@ -79,7 +79,7 @@ jobs:
         run: cargo test --workspace --tests --features vixeeny-app/native-codecs -- --ignored
   caches:
     needs: [lint, test]
-    if: always() && github.ref == 'refs/heads/1.0'
+    if: always() && github.ref == 'refs/heads/main'
     permissions:
       actions: write
     uses: ./.github/workflows/caches.yml

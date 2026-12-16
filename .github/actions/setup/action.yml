@@ -25,12 +25,12 @@ runs:
     - shell: pwsh
       run: rustup toolchain install --profile minimal
     # Every CARGO*, RUST*, CC*, CFLAGS*, CXX* and CMAKE* variable of the job is part of the key, which no input narrows:
-    # one added, removed or changed (by the workflow or by an action) means a build from nothing. Saved from the 1.0
+    # one added, removed or changed (by the workflow or by an action) means a build from nothing. Saved from the main
     # branch only, whose caches its pull requests read: another branch's would only push them out of the 10 GB GitHub
     # keeps.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        save-if: ${{ github.ref == 'refs/heads/1.0' }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
     # The environment of a Visual Studio developer prompt (64-bit tools), for the jobs' later steps: what vcvars64.bat
     # adds or changes.
     - name: MSVC tools
@@ -100,7 +100,7 @@ runs:
         "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
     # Saved only when the libraries changed.
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: inputs.native == 'true' && steps.native-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/1.0'
+      if: inputs.native == 'true' && steps.native-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
       with:
         path: |
           native/build/work/prefix

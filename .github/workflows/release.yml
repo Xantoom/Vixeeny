@@ -8,7 +8,7 @@ name: Release
 # release.
 on:
   push:
-    branches: ["1.0"]
+    branches: ["main"]
     paths: ["Cargo.toml", "Cargo.lock"]
   workflow_dispatch:
     inputs:
@@ -95,7 +95,7 @@ jobs:
           retention-days: 1
   caches:
     needs: windows
-    if: always() && github.ref == 'refs/heads/1.0' && needs.windows.result != 'skipped'
+    if: always() && github.ref == 'refs/heads/main' && needs.windows.result != 'skipped'
     permissions:
       actions: write
     uses: ./.github/workflows/caches.yml
