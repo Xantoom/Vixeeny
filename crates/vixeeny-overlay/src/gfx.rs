@@ -33,11 +33,11 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
-    IDWriteTextLayout,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteFactory5, IDWriteFontCollection, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -619,13 +619,44 @@ impl Gfx {
         unsafe { bitmap.CopyFromMemory(None, bgra.as_ptr().cast(), w * 4) }
     }
 
-    /// The x of the caret after `chars` UTF-16 units of `layout`.
+    /// The x of the caret after `position` UTF-16 units of `layout`.
     pub fn caret_x(layout: &IDWriteTextLayout, position: u32) -> f32 {
+        Self::caret_at(layout, position).0
+    }
+
+    /// The x, top and height of the caret after `position` UTF-16 units of `layout`.
+    pub fn caret_at(layout: &IDWriteTextLayout, position: u32) -> (f32, f32, f32) {
         let (mut x, mut y) = (0.0, 0.0);
-        let mut metrics = Default::default();
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
         // SAFETY: the out-pointers are valid.
         let ok = unsafe { layout.HitTestTextPosition(position, false, &mut x, &mut y, &mut metrics) };
-        if ok.is_ok() { x } else { 0.0 }
+        if ok.is_ok() { (x, y, metrics.height) } else { (0.0, 0.0, 0.0) }
+    }
+
+    /// The position (UTF-16 units) of the caret nearest to a point of `layout`.
+    pub fn position_at(layout: &IDWriteTextLayout, x: f32, y: f32) -> u32 {
+        let (mut trailing, mut inside) = (Default::default(), Default::default());
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        // SAFETY: the out-pointers are valid.
+        let ok = unsafe { layout.HitTestPoint(x, y, &mut trailing, &mut inside, &mut metrics) };
+        if ok.is_err() {
+            return 0;
+        }
+        metrics.textPosition + if trailing.as_bool() { metrics.length } else { 0 }
+    }
+
+    /// The boxes, one a line, of `length` UTF-16 units of `layout` from `start`.
+    pub fn range_boxes(layout: &IDWriteTextLayout, start: u32, length: u32) -> Vec<D2D_RECT_F> {
+        let mut count = 0;
+        // SAFETY: asks only for the number of boxes: the call fails for want of a buffer and gives it.
+        let _ = unsafe { layout.HitTestTextRange(start, length, 0.0, 0.0, None, &mut count) };
+        let mut boxes = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
+        // SAFETY: the buffer holds as many boxes as the call above asked for.
+        let ok = unsafe { layout.HitTestTextRange(start, length, 0.0, 0.0, Some(&mut boxes), &mut count) };
+        if ok.is_err() {
+            return Vec::new();
+        }
+        boxes.iter().map(|b| rect(b.left, b.top, b.width, b.height)).collect()
     }
 
     fn icon(&self, data: &'static str) -> Option<ID2D1PathGeometry> {

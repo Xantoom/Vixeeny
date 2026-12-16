@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native Direct2D and DirectComposition windows: zone editor, side strip, notifications, recording widget, screen and
-//! window picker, pinned screenshots, video trimmer, settings and What's New.
+//! window picker, pinned screenshots, video trimmer, settings, What's New and problem reports.
 
 pub mod backdrop;
 pub mod brands;
@@ -17,11 +17,14 @@ pub mod paint;
 pub mod picker;
 pub mod pin;
 pub mod popup;
+pub mod report;
 mod scene;
 pub mod scroll;
 pub mod settings;
 pub mod side;
 pub mod svg;
+mod text_edit;
+mod text_field;
 pub mod theme;
 pub mod toast;
 pub mod whats_new;

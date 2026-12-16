@@ -121,6 +121,8 @@ pub enum Failed {
     Ocr,
     /// The settings window could not write the settings.
     Settings,
+    /// Vixeeny crashed while a program had the whole screen: a click opens the report.
+    Crash,
 }
 
 impl Saved {
@@ -153,6 +155,7 @@ impl Failed {
             Self::NoText => "no-text",
             Self::Ocr => "ocr",
             Self::Settings => "settings",
+            Self::Crash => "crash",
         }
     }
 
@@ -167,6 +170,7 @@ impl Failed {
             Self::NoText => Key::ToastNoText,
             Self::Ocr => Key::ToastOcrFailed,
             Self::Settings => Key::ToastSettingsNotSaved,
+            Self::Crash => Key::CrashDialogTitle,
         }
     }
 }
@@ -214,6 +218,7 @@ impl Toast {
             "failed-no-text" => failed(Failed::NoText),
             "failed-ocr" => failed(Failed::Ocr),
             "failed-settings" => failed(Failed::Settings),
+            "failed-crash" => failed(Failed::Crash),
             "text-copied" => Some(Self::TextCopied(text.to_owned())),
             "update" => Some(Self::Update(text.to_owned())),
             "sample" => Sample::from_name(text).map(Self::Sample),
@@ -508,6 +513,7 @@ fn content_of(toast: &Toast, thumb: Option<Thumb>) -> ToastContent {
             action_label: match kind {
                 Failed::NoText => String::new(),
                 Failed::Ocr => tr(Key::ToastOcrLanguages, lang).into(),
+                Failed::Crash => tr(Key::UiReport, lang).into(),
                 _ => tr(Key::ToastOpenSettings, lang).into(),
             },
             ..ToastContent::default()
@@ -615,6 +621,11 @@ fn act(event: Option<ToastEvent>, toast: &Toast) {
         // The languages page of Windows, where a recognition language is added.
         (Some(_), Toast::Failed(Failed::Ocr, _)) => {
             let _ = vixeeny_platform::open_path("ms-settings:regionlanguage");
+        }
+        (Some(_), Toast::Failed(Failed::Crash, _)) => {
+            if let Err(e) = crate::report::spawn(crate::report::About::Crash) {
+                tracing::error!("{e:#}");
+            }
         }
         (Some(_), Toast::Failed(..)) => crate::open_settings(),
         (Some(_), Toast::Replay(..)) | (_, Toast::Sample(_)) => {}
@@ -768,6 +779,7 @@ Merci"
             Toast::Failed(Failed::ReplayStart, "no encoder".into()),
             Toast::Failed(Failed::Ocr, "no language".into()),
             Toast::Failed(Failed::Settings, "access denied".into()),
+            Toast::Failed(Failed::Crash, String::new()),
             Toast::Replay(true, PathBuf::from(r"D:\Games\Hades\Hades.exe"), "Hades".into()),
             Toast::Replay(false, PathBuf::from("Client-Win64-Shipping.exe"), "Wuthering | Waves".into()),
             Toast::Sample(Sample::Image),

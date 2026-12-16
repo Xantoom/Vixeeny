@@ -405,6 +405,21 @@ pub struct TextBoxProps<'a> {
     pub state: ControlState,
 }
 
+/// Paints the frame of a text input: its box, and the accent line under it as far as it has the focus (`focus_k`).
+pub fn paint_field_frame(c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, state: ControlState, focus_k: f32) -> Result<()> {
+    let radius = (6.0 * u).round();
+    let hovered = state == ControlState::Hover && focus_k <= 0.01;
+    c.fill_round(b.d2d(), radius, if hovered { t.control_hover } else { t.control })?;
+    c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, 1.0, t.control_stroke)?;
+    if focus_k > 0.01 {
+        let uw = (b.w - 4.0 * u) * focus_k.clamp(0.0, 1.0);
+        let ux = b.x + (b.w - uw) * 0.5;
+        let uh = (2.0 * u).round().max(2.0);
+        c.fill_round(rect(ux, b.y + b.h - uh, uw, uh), uh * 0.5, t.accent)?;
+    }
+    Ok(())
+}
+
 /// Paints a single-line text input box with optional caret and animated focus accent underline.
 pub fn paint_text_box_anim(
     c: &Canvas<'_>,
@@ -415,20 +430,7 @@ pub fn paint_text_box_anim(
     focus_k: f32,
 ) -> Result<()> {
     let TextBoxProps { text, placeholder, focused, caret, state } = p;
-    let radius = (6.0 * u).round();
-    let fill = match state {
-        ControlState::Disabled => t.control,
-        ControlState::Hover if !focused => t.control_hover,
-        _ => t.control,
-    };
-    c.fill_round(b.d2d(), radius, fill)?;
-    c.stroke_round(b.inset(0.5, 0.5).d2d(), radius, 1.0, t.control_stroke)?;
-    if focus_k > 0.01 {
-        let uw = (b.w - 4.0 * u) * focus_k.clamp(0.0, 1.0);
-        let ux = b.x + (b.w - uw) * 0.5;
-        let uh = (2.0 * u).round().max(2.0);
-        c.fill_round(rect(ux, b.y + b.h - uh, uw, uh), uh * 0.5, t.accent)?;
-    }
+    paint_field_frame(c, t, u, b, state, focus_k)?;
     let pad = 10.0 * u;
     let font_size = 14.0 * u;
     let (shown, color) = if text.is_empty() && !focused {

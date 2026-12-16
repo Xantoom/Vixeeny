@@ -76,15 +76,13 @@ pub(crate) fn watch_child(mut child: std::process::Child, name: &'static str) {
 }
 
 /// Watches a spawned UI helper process (`settings`, `cut`, `edit`) and automatically restarts it up to 3 times if it
-/// crashes shortly after startup. After 3 failed restart attempts, shows the native crash dialog with an "Open data
-/// folder" button.
+/// crashes shortly after startup. The first crash offers to send a report.
 pub(crate) fn watch_child_with_retry(
     mut child: std::process::Child,
     name: &'static str,
     lang: vixeeny_common::i18n::Lang,
     respawn: impl Fn() -> std::io::Result<std::process::Child> + Send + 'static,
 ) {
-    use vixeeny_common::i18n::{Key, tr};
     const MAX_RETRIES: u8 = 3;
     const HEALTHY_AFTER: Duration = Duration::from_secs(30);
     let _ = std::thread::Builder::new().name(format!("{name}-retry")).stack_size(64 * 1024).spawn(move || {
@@ -113,10 +111,16 @@ pub(crate) fn watch_child_with_retry(
             if started.elapsed() >= HEALTHY_AFTER {
                 retries = 0;
             }
+            let first = retries == 0;
             if retries < MAX_RETRIES {
                 retries += 1;
                 tracing::info!("{name}: automatic restart attempt {retries}/{MAX_RETRIES}");
-                match respawn() {
+                let next = respawn();
+                // Once for crashes in a row, and over the window started again.
+                if first {
+                    report::offer_after_crash(lang);
+                }
+                match next {
                     Ok(next) => {
                         child = next;
                         started = std::time::Instant::now();
@@ -125,17 +129,22 @@ pub(crate) fn watch_child_with_retry(
                     Err(e) => tracing::error!("{name}: restart attempt {retries} failed: {e}"),
                 }
             }
-            let dir = vixeeny_common::paths::data_dir();
-            vixeeny_platform::crash::show_crash_dialog(
-                tr(Key::CrashDialogTitle, lang),
-                tr(Key::CrashDialogBody, lang),
-                tr(Key::CrashDialogOpenData, lang),
-                tr(Key::CrashDialogClose, lang),
-                dir.as_deref(),
-            );
+            tracing::error!("{name}: not restarted any more");
             return;
         }
     });
+}
+
+/// Where a window of `size` logical pixels goes, in the middle of the main screen, and the scale of that screen.
+fn centered(size: (f32, f32)) -> (vixeeny_platform::PhysicalRect, f32) {
+    let monitors = vixeeny_platform::monitors().unwrap_or_default();
+    let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
+    let scale = primary.map_or(1.0, |m| m.scale_factor() as f32);
+    let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
+    let (x, y) = primary.map_or((120, 120), |m| {
+        (m.rect.x + (m.rect.width as i32 - w as i32) / 2, m.rect.y + (m.rect.height as i32 - h as i32) / 2)
+    });
+    (vixeeny_platform::PhysicalRect::new(x, y, w, h), scale)
 }
 
 /// Whether the windows are dark: the setting, or the OS's own for `system`.
@@ -1116,6 +1125,8 @@ fn run() -> anyhow::Result<()> {
         Some("--pin") => return region::run_pin(&config, &args[1..]),
         // What changed, at the first start after an update (see `whats_new`).
         Some("--whats-new") => return whats_new::run_child(&config),
+        // A problem report, asked for or offered after a crash (see `report`).
+        Some("--report") => return report::run_child(config, &args[1..]),
         Some("--system-info") => {
             vixeeny_platform::attach_console();
             // The displays in physical pixels, as the settings window reports them.

@@ -203,6 +203,16 @@ impl Popup {
             unsafe { SetWindowPos(self.hwnd, None, x, y, width as i32, height as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 
+    /// Follows a `WM_DPICHANGED`: takes the place Windows suggests and returns the scale of the new screen.
+    pub fn rescale(&self, wparam: WPARAM, lparam: LPARAM) -> f32 {
+        // SAFETY: `lparam` of this message is null or points to the suggested `RECT` during the call.
+        if let Some(r) = unsafe { (lparam.0 as *const RECT).as_ref() } {
+            let (width, height) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+            self.place(PhysicalRect::new(r.left, r.top, width, height));
+        }
+        (f32::from(wparam.0 as u16) / 96.0).max(1.0)
+    }
+
     /// Asks for a `WM_MOUSELEAVE` when the pointer leaves the window.
     pub fn track_leave(&self) {
         let mut t = TRACKMOUSEEVENT {
@@ -250,6 +260,17 @@ impl Drop for Popup {
         // SAFETY: the window was created by this thread.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
+}
+
+/// Answers `WM_GETMINMAXINFO`: a window no smaller than `width` × `height` logical pixels.
+pub fn min_size(lparam: LPARAM, scale: f32, (width, height): (f32, f32)) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;
+    // SAFETY: `lparam` of this message is null or Windows' own `MINMAXINFO`, ours to fill during the call.
+    if let Some(info) = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() } {
+        info.ptMinTrackSize.x = (width * scale).round() as i32;
+        info.ptMinTrackSize.y = (height * scale).round() as i32;
+    }
+    LRESULT(0)
 }
 
 /// What the popups answer to `WM_MOUSEACTIVATE` when they must not take the keyboard.
@@ -394,6 +415,12 @@ pub fn mailbox<T: Send + 'static>(on_mail: impl Fn(T) + 'static) -> Result<(Mail
     });
     HANDLERS.with(|h| h.borrow_mut().insert(key(hwnd), handler));
     Ok((Mailbox { hwnd }, Sender { tx, hwnd: key(hwnd) }))
+}
+
+/// Whether the key is down, as of the message being handled.
+pub fn key_down(vk: u16) -> bool {
+    // SAFETY: plain call.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(vk)) < 0 }
 }
 
 /// Runs the message loop of this thread while `keep` says so (asked after every message).

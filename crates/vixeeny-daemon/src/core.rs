@@ -49,8 +49,8 @@ pub enum Effect {
     SendToApp(DaemonToApp),
     SetRecording(RecState),
     Notify(Key),
-    /// Shown after repeated automatic restart attempts fail: native error dialog with an "Open data folder" button.
-    ShowCrashDialog,
+    /// Offer to send a report of the app's crash.
+    OfferReport,
     /// Re-read `config.toml` and apply it (language, autostart…).
     ReloadConfig,
     /// Release (`true`) or register again (`false`) the global shortcuts.
@@ -232,6 +232,10 @@ impl Core {
         // not start once more.
         if crashed && !self.exit_expected {
             self.consecutive_crashes = self.consecutive_crashes.saturating_add(1);
+            // Once for crashes in a row: the same window would come back at each restart.
+            if self.consecutive_crashes == 1 {
+                fx.push(Effect::OfferReport);
+            }
             if self.consecutive_crashes <= MAX_CRASH_RESTARTS
                 && let Some(action) = self.last_action
                 && auto_restartable(action)
@@ -244,7 +248,7 @@ impl Core {
                 return;
             }
             self.consecutive_crashes = 0;
-            fx.push(Effect::ShowCrashDialog);
+            fx.push(Effect::Notify(Key::CrashDialogTitle));
         } else {
             self.consecutive_crashes = 0;
         }
@@ -346,7 +350,10 @@ mod tests {
         assert_eq!(core.handle(Event::Action(ActionId::RecordToggle)), vec![run(ActionId::RecordToggle)]);
         // Its exit later is a crash again if it says nothing first: automatically restarted.
         core.handle(Event::AppDisconnected);
-        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![spawn(2, ActionId::RecordToggle)]);
+        assert_eq!(
+            core.handle(Event::AppExited { id: 1, crashed: true }),
+            vec![Effect::OfferReport, spawn(2, ActionId::RecordToggle)]
+        );
     }
 
     #[test]
@@ -360,7 +367,10 @@ mod tests {
                     core.handle(Event::Action(ActionId::RecordToggle));
                 }
                 core.handle(Event::AppDisconnected);
-                assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![Effect::ShowCrashDialog]);
+                assert_eq!(
+                    core.handle(Event::AppExited { id: 1, crashed: true }),
+                    vec![Effect::OfferReport, Effect::Notify(Key::CrashDialogTitle)]
+                );
             }
         }
     }
@@ -385,15 +395,18 @@ mod tests {
     }
 
     #[test]
-    fn crash_restarts_three_times_then_shows_crash_dialog() {
+    fn a_crash_offers_one_report_and_restarts_three_times() {
         let mut core = Core::new();
         assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(1, ActionId::OpenSettings)]);
         // 3 automatic restart attempts.
-        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![spawn(2, ActionId::OpenSettings)]);
+        assert_eq!(
+            core.handle(Event::AppExited { id: 1, crashed: true }),
+            vec![Effect::OfferReport, spawn(2, ActionId::OpenSettings)]
+        );
         assert_eq!(core.handle(Event::AppExited { id: 2, crashed: true }), vec![spawn(3, ActionId::OpenSettings)]);
         assert_eq!(core.handle(Event::AppExited { id: 3, crashed: true }), vec![spawn(4, ActionId::OpenSettings)]);
-        // After 3 failed restarts, stop retrying and show the crash dialog with the data folder button.
-        assert_eq!(core.handle(Event::AppExited { id: 4, crashed: true }), vec![Effect::ShowCrashDialog]);
+        // After 3 failed restarts, stop retrying and say so.
+        assert_eq!(core.handle(Event::AppExited { id: 4, crashed: true }), vec![Effect::Notify(Key::CrashDialogTitle)]);
         // A later user action starts fresh.
         assert_eq!(core.handle(Event::Action(ActionId::OpenSettings)), vec![spawn(5, ActionId::OpenSettings)]);
     }
@@ -419,7 +432,10 @@ mod tests {
         );
         assert_eq!(core.handle(Event::AppDisconnected), vec![Effect::SetRecording(RecState::Idle)]);
         assert_eq!(core.recording_state(), RecState::Idle);
-        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![spawn(2, ActionId::OpenSettings)]);
+        assert_eq!(
+            core.handle(Event::AppExited { id: 1, crashed: true }),
+            vec![Effect::OfferReport, spawn(2, ActionId::OpenSettings)]
+        );
     }
 
     #[test]
@@ -432,8 +448,11 @@ mod tests {
     fn modal_capture_crash_does_not_auto_reopen_overlay() {
         let mut core = Core::new();
         assert_eq!(core.handle(Event::Action(ActionId::CaptureRegion)), vec![spawn(1, ActionId::CaptureRegion)]);
-        // A crashing region capture shows the crash dialog instead of reopening the capture overlay over the screen.
-        assert_eq!(core.handle(Event::AppExited { id: 1, crashed: true }), vec![Effect::ShowCrashDialog]);
+        // A crashing region capture offers the report instead of reopening the capture overlay over the screen.
+        assert_eq!(
+            core.handle(Event::AppExited { id: 1, crashed: true }),
+            vec![Effect::OfferReport, Effect::Notify(Key::CrashDialogTitle)]
+        );
     }
 
     #[test]

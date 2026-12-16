@@ -9,12 +9,16 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# The same backend as `zip`, already in the programs.
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 vixeeny-capture = { path = "../vixeeny-capture" }
 vixeeny-common = { path = "../vixeeny-common" }
 vixeeny-encode = { path = "../vixeeny-encode" }
 vixeeny-image = { path = "../vixeeny-image" }
+vixeeny-net = { path = "../vixeeny-net" }
 vixeeny-platform = { path = "../vixeeny-platform" }
 vixeeny-audio = { path = "../vixeeny-audio" }
 vixeeny-editor = { path = "../vixeeny-editor" }

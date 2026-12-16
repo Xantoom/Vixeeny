@@ -1,64 +1,88 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! "Report a problem": one text file with the system info and the logs of the last days, without the user's name or
-//! folders, shown in the Explorer next to GitHub's bug form (already holding the system info), so that the file only
-//! has to be dropped there.
+//! Problem reports: one text with the system info and the logs of the last days, without the user's name or folders,
+//! which the user sees and sends from a window (`--report`, and `--report crash` after a crash).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use vixeeny_common::config::Config;
 
+mod crash;
+mod send;
+mod window;
+
+pub use window::{About, offer_after_crash, run_child, spawn};
+
 /// Days of logs in a report.
 const DAYS: usize = 3;
 /// Reports kept in their folder (the oldest go).
 const KEEP: usize = 5;
-const NEW_ISSUE: &str = "https://github.com/Xantoom/Vixeeny/issues/new?template=bug.yml";
 
-/// Writes the report, shows it in the Explorer and opens the bug form.
-pub fn create(config: &Config) -> anyhow::Result<PathBuf> {
-    use std::fmt::Write as _;
+/// A report ready to be read and sent.
+struct Report {
+    text: String,
+    /// Where the same text waits for the user to read it.
+    path: PathBuf,
+    crash: crash::Crash,
+}
 
-    let logs = vixeeny_common::paths::log_dir().context("no logs folder")?;
-    let probe = crate::probe::current(false).ok();
-    let sysinfo = crate::sysinfo::format(&crate::sysinfo::collect(config, probe.as_ref()));
-    let private = Private::of_this_user();
+impl Report {
+    /// Gathers the report and writes it in the reports folder.
+    fn write(config: &Config) -> anyhow::Result<Self> {
+        use std::fmt::Write as _;
 
-    let logs_read: Vec<(String, String)> = newest_logs(&logs)
-        .into_iter()
-        .map(|name| {
-            let content = std::fs::read_to_string(logs.join(&name)).unwrap_or_default();
-            (name, content)
-        })
-        .collect();
+        let logs = vixeeny_common::paths::log_dir().context("no logs folder")?;
+        let probe = crate::probe::current(false).ok();
+        let sysinfo = crate::sysinfo::format(&crate::sysinfo::collect(config, probe.as_ref()));
+        let notes = crash_notes();
 
-    let mut text = String::new();
-    let _ = writeln!(text, "Vixeeny report, {}\n", vixeeny_platform::local_time());
-    let _ = writeln!(text, "===== Problems of the last {DAYS} days =====");
-    text.push_str(&problems(logs_read.iter().map(|(_, content)| content.as_str())));
-    let _ = writeln!(text, "\n===== Crashes =====");
-    text.push_str(&crashes());
-    text.push('\n');
-    text.push_str(&sysinfo);
-    let _ = writeln!(text, "\n===== Settings =====");
-    text.push_str(&config.to_toml().unwrap_or_default());
-    let _ = writeln!(text, "\n===== Encoder detection =====");
-    let detection = vixeeny_common::paths::hw_cache_file().and_then(|p| std::fs::read_to_string(p).ok());
-    text.push_str(detection.as_deref().unwrap_or("(none)\n"));
-    for (name, content) in &logs_read {
-        let _ = write!(text, "\n===== {name} =====\n{content}");
+        let logs_read: Vec<(String, String)> = newest_logs(&logs)
+            .into_iter()
+            .map(|name| {
+                let content = std::fs::read(logs.join(&name)).unwrap_or_default();
+                (name, String::from_utf8_lossy(&content).into_owned())
+            })
+            .collect();
+        let contents = || logs_read.iter().map(|(_, content)| content.as_str());
+
+        let mut text = String::new();
+        let _ = writeln!(text, "Vixeeny report, {}\n", vixeeny_platform::local_time());
+        let _ = writeln!(text, "===== Problems of the last {DAYS} days =====");
+        text.push_str(&problems(contents()));
+        let _ = writeln!(text, "\n===== Crashes =====");
+        text.push_str(if notes.is_empty() { "(none)\n" } else { "" });
+        for (stem, note) in notes.iter().rev() {
+            let _ = write!(text, "{stem}: {note}");
+        }
+        text.push('\n');
+        text.push_str(&sysinfo);
+        let _ = writeln!(text, "\n===== Settings =====");
+        text.push_str(&config.to_toml().unwrap_or_default());
+        let _ = writeln!(text, "\n===== Encoder detection =====");
+        let detection = vixeeny_common::paths::hw_cache_file().and_then(|p| std::fs::read_to_string(p).ok());
+        text.push_str(detection.as_deref().unwrap_or("(none)\n"));
+        for (name, content) in &logs_read {
+            let _ = write!(text, "\n===== {name} =====\n{content}");
+        }
+        let private = Private::of_this_user();
+        let text = private.hide(&text);
+        let mut crash = crash::Crash::last(&notes, contents());
+        crash.signature = private.hide(&crash.signature);
+
+        let dir = logs.parent().map_or_else(|| logs.clone(), |d| d.join("reports"));
+        std::fs::create_dir_all(&dir).context("cannot create the reports folder")?;
+        let t = vixeeny_platform::local_time();
+        let path = dir.join(format!("Vixeeny-report-{}_{}.txt", t.date(), t.time()));
+        std::fs::write(&path, &text).context("cannot write the report")?;
+        prune(&dir);
+        Ok(Self { text, path, crash })
     }
-    let text = private.hide(&text);
 
-    let dir = logs.parent().map_or_else(|| logs.clone(), |d| d.join("reports"));
-    std::fs::create_dir_all(&dir).context("cannot create the reports folder")?;
-    let t = vixeeny_platform::local_time();
-    let path = dir.join(format!("Vixeeny-report-{}_{}.txt", t.date(), t.time()));
-    std::fs::write(&path, text).context("cannot write the report")?;
-    prune(&dir);
-
-    let _ = vixeeny_platform::reveal(&path.display().to_string());
-    let _ = vixeeny_platform::open_path(&issue_url(&sysinfo));
-    Ok(path)
+    /// The minidump of the crash the report is about, if it left one.
+    fn dump(&self) -> Option<Vec<u8>> {
+        let stem = self.crash.stem.as_ref()?;
+        std::fs::read(vixeeny_common::paths::crash_dir()?.join(format!("{stem}.dmp"))).ok()
+    }
 }
 
 /// Problems listed in the summary at most.
@@ -111,36 +135,20 @@ fn problems<'a>(logs: impl Iterator<Item = &'a str>) -> String {
     out
 }
 
-/// The notes of the crashes kept, and the minidumps to attach when asked.
-fn crashes() -> String {
-    use std::fmt::Write as _;
-
-    let Some(dir) = vixeeny_common::paths::crash_dir() else {
-        return "(none)\n".to_owned();
+/// The notes of the crashes kept, oldest first: `(name without extension, text)`.
+fn crash_notes() -> Vec<(String, String)> {
+    let Some(entries) = vixeeny_common::paths::crash_dir().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return Vec::new();
     };
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
+    let mut notes: Vec<(String, String)> = entries
         .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter_map(|e| {
+            let stem = e.file_name().to_string_lossy().strip_suffix(".txt")?.to_owned();
+            Some((stem, std::fs::read_to_string(e.path()).unwrap_or_default()))
+        })
         .collect();
-    if names.is_empty() {
-        return "(none)\n".to_owned();
-    }
-    names.sort();
-    let mut out = String::new();
-    for note in names.iter().rev().filter(|n| n.ends_with(".txt")) {
-        let text = std::fs::read_to_string(dir.join(note)).unwrap_or_default();
-        let _ = write!(out, "{note}: {text}");
-    }
-    let dumps: Vec<&String> = names.iter().filter(|n| n.ends_with(".dmp")).collect();
-    if !dumps.is_empty() {
-        let _ = writeln!(out, "Minidumps in {}:", dir.display());
-        for dump in dumps {
-            let _ = writeln!(out, "  {dump}");
-        }
-    }
-    out
+    notes.sort();
+    notes
 }
 
 /// The log files of the newest [`DAYS`] days, newest day first (the daemon's, then the app's).
@@ -183,21 +191,6 @@ fn prune(dir: &Path) {
     for old in &reports[..excess] {
         let _ = std::fs::remove_file(dir.join(old));
     }
-}
-
-/// GitHub's bug form with the system info filled in (the field `sysinfo` of `bug.yml`).
-fn issue_url(sysinfo: &str) -> String {
-    use std::fmt::Write as _;
-
-    let mut url = format!("{NEW_ISSUE}&sysinfo=");
-    for b in sysinfo.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            url.push(char::from(b));
-        } else {
-            let _ = write!(url, "%{b:02X}");
-        }
-    }
-    url
 }
 
 /// What would tell who the user is: their folder, account and computer names.
@@ -336,11 +329,5 @@ mod tests {
                 "vixeeny-daemon.2026-10-08.log",
             ]
         );
-    }
-
-    #[test]
-    fn the_system_info_goes_into_the_form() {
-        let url = issue_url("a b\n<é>");
-        assert_eq!(url, format!("{NEW_ISSUE}&sysinfo=a%20b%0A%3C%C3%A9%3E"));
     }
 }

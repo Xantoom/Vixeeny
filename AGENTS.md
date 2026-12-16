@@ -36,8 +36,9 @@ cargo build --profile quick
 - `crates/vixeeny-capture`, `-encode`, `-audio`, `-image`, `-stitch`: capture, video and audio encoding, image formats,
   scrolling capture.
 - `crates/vixeeny-editor`: the annotation editor's pure logic. `crates/vixeeny-overlay`: every native window (zone
-  editor, side strip, notifications, recording widget, settings, What's New). `crates/vixeeny-settings`: the
-  settings model without UI. `crates/vixeeny-platform`: Windows APIs. `crates/vixeeny-updater`: updates.
+  editor, side strip, notifications, recording widget, settings, What's New, problem reports).
+  `crates/vixeeny-settings`: the settings model without UI. `crates/vixeeny-platform`: Windows APIs. `crates/vixeeny-updater`: updates.
+  `crates/vixeeny-net`: the HTTP client shared by the updates and the problem reports.
 - `xtask/`: native builds, release files (`dist`), crash symbolization. `native/`, `packaging/`: native libraries,
   installer, FFmpeg build.
 - A new codec is data: see [docs/ADDING_A_CODEC.md](docs/ADDING_A_CODEC.md).

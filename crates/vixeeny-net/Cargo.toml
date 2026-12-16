@@ -1,0 +1,15 @@
+[package]
+name = "vixeeny-net"
+description = "Vixeeny: the HTTPS client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Windows' own TLS (SChannel) and certificate store: no TLS library or root certificates of its own in the program.
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip"] }
+
+[lints]
+workspace = true

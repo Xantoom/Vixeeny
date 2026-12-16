@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, HCURSOR, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
+    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
     RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowPos,
     WDA_EXCLUDEFROMCAPTURE, WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -331,11 +331,14 @@ pub enum Pointer {
     /// Over a button.
     Hand,
     Arrow,
+    /// Over a text being typed.
+    Text,
 }
 
 pub fn cursor(p: Pointer) -> HCURSOR {
     let id = match p {
         Pointer::Hand => IDC_HAND,
+        Pointer::Text => IDC_IBEAM,
         Pointer::Arrow | Pointer::Zone(CursorHint::Default) => IDC_ARROW,
         Pointer::Zone(CursorHint::Crosshair) => IDC_CROSS,
         Pointer::Zone(CursorHint::Move) => IDC_SIZEALL,

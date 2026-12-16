@@ -3,9 +3,11 @@
 //! The always-on Vixeeny daemon.
 
 use vixeeny_common::config::Config;
+use vixeeny_common::i18n::Lang;
 use vixeeny_common::ipc::{BindError, ControlRequest, Endpoint};
 use vixeeny_daemon::platform::{self, Startup};
 use vixeeny_daemon::server::{AppLink, ask_running_daemon};
+use vixeeny_daemon::supervisor::{ProcessSpawner, Spawner as _};
 
 fn main() {
     vixeeny_platform::harden_dll_search();
@@ -122,5 +124,12 @@ fn real_main() -> anyhow::Result<()> {
         None => Config::default(),
     };
     vixeeny_daemon::supervisor::warm_probe();
+    if std::env::args().any(|arg| arg == vixeeny_platform::crash::RESTARTED_ARG) {
+        let lang = Lang::resolve(&config.general.language, vixeeny_platform::user_locale().as_deref());
+        match ProcessSpawner::next_to_current_exe() {
+            Ok(app) => app.offer_report(lang),
+            Err(e) => tracing::warn!("cannot offer the report: {e}"),
+        }
+    }
     platform::run(Startup { config, config_path, listener, link: AppLink::default() })
 }

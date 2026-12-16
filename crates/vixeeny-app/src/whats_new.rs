@@ -120,13 +120,7 @@ pub fn run_child(config: &Config) -> anyhow::Result<()> {
     vixeeny_platform::ensure_dpi_aware();
     let lang = crate::lang(&config.general.language);
     let look = crate::settings::look_of(config);
-    let monitors = vixeeny_platform::monitors().unwrap_or_default();
-    let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
-    let scale = primary.map_or(1.0, |m| m.scale_factor() as f32);
-    let (w, h) = ((560.0 * scale).round() as u32, (520.0 * scale).round() as u32);
-    let (x, y) = primary.map_or((120, 120), |m| {
-        (m.rect.x + (m.rect.width as i32 - w as i32) / 2, m.rect.y + (m.rect.height as i32 - h as i32) / 2)
-    });
+    let (place, scale) = crate::centered((560.0, 520.0));
     let known = vixeeny_updater::changelog::running(lang)
         .map(str::to_owned)
         .or_else(|| state::file().map(|p| State::load(&p)).and_then(|s| s.notes_of(CURRENT, lang).map(str::to_owned)));
@@ -143,8 +137,7 @@ pub fn run_child(config: &Config) -> anyhow::Result<()> {
         notes,
         show_again: config.general.whats_new,
     };
-    let panel = WhatsNewPanel::new(texts, vixeeny_platform::PhysicalRect::new(x, y, w, h), scale, look)
-        .map_err(|e| anyhow::anyhow!("window: {e}"))?;
+    let panel = WhatsNewPanel::new(texts, place, scale, look).map_err(|e| anyhow::anyhow!("window: {e}"))?;
     if known.is_none() {
         let handle = panel.handle();
         std::thread::spawn(move || {

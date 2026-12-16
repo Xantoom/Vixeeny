@@ -433,21 +433,7 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
                 }
                 self.tray.notify(text);
             }
-            Effect::ShowCrashDialog => {
-                let lang = self.lang;
-                let title = tr(Key::CrashDialogTitle, lang).to_owned();
-                self.tray.notify(&title);
-                #[cfg(not(test))]
-                {
-                    let body = tr(Key::CrashDialogBody, lang).to_owned();
-                    let open = tr(Key::CrashDialogOpenData, lang).to_owned();
-                    let close = tr(Key::CrashDialogClose, lang).to_owned();
-                    std::thread::spawn(move || {
-                        let dir = vixeeny_common::paths::data_dir();
-                        vixeeny_platform::crash::show_crash_dialog(&title, &body, &open, &close, dir.as_deref());
-                    });
-                }
-            }
+            Effect::OfferReport => self.spawner.offer_report(self.lang),
             Effect::PauseHotkeys(true) => {
                 let _ = self.hotkeys.apply(&[]);
             }
@@ -573,6 +559,7 @@ mod tests {
             self.spawned.lock().unwrap().push((id, action));
             Ok(())
         }
+        fn offer_report(&self, _: Lang) {}
     }
 
     type Log = Arc<Mutex<Vec<String>>>;

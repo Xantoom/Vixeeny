@@ -59,9 +59,9 @@ the images (`cargo test -p vixeeny-overlay`).
 
 ## Reporting a bug
 
-Use **Settings → About → Report a problem**: it opens the bug form with the system info and
-selects the report file (logs of the last days) to drop in it. Without the app:
-`vixeeny-app --system-info`.
+Use **Settings → About → Report a problem**: it sends a report (system info, settings, logs of the
+last days) without an account, and its **View the report** button opens the same text. After a crash
+the same window offers to send one, with the minidump. Without the app: `vixeeny-app --system-info`.
 
 A crash is written as addresses (`vixeeny-app.exe+0x1a2b3c`): the programs carry no debug
 information. Each release workflow run keeps a `Vixeeny-<version>-symbols.zip` artifact, and

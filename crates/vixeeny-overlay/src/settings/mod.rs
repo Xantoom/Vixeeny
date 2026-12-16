@@ -22,30 +22,31 @@ use vixeeny_settings::{
     Admin, AudioDevices, Display, Env, Found, Kind, Machine, Row, Section, Value, replay_problems, rows, search,
     video_problems,
 };
-use windows::Win32::Foundation::{LRESULT, POINT, RECT};
+use windows::Win32::Foundation::{LRESULT, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SCROLL,
-    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+    ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SCROLL, VK_SHIFT,
+    VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IsZoomed, KillTimer, MINMAXINFO, NCCALCSIZE_PARAMS, PostQuitMessage, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
-    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    IsZoomed, KillTimer, NCCALCSIZE_PARAMS, PostQuitMessage, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetTimer, ShowWindow, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_SETCURSOR,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 use windows::core::Result;
 
 use crate::controls::{Box2, NoteLine, scrollbar_thumb};
 use crate::frame_clock::FrameClock;
 use crate::gfx::Gfx;
-use crate::popup::{self, Mailbox, Popup, Sender, WM_FRAME, WM_MOUSELEAVE};
+use crate::popup::{self, Mailbox, Popup, Sender, WM_FRAME, WM_MOUSELEAVE, key_down};
+use crate::text_edit::edit_key;
 use crate::theme::{Look, Theme};
 use crate::window::Pointer;
 
@@ -1254,60 +1255,6 @@ fn flyout_initial_scroll(opts: &[vixeeny_settings::Opt], selected: &str) -> usiz
     sel_idx.saturating_sub(FLYOUT_MAX_VIS / 2).min(max_scroll)
 }
 
-fn edit_key(buf: &mut String, pos: &mut usize, vk: u16) -> bool {
-    let p = (*pos).min(buf.len());
-    match vk {
-        x if x == VK_BACK.0 => {
-            if p > 0
-                && let Some((prev, _)) = buf[..p].char_indices().next_back()
-            {
-                buf.drain(prev..p);
-                *pos = prev;
-                return true;
-            }
-        }
-        x if x == VK_DELETE.0 => {
-            if p < buf.len()
-                && let Some(ch) = buf[p..].chars().next()
-            {
-                buf.drain(p..p + ch.len_utf8());
-                return true;
-            }
-        }
-        x if x == VK_LEFT.0 => {
-            if p > 0
-                && let Some((prev, _)) = buf[..p].char_indices().next_back()
-            {
-                *pos = prev;
-                return true;
-            }
-        }
-        x if x == VK_RIGHT.0 => {
-            if p < buf.len()
-                && let Some(ch) = buf[p..].chars().next()
-            {
-                *pos = p + ch.len_utf8();
-                return true;
-            }
-        }
-        x if x == VK_HOME.0 => {
-            *pos = 0;
-            return true;
-        }
-        x if x == VK_END.0 => {
-            *pos = buf.len();
-            return true;
-        }
-        _ => {}
-    }
-    false
-}
-
-fn key_down(vk: u16) -> bool {
-    // SAFETY: plain query of current keyboard state.
-    unsafe { GetKeyState(i32::from(vk)) < 0 }
-}
-
 fn vk_to_key_name(vk: u16) -> Option<&'static str> {
     Some(match vk {
         0x41 => "KeyA",
@@ -1760,18 +1707,7 @@ impl SettingsPanel {
                     return None;
                 };
                 match msg {
-                    WM_GETMINMAXINFO => {
-                        let mmi = lparam.0 as *mut MINMAXINFO;
-                        if !mmi.is_null() {
-                            let u = s.scale;
-                            // SAFETY: `lparam` is a valid `MINMAXINFO` pointer from Windows.
-                            unsafe {
-                                (*mmi).ptMinTrackSize.x = (960.0 * u).round() as i32;
-                                (*mmi).ptMinTrackSize.y = (640.0 * u).round() as i32;
-                            }
-                        }
-                        Some(LRESULT(0))
-                    }
+                    WM_GETMINMAXINFO => Some(popup::min_size(lparam, s.scale, (960.0, 640.0))),
                     WM_NCHITTEST => {
                         let (w, h) = s.popup.client_size();
                         let u = s.scale;
@@ -1820,26 +1756,7 @@ impl SettingsPanel {
                     }
                     WM_DPICHANGED => {
                         s.flyout = None;
-                        let dpi = (wparam.0 & 0xffff) as f32;
-                        if dpi >= 96.0 {
-                            s.scale = dpi / 96.0;
-                        }
-                        let suggested = lparam.0 as *const RECT;
-                        if !suggested.is_null() {
-                            // SAFETY: `lparam` points to Windows' suggested DPI-scaled `RECT`.
-                            unsafe {
-                                let r = *suggested;
-                                let _ = SetWindowPos(
-                                    s.popup.hwnd,
-                                    None,
-                                    r.left,
-                                    r.top,
-                                    r.right - r.left,
-                                    r.bottom - r.top,
-                                    SWP_NOZORDER | SWP_NOACTIVATE,
-                                );
-                            }
-                        }
+                        s.scale = s.popup.rescale(wparam, lparam);
                         let _ = s.paint();
                         Some(LRESULT(0))
                     }

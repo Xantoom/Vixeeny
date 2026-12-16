@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use vixeeny_common::ipc::{ControlRequest, Endpoint};
+use vixeeny_net::{agent, ureq};
 
 use crate::release::{Manifest, manifest_url};
 use crate::state::{self, State, log};
@@ -32,28 +33,6 @@ const DOWNLOAD_TURN: &str = ".update-download-turn";
 /// output closes): this only bounds one that hangs. Generous: on a hard disk, the antivirus reads every new file first.
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-
-fn agent() -> ureq::Agent {
-    static SHARED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    SHARED.get_or_init(build_agent).clone()
-}
-
-fn build_agent() -> ureq::Agent {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
-        )
-        .timeout_connect(Some(Duration::from_secs(15)))
-        // A server that takes the request and never answers must not hold the check or the download forever.
-        .timeout_send_request(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(Duration::from_secs(60)))
-        .https_only(true)
-        .user_agent(concat!("Vixeeny/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
-}
 
 /// Where a download goes: memory, or a file a later attempt goes on with.
 trait Sink {

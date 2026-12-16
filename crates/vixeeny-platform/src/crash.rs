@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use vixeeny_common::i18n::{Key, Lang, tr};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, HMODULE};
 use windows::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateDirectoryW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
@@ -105,18 +106,37 @@ unsafe extern "system" fn heap_corruption(info: *mut EXCEPTION_POINTERS) -> i32 
     CONTINUE_SEARCH
 }
 
-/// Has Windows start this program again after it crashes or hangs (once it ran for a minute: a crash at start does not
-/// loop), but not after an update or a reboot (the installer and the start of the session do that).
+/// The argument Windows starts this program with after a crash (see [`restart_after_crash`]).
+pub const RESTARTED_ARG: &str = "--after-crash";
+
+/// Has Windows start this program again, with [`RESTARTED_ARG`], after it crashes or hangs (once it ran for a minute: a
+/// crash at start does not loop), but not after an update or a reboot (the installer and the start of the session do
+/// that).
 pub fn restart_after_crash() -> Result<(), crate::PlatformError> {
     use windows::Win32::System::Recovery::{RESTART_NO_PATCH, RESTART_NO_REBOOT, RegisterApplicationRestart};
-    // SAFETY: no command line; plain flags.
-    unsafe { RegisterApplicationRestart(None, RESTART_NO_PATCH | RESTART_NO_REBOOT) }
+    let args = windows::core::HSTRING::from(RESTARTED_ARG);
+    // SAFETY: a NUL-terminated command line living for the call; plain flags.
+    unsafe { RegisterApplicationRestart(&args, RESTART_NO_PATCH | RESTART_NO_REBOOT) }
         .map_err(|e| crate::PlatformError::Os(format!("RegisterApplicationRestart: {e}")))
 }
 
+/// What opens the report window of `vixeeny-app` after a crash.
+pub const REPORT_ARGS: [&str; 2] = ["--report", "crash"];
+
+/// Offers, in the background, to send a report of the crash that just happened: the report window of `app`
+/// (`vixeeny-app`), or the native dialog when that window cannot open either.
+pub fn offer_report(app: std::path::PathBuf, lang: Lang) {
+    std::thread::spawn(move || {
+        let status = std::process::Command::new(&app).args(REPORT_ARGS).spawn().and_then(|mut child| child.wait());
+        if !status.is_ok_and(|status| status.success()) {
+            show_crash_dialog(lang, vixeeny_common::paths::data_dir().as_deref());
+        }
+    });
+}
+
 /// Shows a native Windows error dialog (`TaskDialogIndirect`, independent of D3D/Direct2D and `vixeeny-app`) telling
-/// the user that repeated restarts failed, with a button that opens `data_dir` (holding `logs/` and `crashes/`).
-pub fn show_crash_dialog(title: &str, body: &str, open_label: &str, close_label: &str, data_dir: Option<&Path>) {
+/// the user that Vixeeny crashed, with a button that opens `data_dir` (holding `logs/` and `crashes/`).
+fn show_crash_dialog(lang: Lang, data_dir: Option<&Path>) {
     use windows::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_ERROR_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
         TaskDialogIndirect,
@@ -126,10 +146,10 @@ pub fn show_crash_dialog(title: &str, body: &str, open_label: &str, close_label:
     const OPEN_ID: i32 = 1001;
     const CLOSE_ID: i32 = 2; // IDCANCEL
 
-    let title_w = HSTRING::from(title);
-    let body_w = HSTRING::from(body);
-    let open_w = HSTRING::from(open_label);
-    let close_w = HSTRING::from(close_label);
+    let title_w = HSTRING::from(tr(Key::CrashDialogTitle, lang));
+    let body_w = HSTRING::from(tr(Key::CrashDialogBody, lang));
+    let open_w = HSTRING::from(tr(Key::CrashDialogOpenData, lang));
+    let close_w = HSTRING::from(tr(Key::CrashDialogClose, lang));
 
     let buttons = [
         TASKDIALOG_BUTTON { nButtonID: OPEN_ID, pszButtonText: PCWSTR(open_w.as_ptr()) },

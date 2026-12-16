@@ -1885,9 +1885,11 @@ name = "vixeeny-app"
 version = "1.0.1"
 dependencies = [
  "anyhow",
+ "flate2",
  "gif",
  "png",
  "roxmltree",
+ "serde_json",
  "thiserror",
  "tracing",
  "vixeeny-audio",
@@ -1896,6 +1898,7 @@ dependencies = [
  "vixeeny-editor",
  "vixeeny-encode",
  "vixeeny-image",
+ "vixeeny-net",
  "vixeeny-overlay",
  "vixeeny-platform",
  "vixeeny-settings",
@@ -2010,6 +2013,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vixeeny-net"
+version = "1.0.1"
+dependencies = [
+ "ureq",
+]
+
+[[package]]
 name = "vixeeny-overlay"
 version = "1.0.1"
 dependencies = [
@@ -2063,8 +2073,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "ureq",
  "vixeeny-common",
+ "vixeeny-net",
  "vixeeny-platform",
  "zip",
 ]

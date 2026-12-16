@@ -254,8 +254,6 @@ keys! {
     ShortcutTaken => "Already used by another program", "Déjà utilisé par un autre logiciel";
     ShortcutWindows => "Reserved by Windows", "Réservé par Windows";
     UiReport => "Report a problem", "Signaler un problème";
-    AboutReportReady => "Report ready, without personal data. Drop the selected file into the GitHub page.",
-        "Rapport prêt, sans données personnelles. Glissez le fichier sélectionné dans la page GitHub.";
     SetDiskAlert => "Low disk space alert", "Alerte d'espace disque";
     WidgetDiskLow => "Disk almost full: {size} free", "Disque presque plein : {size} libres";
     ToastMenuOpen => "Open the image", "Ouvrir l'image";
@@ -443,12 +441,12 @@ vers
         "Durée d'affichage des notifications à l'écran, en secondes";
     CrashDialogTitle => "Vixeeny stopped unexpectedly", "Vixeeny s’est arrêté de manière inattendue";
     CrashDialogBody =>
-        "Vixeeny crashed 3 times in a row and could not restart.
+        "Vixeeny crashed, and the window that sends the report could not open.
 
-Please send the contents of the \"logs\" and \"crashes\" folders to Xantoom so the problem can be fixed.",
-        "Vixeeny a planté 3 fois de suite et n’a pas pu redémarrer.
+The \"logs\" and \"crashes\" folders tell what happened.",
+        "Vixeeny a planté, et la fenêtre qui envoie le rapport n’a pas pu s’ouvrir.
 
-Merci d’envoyer le contenu des dossiers « logs » et « crashes » à Xantoom pour corriger le problème.";
+Les dossiers « logs » et « crashes » disent ce qui s’est passé.";
     CrashDialogOpenData => "Open data folder", "Ouvrir le dossier des données";
     CrashDialogClose => "Close", "Fermer";
     SetReplayMultiGame => "When several games are open", "Quand plusieurs jeux sont ouverts";
@@ -464,6 +462,25 @@ Merci d’envoyer le contenu des dossiers « logs » et « crashes » à Xantoom
         "Certains fichiers n'ont pas pu être déplacés et sont toujours dans {from} : {error}";
     UpdateWaitsRecording => "The update waits for the end of the recording.",
         "La mise à jour attend la fin de l'enregistrement.";
+    ReportContents =>
+        "The report holds the version, this PC’s hardware, the settings and the logs of the last 3 days. Your Windows account name is removed. It is deleted after 90 days.",
+        "Le rapport contient la version, le matériel de ce PC, les réglages et les journaux des 3 derniers jours. Le nom de votre compte Windows en est retiré. Il est supprimé après 90 jours.";
+    ReportContentsCrash =>
+        "The report holds the version, this PC’s hardware, the settings, the logs of the last 3 days and, if there is one, a partial copy of Vixeeny’s memory, which may contain personal data. It is deleted after 90 days.",
+        "Le rapport contient la version, le matériel de ce PC, les réglages, les journaux des 3 derniers jours et, s’il y en a une, une copie partielle de la mémoire de Vixeeny, qui peut contenir des données personnelles. Il est supprimé après 90 jours.";
+    ReportMessage => "What happened? (optional)", "Que s’est-il passé ? (facultatif)";
+    ReportContact => "Email or Discord, for a reply (optional)", "E-mail ou Discord, pour une réponse (facultatif)";
+    ReportView => "View the report", "Voir le rapport";
+    ReportCancel => "Cancel", "Annuler";
+    ReportSend => "Send", "Envoyer";
+    ReportSending => "Sending…", "Envoi…";
+    ReportFailed => "Not sent. Check the connection, then try again.",
+        "Rapport non envoyé. Vérifiez la connexion, puis réessayez.";
+    ReportRetry => "Try again", "Réessayer";
+    ReportSent => "Report sent", "Rapport envoyé";
+    ReportSentDetail => "Give this code to talk about it again.", "Donnez ce code pour en reparler.";
+    ReportCopyCode => "Copy the code", "Copier le code";
+    ReportLater => "Click to send a report.", "Cliquez pour envoyer un rapport.";
 }
 
 impl Lang {

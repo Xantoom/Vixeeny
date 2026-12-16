@@ -683,15 +683,9 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                     let _ = vixeeny_platform::open_path(REPO);
                 }
                 (Section::About, "report") => {
-                    let handle = handle.clone();
-                    // The hardware probe may need a few seconds the first time.
-                    std::thread::spawn(move || {
-                        let message = match crate::report::create(&live) {
-                            Ok(_) => tr(Key::AboutReportReady, lang).to_owned(),
-                            Err(e) => format!("{e:#}"),
-                        };
-                        handle.set_extra(Section::About, message);
-                    });
+                    if let Err(e) = crate::report::spawn(crate::report::About::Problem) {
+                        tracing::error!("{e:#}");
+                    }
                 }
                 // Shipped beside the programs.
                 (Section::About, "licenses") => {

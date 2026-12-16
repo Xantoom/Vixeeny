@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 
+use vixeeny_common::i18n::Lang;
 use vixeeny_common::ipc::{ActionId, Frozen};
 
 use crate::core::{Event, SpawnId};
@@ -14,6 +15,9 @@ pub trait Spawner {
     /// Starts the app so that it runs `action` (on the `frozen` screens, if any); its exit must later be reported as
     /// [`Event::AppExited`] with the same `id`.
     fn spawn(&mut self, id: SpawnId, action: ActionId, frozen: Option<&Frozen>, tx: EventTx) -> io::Result<()>;
+
+    /// Offers to send a report of a crash.
+    fn offer_report(&self, lang: Lang);
 }
 
 /// Launches the `vixeeny-app` executable installed next to the daemon.
@@ -81,5 +85,9 @@ impl Spawner for ProcessSpawner {
             tx.send(Event::AppExited { id, crashed: crash.is_some() });
         })?;
         Ok(())
+    }
+
+    fn offer_report(&self, lang: Lang) {
+        vixeeny_platform::crash::offer_report(self.app_path.clone(), lang);
     }
 }
