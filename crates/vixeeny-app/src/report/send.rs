@@ -7,7 +7,7 @@ use std::io::Write as _;
 use anyhow::{Context, bail};
 use vixeeny_net::ureq;
 
-const ENDPOINT: &str = "https://reports.xantoom.dev/v1/vixeeny";
+const ENDPOINT: &str = "https://reports.vixeeny.xantoom.dev/v1/vixeeny";
 /// The largest request accepted, less what surrounds the files.
 const MAX_FILES: usize = (2 << 20) - (64 << 10);
 /// The longest answer read.
