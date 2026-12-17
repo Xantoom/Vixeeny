@@ -51,12 +51,26 @@ fn panic_place(line: &str) -> Option<(u64, &str)> {
     Some((moment(stamp), place.trim_end().trim_end_matches(':')))
 }
 
-/// `0xc0000005 module+0x1a2b`, from the first line of a note (`vixeeny_platform::crash`).
+/// Windows' own modules an exception goes through: raised by `KERNELBASE.dll` or found by `ntdll.dll` whatever the
+/// cause, which is who called them.
+const PLUMBING: [&str; 6] =
+    ["kernelbase.dll", "ntdll.dll", "kernel32.dll", "ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+
+fn is_plumbing(place: &str) -> bool {
+    place.split_once('+').is_some_and(|(module, _)| PLUMBING.iter().any(|p| module.eq_ignore_ascii_case(p)))
+}
+
+/// `0xc0000005 module+0x1a2b`, from a note (`vixeeny_platform::crash`): where it crashed, or the first caller that is
+/// not [`PLUMBING`].
 fn fault(note: &str) -> Option<String> {
     let (_, what) = note.lines().next()?.split_once("exception ")?;
     let (code, _) = what.split_once(' ')?;
     let (_, place) = what.rsplit_once(" at ")?;
-    Some(shortened(format!("{code} {place}")))
+    // The calls from the crash on: those before it are of the filter that wrote them, which is Vixeeny's own.
+    let calls = || note.lines().filter_map(|line| line.strip_prefix("  "));
+    let from = calls().position(|call| call == place).unwrap_or(0) + 1;
+    let cause = if is_plumbing(place) { calls().skip(from).find(|call| !is_plumbing(call)) } else { None };
+    Some(shortened(format!("{code} {}", cause.unwrap_or(place))))
 }
 
 fn shortened(text: String) -> String {
@@ -87,6 +101,22 @@ mod tests {
         let later = Crash::last(&note("2026-10-10_16-32-06_vixeeny-app"), std::iter::once(LOG));
         assert_eq!(later.signature, "0xc0000005 nvwgf2umx.dll+0x1a2b");
         assert_eq!(later.stem.as_deref(), Some("2026-10-10_16-32-06_vixeeny-app"));
+    }
+
+    /// The note of a factory released as the process ended.
+    const RAISED: &str = "Vixeeny 1.0.1 (vixeeny-daemon) crashed: exception 0x0000087a (exception) at \
+                          KERNELBASE.dll+0xc56ca\nthread 14768\n  Vixeeny.exe+0x1a2506\n  KERNELBASE.dll+0x10fac3\n  \
+                          ntdll.dll+0x19f3d\n  KERNELBASE.dll+0xc56ca\n  dxgi.dll+0x128ee\n  Vixeeny.exe+0x53821\n";
+
+    #[test]
+    fn an_exception_is_named_by_who_raised_it() {
+        assert_eq!(fault(RAISED).as_deref(), Some("0x0000087a dxgi.dll+0x128ee"));
+        // The place is in no call: only the filter's own, the first, is left out.
+        let lost = RAISED.replace("  KERNELBASE.dll+0xc56ca\n", "");
+        assert_eq!(fault(&lost).as_deref(), Some("0x0000087a dxgi.dll+0x128ee"));
+        let alone = RAISED.lines().next().unwrap();
+        assert_eq!(fault(alone).as_deref(), Some("0x0000087a KERNELBASE.dll+0xc56ca"));
+        assert_eq!(fault(NOTE).as_deref(), Some("0xc0000005 nvwgf2umx.dll+0x1a2b"));
     }
 
     #[test]

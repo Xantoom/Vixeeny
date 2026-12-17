@@ -16,6 +16,7 @@ fn main() {
         "daemon",
         vixeeny_platform::local_time,
         &vixeeny_platform::os_version(),
+        vixeeny_platform::crash::stack,
     );
     if let Some(dir) = vixeeny_common::paths::crash_dir() {
         vixeeny_platform::crash::catch(&dir, vixeeny_common::paths::log_dir().as_deref(), "vixeeny-daemon", "daemon");

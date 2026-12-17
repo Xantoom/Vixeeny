@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc;
 
-use vixeeny_platform::PhysicalRect;
+use vixeeny_platform::{Kept, PhysicalRect};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual2};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -35,7 +35,7 @@ use crate::window::{self, Capture, Focus, Pointer};
 type Handler = Rc<dyn Fn(u32, WPARAM, LPARAM) -> Option<LRESULT>>;
 
 thread_local! {
-    static HANDLERS: RefCell<HashMap<isize, Handler>> = RefCell::default();
+    static HANDLERS: RefCell<Kept<HashMap<isize, Handler>>> = RefCell::default();
 }
 
 /// `WM_MOUSELEAVE` (declared with the common controls in the bindings).

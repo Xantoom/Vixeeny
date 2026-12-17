@@ -88,8 +88,8 @@ pub fn catch(dir: &Path, log_dir: Option<&Path>, exe: &str, program: &str) {
     }
 }
 
-/// Return addresses written in a note.
-const STACK_FRAMES: usize = 32;
+/// Return addresses written for a crash.
+const STACK_FRAMES: usize = 48;
 
 /// `STATUS_HEAP_CORRUPTION`.
 const HEAP_CORRUPTION: u32 = 0xc000_0374;
@@ -329,6 +329,27 @@ fn module_of(address: usize, name: &mut Text<128>) -> usize {
     address.wrapping_sub(module.0 as usize)
 }
 
+/// Who called whom down to here, a line each (`  module+0x1a2b`), without allocating: the module tells the driver, FFmpeg
+/// or Vixeeny apart, without the minidump.
+fn write_stack(out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    let mut frames = [std::ptr::null_mut(); STACK_FRAMES];
+    // SAFETY: as many frames as the buffer holds are written.
+    let captured = unsafe { RtlCaptureStackBackTrace(0, &mut frames, None) };
+    for &frame in &frames[..usize::from(captured)] {
+        let mut module = Text::<128>::new();
+        let offset = module_of(frame as usize, &mut module);
+        writeln!(out, "  {}+0x{offset:x}", std::str::from_utf8(module.as_bytes()).unwrap_or("?"))?;
+    }
+    Ok(())
+}
+
+/// The calls of this thread, as a note writes them, for a panic: it ends the process without reaching the filter.
+pub fn stack() -> String {
+    let mut out = String::new();
+    let _ = write_stack(&mut out);
+    out
+}
+
 unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     if CRASHING.swap(true, Ordering::AcqRel) {
         return CONTINUE_SEARCH;
@@ -375,15 +396,7 @@ unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     // SAFETY: plain call.
     let thread = unsafe { GetCurrentThreadId() };
     let _ = writeln!(note, "thread {thread}");
-    // Who called whom down to the crash: the module tells the driver, FFmpeg or Vixeeny apart, without the minidump.
-    let mut frames = [std::ptr::null_mut(); STACK_FRAMES];
-    // SAFETY: as many frames as the buffer holds are written.
-    let captured = unsafe { RtlCaptureStackBackTrace(0, &mut frames, None) };
-    for &frame in &frames[..usize::from(captured)] {
-        let mut module = Text::<128>::new();
-        let offset = module_of(frame as usize, &mut module);
-        let _ = writeln!(note, "  {}+0x{offset:x}", std::str::from_utf8(module.as_bytes()).unwrap_or("?"));
-    }
+    let _ = write_stack(&mut note);
 
     let mut path = [0u16; 600];
     // SAFETY: the folder's path, zero-terminated; an existing folder is fine.
@@ -527,6 +540,36 @@ mod tests {
         // The stack goes down to the block freed twice.
         assert!(text.contains("  ntdll.dll+0x"), "{text}");
         assert!(text.contains("  vixeeny_platform-"), "{text}");
+    }
+
+    /// What a thread keeps from one use to the next is dropped as the process ends, when DXGI raises an exception for a
+    /// factory released: the end of every run would pass for a crash.
+    #[test]
+    fn a_run_that_listed_the_screens_ends_without_a_crash() {
+        if let Some(dir) = std::env::var_os(CRASH_INTO) {
+            catch(Path::new(&dir), None, "vixeeny-test", "crash");
+            let _ = crate::monitors();
+            std::process::exit(0);
+        }
+        let dir = std::env::temp_dir().join(format!("vixeeny-exit-test-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash::tests::a_run_that_listed_the_screens_ends_without_a_crash"])
+            .env(CRASH_INTO, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let left = std::fs::read_dir(&dir).map(Iterator::count).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((status.code().map(|c| c as u32), left), (Some(0), 0));
+    }
+
+    #[test]
+    fn the_calls_are_written_as_in_a_note() {
+        let calls = stack();
+        assert!(calls.lines().count() > 3, "{calls}");
+        assert!(calls.lines().all(|l| l.starts_with("  ") && l.contains("+0x")), "{calls}");
+        assert!(calls.contains("vixeeny_platform-"), "{calls}");
     }
 
     #[test]

@@ -153,8 +153,8 @@ impl Write for DailyFile {
 
 /// Logs to `<log dir>/<name>.<date>.log`, then writes the line that opens every run: version, `program` (what this
 /// process does), process id and `system` (the Windows version). Failing to open the log directory is not fatal: the
-/// program then runs without logs.
-pub fn init(name: &str, program: &str, clock: Clock, system: &str) {
+/// program then runs without logs. `calls` gives the calls of the thread that panics, by address.
+pub fn init(name: &str, program: &str, clock: Clock, system: &str, calls: fn() -> String) {
     let Some(dir) = crate::paths::log_dir() else {
         return;
     };
@@ -180,10 +180,10 @@ pub fn init(name: &str, program: &str, clock: Clock, system: &str) {
         std::process::id()
     );
     // The programs have no console (Windows subsystem): a panic would vanish without a trace. Its message gives the
-    // file and line (the release builds carry no symbols for a trace).
-    std::panic::set_hook(Box::new(|info| {
+    // file and line, its calls are addresses that `cargo xtask symbolize` names.
+    std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
-        tracing::error!("crash in thread `{}`: {info}", thread.name().unwrap_or("unnamed"));
+        tracing::error!("crash in thread `{}`: {info}\n{}", thread.name().unwrap_or("unnamed"), calls().trim_end());
     }));
 }
 

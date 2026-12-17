@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use vixeeny_editor::RgbaImage;
+use vixeeny_platform::Kept;
 use windows::Win32::Foundation::{E_INVALIDARG, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -160,7 +161,7 @@ static WARMING: std::sync::Mutex<Option<std::thread::JoinHandle<Option<Offered>>
 
 thread_local! {
     /// The devices of this thread's windows, kept from one window to the next.
-    static SHARED: RefCell<Option<std::rc::Rc<Gfx>>> = const { RefCell::new(None) };
+    static SHARED: RefCell<Kept<Option<std::rc::Rc<Gfx>>>> = const { RefCell::new(Kept::new(None)) };
 }
 
 /// Starts making the Direct3D device on a thread of its own (a tenth of a second), while the program starts: the first
@@ -220,7 +221,7 @@ impl Gfx {
             Some(Offered(device)) => Self::with_device(device)?,
             None => Self::new()?,
         });
-        SHARED.with(|s| *s.borrow_mut() = Some(gfx.clone()));
+        SHARED.with(|s| **s.borrow_mut() = Some(gfx.clone()));
         Ok(gfx)
     }
 

@@ -1505,7 +1505,8 @@ pub fn peer_is_our_app(pid: u32) -> bool {
 /// factory while `IsCurrent()` stays true (creating a fresh factory takes milliseconds on the capture hot path).
 fn dxgi_outputs() -> Vec<(u64, bool, f32, [u16; 32])> {
     thread_local! {
-        static FACTORY: std::cell::RefCell<Option<IDXGIFactory1>> = const { std::cell::RefCell::new(None) };
+        static FACTORY: std::cell::RefCell<crate::Kept<Option<IDXGIFactory1>>> =
+            const { std::cell::RefCell::new(crate::Kept::new(None)) };
     }
     let mut found = Vec::new();
     // SAFETY: plain DXGI enumeration; every interface is reference counted by the bindings.
@@ -1518,7 +1519,7 @@ fn dxgi_outputs() -> Vec<(u64, bool, f32, [u16; 32])> {
                 return Some(existing.clone());
             }
             let fresh = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
-            *slot = Some(fresh.clone());
+            **slot = Some(fresh.clone());
             Some(fresh)
         });
         let Some(factory) = factory else {

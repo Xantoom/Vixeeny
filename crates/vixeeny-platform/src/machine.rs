@@ -41,7 +41,8 @@ pub fn machine() -> Machine {
 /// The key of the first processor.
 const PROCESSOR: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
 
-fn cpu() -> Option<Cpu> {
+/// The first processor.
+pub fn cpu() -> Option<Cpu> {
     let name = crate::registry::string(HKEY_LOCAL_MACHINE, PROCESSOR, "ProcessorNameString")?;
     // Some processors pad their name with spaces.
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");

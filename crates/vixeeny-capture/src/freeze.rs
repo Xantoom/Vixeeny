@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use vixeeny_common::ipc::{Frozen, FrozenScreen, THAW_MESSAGE};
-use vixeeny_platform::{HdrInfo, MonitorInfo, PhysicalRect};
+use vixeeny_platform::{HdrInfo, Kept, MonitorInfo, PhysicalRect};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -113,9 +113,9 @@ impl Drop for Screen {
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Vec<Screen>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: RefCell<Kept<Vec<Screen>>> = const { RefCell::new(Kept::new(Vec::new())) };
     /// The device the frozen screens were made on, trimmed once they go.
-    static MADE_ON: RefCell<Option<ID3D11Device>> = const { RefCell::new(None) };
+    static MADE_ON: RefCell<Kept<Option<ID3D11Device>>> = const { RefCell::new(Kept::new(None)) };
 }
 
 /// `true` while frozen screens are shown.
@@ -125,7 +125,7 @@ pub fn is_active() -> bool {
 
 /// Removes the frozen screens (no-op when there are none).
 pub fn thaw() {
-    let screens = ACTIVE.with(|a| std::mem::take(&mut *a.borrow_mut()));
+    let screens = ACTIVE.with(|a| std::mem::take(&mut **a.borrow_mut()));
     for s in &screens {
         // SAFETY: windows of this thread; hiding them all first makes them go together.
         let _ = unsafe { ShowWindow(s.window, SW_HIDE) };
@@ -448,8 +448,8 @@ fn take(gpu: &Gpu, monitors: &[MonitorInfo], show: bool, cursor: bool) -> Result
         // SAFETY: a timer on our own window; its WM_TIMER thaws.
         unsafe { SetTimer(Some(first.window), 1, SAFETY_TIMEOUT_MS, None) };
     }
-    ACTIVE.with(|a| *a.borrow_mut() = screens);
-    MADE_ON.with(|m| *m.borrow_mut() = Some(gpu.device.clone()));
+    ACTIVE.with(|a| **a.borrow_mut() = screens);
+    MADE_ON.with(|m| **m.borrow_mut() = Some(gpu.device.clone()));
     tracing::debug!(
         screens = monitors.len(),
         cursor,

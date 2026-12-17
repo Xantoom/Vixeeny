@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use vixeeny_platform::{HdrInfo, PhysicalRect};
+use vixeeny_platform::{HdrInfo, Kept, PhysicalRect};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC,
     D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Buffer,
@@ -78,7 +78,7 @@ struct CardToneMap {
 
 thread_local! {
     /// The shader of the last device used on this thread.
-    static CARD: RefCell<Option<CardToneMap>> = const { RefCell::new(None) };
+    static CARD: RefCell<Kept<Option<CardToneMap>>> = const { RefCell::new(Kept::new(None)) };
 }
 
 impl CardToneMap {
@@ -133,7 +133,7 @@ impl CardToneMap {
                 return Ok(made.clone());
             }
             let made = Self::new(device)?;
-            *card = Some(made.clone());
+            **card = Some(made.clone());
             Ok(made)
         })
     }
@@ -142,7 +142,7 @@ impl CardToneMap {
 /// Drops the cached shader and its strong reference to the last `ID3D11Device` on this thread.
 pub(crate) fn clear() {
     CARD.with(|card| {
-        *card.borrow_mut() = None;
+        **card.borrow_mut() = None;
     });
 }
 
