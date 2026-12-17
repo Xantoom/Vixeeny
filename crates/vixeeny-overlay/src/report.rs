@@ -27,8 +27,8 @@ use crate::theme::{Look, Theme};
 use crate::window::{Capture, Pointer};
 
 /// The size the window opens at and its smallest, in logical pixels.
-pub const SIZE: (f32, f32) = (520.0, 500.0);
-const MIN_SIZE: (f32, f32) = (460.0, 440.0);
+pub const SIZE: (f32, f32) = (520.0, 560.0);
+const MIN_SIZE: (f32, f32) = (460.0, 520.0);
 /// The longest texts the reports take, in UTF-16 units.
 const MAX_MESSAGE: usize = 4000;
 const MAX_CONTACT: usize = 200;
@@ -52,6 +52,8 @@ pub struct Written {
 pub struct ReportActions {
     /// Shows the report itself.
     pub view: Box<dyn Fn()>,
+    /// Opens the page on who gets the report and the user's rights over it.
+    pub privacy: Box<dyn Fn()>,
     /// Sends it: the answer comes by [`ReportHandle::answer`].
     pub send: Box<dyn Fn(Written)>,
 }
@@ -77,6 +79,7 @@ enum Phase {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
+    Privacy,
     Message,
     Contact,
     View,
@@ -90,8 +93,10 @@ impl Phase {
     /// The parts the keyboard goes through, in order.
     fn parts(&self) -> &'static [Part] {
         match self {
-            Self::Writing | Self::Failed => &[Part::Message, Part::Contact, Part::View, Part::Cancel, Part::Send],
-            Self::Sending => &[Part::View, Part::Cancel],
+            Self::Writing | Self::Failed => {
+                &[Part::Message, Part::Contact, Part::View, Part::Cancel, Part::Send, Part::Privacy]
+            }
+            Self::Sending => &[Part::View, Part::Cancel, Part::Privacy],
             Self::Sent(_) => &[Part::Copy, Part::Close],
         }
     }
@@ -195,6 +200,21 @@ impl Form {
         Ok(())
     }
 
+    /// Paints the link to the privacy page: brighter under the pointer, framed when the keyboard has it.
+    fn link(&mut self, c: &Canvas<'_>, t: &Theme, u: f32, b: Box2, text: &Paragraph) -> Result<()> {
+        let under = matches!(self.state_of(Part::Privacy), ControlState::Hover | ControlState::Pressed);
+        let color = if under { t.text } else { t.text_2 };
+        c.text_layout(&text.layout, b.x, b.y, color)?;
+        let line = u.round().max(1.0);
+        c.fill_rect(rect(b.x, b.y + b.h - line, b.w, line), color)?;
+        if self.by_key && self.focus == Part::Privacy {
+            let out = (3.0 * u).round();
+            c.stroke_round(b.inset(-out, -out).d2d(), (4.0 * u).round(), (2.0 * u).round(), t.text)?;
+        }
+        self.buttons.push((Part::Privacy, b));
+        Ok(())
+    }
+
     /// Paints buttons from the right edge, the last one first.
     fn footer(&mut self, c: &Canvas<'_>, t: &Theme, u: f32, frame: Box2, parts: &[(Part, Button<'_>)]) -> Result<()> {
         let mut right = frame.x + frame.w;
@@ -231,6 +251,7 @@ impl Form {
 
         let heading = line(tr(heading), 18.0, true)?;
         let contents = line(tr(contents), 13.0, false)?;
+        let privacy = line(tr(Key::ReportPrivacy), 13.0, false)?;
         let message_label = line(tr(Key::ReportMessage), 13.0, false)?;
         let contact_label = line(tr(Key::ReportContact), 13.0, false)?;
         let failed = (self.phase == Phase::Failed).then(|| line(tr(Key::ReportFailed), 13.0, false)).transpose()?;
@@ -240,7 +261,10 @@ impl Form {
         put(&heading, y, t.text)?;
         y += heading.height + close;
         put(&contents, y, t.text_2)?;
-        y += contents.height + apart;
+        y += contents.height + close;
+        let link = Box2::new(frame.x, y.round(), privacy.width.min(frame.w).ceil(), privacy.height.ceil());
+        self.link(c, t, u, link, &privacy)?;
+        y += privacy.height + apart;
         put(&message_label, y, t.text)?;
         y += message_label.height + close;
         let message_top = y.round();
@@ -355,6 +379,7 @@ impl State {
     fn act(&mut self, part: Part) {
         match part {
             Part::View => (self.actions.view)(),
+            Part::Privacy => (self.actions.privacy)(),
             Part::Send => {
                 let written = self.form.written();
                 self.form.enter(Phase::Sending);
@@ -578,13 +603,13 @@ mod tests {
     fn the_keyboard_goes_through_every_part_and_back() {
         let mut form = Form::new(About::Problem, Lang::En);
         let mut seen = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             form.step(false);
             seen.push(form.focus);
         }
-        assert_eq!(seen, [Part::Contact, Part::View, Part::Cancel, Part::Send, Part::Message]);
+        assert_eq!(seen, [Part::Contact, Part::View, Part::Cancel, Part::Send, Part::Privacy, Part::Message]);
         form.step(true);
-        assert_eq!(form.focus, Part::Send);
+        assert_eq!(form.focus, Part::Privacy);
     }
 
     #[test]
@@ -610,6 +635,7 @@ mod tests {
                     form.enter(phase.clone());
                     if size_name == "min" {
                         form.message.edit.select_all();
+                        form.hover = Some(Part::Privacy);
                     }
                     form.by_key = size_name == "min";
                     // About what the title bar and borders leave.

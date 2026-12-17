@@ -229,7 +229,39 @@ impl Private {
         for (word, shown) in &self.words {
             out = replace_ignoring_case(&out, word, shown);
         }
-        out
+        without_accounts(&out)
+    }
+}
+
+/// `text` with the folder after every `Users\` renamed: other accounts, and this one's under its short name
+/// (`C:\Users\JEANDU~1`).
+fn without_accounts(text: &str) -> String {
+    const USERS: &str = "users";
+    const SLASHES: [char; 2] = ['\\', '/'];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        // ASCII only: the places are those of the text.
+        let Some(at) = rest
+            .char_indices()
+            .find(|&(i, c)| {
+                SLASHES.contains(&c)
+                    && rest[i + 1..].get(..USERS.len()).is_some_and(|w| w.eq_ignore_ascii_case(USERS))
+                    && rest[i + 1 + USERS.len()..].starts_with(SLASHES)
+            })
+            .map(|(i, _)| i + 1 + USERS.len())
+        else {
+            out.push_str(rest);
+            return out;
+        };
+        let name = at + rest[at..].find(|c| !SLASHES.contains(&c)).unwrap_or(rest.len() - at);
+        let ends = |c: char| SLASHES.contains(&c) || c.is_control() || "\"<>|:*?`".contains(c);
+        let end = name + rest[name..].find(ends).unwrap_or(rest.len() - name);
+        out.push_str(&rest[..name]);
+        if end > name {
+            out.push_str("<user>");
+        }
+        rest = &rest[end..];
     }
 }
 
@@ -289,6 +321,22 @@ mod tests {
              folder = \"%USERPROFILE%\\\\Videos\"\n\
              cannot write %USERPROFILE%\\Pictures\\a.png on <computer>\n\
              %USERPROFILE%/Videos and <user>"
+        );
+    }
+
+    #[test]
+    fn no_account_can_be_recognised_by_its_folder() {
+        let private = Private::new(Some(r"C:\Users\Jean Dupont"), Some("Jean Dupont"), None);
+        let text = "C:\\Users\\JEANDU~1\\AppData\\Local\\Temp\\x.tmp\n\
+                    folder = \"D:\\\\users\\\\Élodie\\\\Clips\"\n\
+                    C:/Users/Marie Curie\n\
+                    C:\\Users\\Jean Dupont\\a.png, 3 users/day, C:\\Users\\";
+        assert_eq!(
+            private.hide(text),
+            "C:\\Users\\<user>\\AppData\\Local\\Temp\\x.tmp\n\
+             folder = \"D:\\\\users\\\\<user>\\\\Clips\"\n\
+             C:/Users/<user>\n\
+             %USERPROFILE%\\a.png, 3 users/day, C:\\Users\\"
         );
     }
 

@@ -93,6 +93,7 @@ These are the defaults for the main actions. You can change them all in Settings
 ## Help and contributing
 
 Something wrong? **Settings → About → Report a problem** prepares a report with your system information and the logs.
+Nothing is sent until you press **Send**: see [Privacy](https://xantoom.dev/en/privacy/#vixeeny).
 You can also [open an issue](https://github.com/Xantoom/Vixeeny/issues) to suggest an idea.
 
 Vixeeny is written in Rust, with a native Direct2D interface and FFmpeg for video. To build it or send a change,

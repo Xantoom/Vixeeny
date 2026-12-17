@@ -32,4 +32,4 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Drop the Vixeeny-report-….txt file here (`%LOCALAPPDATA%\Vixeeny\reports`). It holds the logs of the last days, without your user name or folders.
+      description: Drop the Vixeeny-report-….txt file here (`%LOCALAPPDATA%\Vixeeny\reports`). It holds the settings and the logs of the last days, without your Windows account name, but with the names of games, programs and files. Issues are public: read it first.

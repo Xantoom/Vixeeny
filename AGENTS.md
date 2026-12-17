@@ -56,6 +56,9 @@ cargo build --profile quick
 - Encoder settings fit the hardware (GPU generation, driver, probed capabilities) and the other settings, and are
   backed by measured tests. A setting that costs a lot of throughput for a small quality gain is not worth it.
 - An SDK or dependency bump that drops older hardware is only worth it if Vixeeny uses what it adds.
+- A problem report leaves only when the user presses Send. Its window (`ReportContents…` in `i18n.rs`) and
+  https://xantoom.dev/en/privacy/#vixeeny tell what it holds, who gets it, why and for how long: a change to one changes
+  them all, before it ships.
 - No console window, ever. No paid service or certificate: updates are verified with minisign.
 
 ## Rules of the code

@@ -938,7 +938,7 @@ impl Host {
                 cutter.set_progress(None);
                 match result {
                     Ok(path) => {
-                        tracing::info!("cut saved: {}", path.display());
+                        tracing::info!("cut saved");
                         // An animation is shown as a picture.
                         let kind = if anim_format(&path).is_some() { Saved::Image } else { Saved::Replay };
                         crate::toast::notify(&self.config, &Toast::Saved(kind, path));

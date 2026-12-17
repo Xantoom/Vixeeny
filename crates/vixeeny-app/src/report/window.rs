@@ -116,10 +116,17 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
             view: Box::new(move || {
                 let view = view.clone();
                 std::thread::spawn(move || {
-                    if let Some(report) = view.get() {
-                        let _ = vixeeny_platform::open_path(&report.path);
+                    if let Some(report) = view.get()
+                        && let Err(e) = vixeeny_platform::open_path(&report.path)
+                    {
+                        tracing::warn!("{e}");
                     }
                 });
+            }),
+            privacy: Box::new(move || {
+                if let Err(e) = vixeeny_platform::open_address(tr(Key::ReportPrivacyPage, lang)) {
+                    tracing::warn!("{e}");
+                }
             }),
             send: Box::new(move |written| {
                 let (pending, handle) = (pending.clone(), handle.clone());

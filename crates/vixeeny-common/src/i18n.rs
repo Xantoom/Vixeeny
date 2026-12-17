@@ -463,11 +463,11 @@ Les dossiers « logs » et « crashes » disent ce qui s’est passé.";
     UpdateWaitsRecording => "The update waits for the end of the recording.",
         "La mise à jour attend la fin de l'enregistrement.";
     ReportContents =>
-        "The report holds the version, this PC’s hardware, the settings and the logs of the last 3 days. Your Windows account name is removed. It is deleted after 90 days.",
-        "Le rapport contient la version, le matériel de ce PC, les réglages et les journaux des 3 derniers jours. Le nom de votre compte Windows en est retiré. Il est supprimé après 90 jours.";
+        "Sent to Xantoom, who makes Vixeeny, only to fix problems. The report holds the version, this PC’s hardware, the settings and the logs of the last 3 days, with the names of the games, programs and files in them. Your Windows account name is removed. Deleted after 90 days, or sooner if you ask.",
+        "Envoyé à Xantoom, qui développe Vixeeny, uniquement pour corriger les problèmes. Le rapport contient la version, le matériel de ce PC, les réglages et les journaux des 3 derniers jours, avec les noms de jeux, de programmes et de fichiers qui y figurent. Le nom de votre compte Windows en est retiré. Supprimé après 90 jours, ou avant si vous le demandez.";
     ReportContentsCrash =>
-        "The report holds the version, this PC’s hardware, the settings, the logs of the last 3 days and, if there is one, a partial copy of Vixeeny’s memory, which may contain personal data. It is deleted after 90 days.",
-        "Le rapport contient la version, le matériel de ce PC, les réglages, les journaux des 3 derniers jours et, s’il y en a une, une copie partielle de la mémoire de Vixeeny, qui peut contenir des données personnelles. Il est supprimé après 90 jours.";
+        "Sent to Xantoom, who makes Vixeeny, only to fix problems. The report holds the version, this PC’s hardware, the settings and the logs of the last 3 days, with the names of the games, programs and files in them. A partial copy of Vixeeny’s memory, which may contain personal data, can come with it. Deleted after 90 days, or sooner if you ask.",
+        "Envoyé à Xantoom, qui développe Vixeeny, uniquement pour corriger les problèmes. Le rapport contient la version, le matériel de ce PC, les réglages et les journaux des 3 derniers jours, avec les noms de jeux, de programmes et de fichiers qui y figurent. Une copie partielle de la mémoire de Vixeeny, qui peut contenir des données personnelles, peut s’y ajouter. Supprimé après 90 jours, ou avant si vous le demandez.";
     ReportMessage => "What happened? (optional)", "Que s’est-il passé ? (facultatif)";
     ReportContact => "Email or Discord, for a reply (optional)", "E-mail ou Discord, pour une réponse (facultatif)";
     ReportView => "View the report", "Voir le rapport";
@@ -478,9 +478,12 @@ Les dossiers « logs » et « crashes » disent ce qui s’est passé.";
         "Rapport non envoyé. Vérifiez la connexion, puis réessayez.";
     ReportRetry => "Try again", "Réessayer";
     ReportSent => "Report sent", "Rapport envoyé";
-    ReportSentDetail => "Give this code to talk about it again.", "Donnez ce code pour en reparler.";
+    ReportSentDetail => "Give this code to talk about it again, or to have the report deleted.",
+        "Donnez ce code pour en reparler, ou pour faire supprimer le rapport.";
     ReportCopyCode => "Copy the code", "Copier le code";
     ReportLater => "Click to send a report.", "Cliquez pour envoyer un rapport.";
+    ReportPrivacy => "Privacy and your rights", "Confidentialité et vos droits";
+    ReportPrivacyPage => "https://xantoom.dev/en/privacy/#vixeeny", "https://xantoom.dev/confidentialite/#vixeeny";
 }
 
 impl Lang {
