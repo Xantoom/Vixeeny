@@ -610,17 +610,23 @@ fn show_prepared(toasts: &Toasts, toast: Toast, content: ToastContent) -> anyhow
 fn act(event: Option<ToastEvent>, toast: &Toast) {
     match (event, toast) {
         (Some(ToastEvent::Activated), Toast::Saved(_, path) | Toast::Lossy(_, path, _)) => {
-            let _ = vixeeny_platform::open_path(&path.display().to_string());
+            // Moved or deleted since: its folder.
+            let opened = if path.exists() { vixeeny_platform::open_path(path) } else { vixeeny_platform::reveal(path) };
+            if let Err(e) = opened {
+                tracing::warn!("{e}");
+            }
         }
         (Some(ToastEvent::Action), Toast::Saved(_, path) | Toast::Lossy(_, path, _)) => {
-            let _ = vixeeny_platform::reveal(&path.display().to_string());
+            if let Err(e) = vixeeny_platform::reveal(path) {
+                tracing::warn!("{e}");
+            }
         }
         (Some(ToastEvent::Edit), Toast::Saved(_, path)) => crate::region::open_editor(path),
         (Some(ToastEvent::Edit), _) => {}
         (Some(_), Toast::Failed(Failed::NoText, _) | Toast::TextCopied(_)) => {}
         // The languages page of Windows, where a recognition language is added.
         (Some(_), Toast::Failed(Failed::Ocr, _)) => {
-            let _ = vixeeny_platform::open_path("ms-settings:regionlanguage");
+            let _ = vixeeny_platform::open_address("ms-settings:regionlanguage");
         }
         (Some(_), Toast::Failed(Failed::Crash, _)) => {
             if let Err(e) = crate::report::spawn(crate::report::About::Crash) {

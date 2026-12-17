@@ -2,6 +2,7 @@
 //! The Win32 calls behind the monitors, windows, processes and shell functions of the crate.
 
 use std::ffi::c_void;
+use std::path::Path;
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -1388,7 +1389,6 @@ pub fn focus_tagged_window(tag: &str) -> bool {
     false
 }
 
-/// Opens a file, folder or address with the program Windows associates with it.
 fn windows_dir() -> std::path::PathBuf {
     use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
     let mut buf = [0u16; 260];
@@ -1401,7 +1401,30 @@ fn windows_dir() -> std::path::PathBuf {
     }
 }
 
-pub fn open_path(path: &str) -> Result<()> {
+/// `path` as the Explorer reads it: with a `/` it takes the rest for an option and opens Documents, and the Shell names
+/// no file.
+pub(crate) fn shell_path(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\")
+}
+
+/// `target` as the one argument of `explorer.exe`, which splits what is not quoted at its commas. A drive (`D:\`) has
+/// none, and its last `\` would escape the quote.
+pub(crate) fn explorer_argument(target: &str) -> String {
+    if target.ends_with('\\') { target.to_owned() } else { format!("\"{target}\"") }
+}
+
+/// Opens a file or folder with the program Windows associates with it.
+pub fn open_path(path: &Path) -> Result<()> {
+    open(&shell_path(path))
+}
+
+/// Opens an address (`https:`, `ms-settings:`) with the program Windows associates with it.
+pub fn open_address(address: &str) -> Result<()> {
+    open(address)
+}
+
+fn open(target: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt as _;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{PCWSTR, w};
@@ -1409,42 +1432,58 @@ pub fn open_path(path: &str) -> Result<()> {
         // What it opens (a browser, a picture viewer) must not get the administrator's rights: the Explorer already
         // running, which does not have them, opens it.
         return std::process::Command::new(windows_dir().join("explorer.exe"))
-            .arg(path)
+            .raw_arg(explorer_argument(target))
             .spawn()
             .map(drop)
-            .map_err(|e| PlatformError::Os(format!("cannot open {path}: {e}")));
+            .map_err(|e| PlatformError::Os(format!("cannot open {target}: {e}")));
     }
-    let wide = utf16z(path);
+    let wide = utf16z(target);
     // SAFETY: both strings are NUL-terminated and outlive the call.
     let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL) };
     // Values above 32 mean success.
-    if result.0 as usize > 32 { Ok(()) } else { Err(PlatformError::Os(format!("cannot open {path}"))) }
+    if result.0 as usize > 32 { Ok(()) } else { Err(PlatformError::Os(format!("cannot open {target}"))) }
 }
 
-/// Opens the folder of `path` in the Explorer with the file selected, using the Shell item-ID API (no command-line
-/// parsing or quoting).
-pub fn reveal(path: &str) -> Result<()> {
+/// Opens the folder of the file `path` in the Explorer with the file selected, using the Shell item-ID API (no
+/// command-line parsing or quoting). A file moved or deleted since has nothing to select: the nearest folder left
+/// opens.
+pub fn reveal(path: &Path) -> Result<()> {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
-    use windows::core::PCWSTR;
-    let wide = utf16z(path);
-    // SAFETY: `wide` is NUL-terminated; the PIDL returned by `ILCreateFromPathW` is freed via `ILFree` and COM is
-    // uninitialized only when this call initialized it.
+    use windows::Win32::UI::Shell::SHOpenFolderAndSelectItems;
+    if !path.exists() {
+        let left = path.ancestors().skip(1).find(|folder| folder.is_dir());
+        return left.map_or_else(|| Err(PlatformError::Os(format!("cannot show {}", path.display()))), open_path);
+    }
+    // SAFETY: COM is uninitialized only when this call initialized it, once the item is freed.
     unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
-        let res = if pidl.is_null() {
-            Err(PlatformError::Os(format!("cannot show {path}")))
-        } else {
-            let r = SHOpenFolderAndSelectItems(pidl, None, 0)
-                .map_err(|e| PlatformError::Os(format!("cannot show {path}: {e}")));
-            ILFree(Some(pidl));
-            r
-        };
+        let shown = ShellItem::of(path).and_then(|item| {
+            SHOpenFolderAndSelectItems(item.0, None, 0)
+                .map_err(|e| PlatformError::Os(format!("cannot show {}: {e}", path.display())))
+        });
         if init.is_ok() {
             CoUninitialize();
         }
-        res
+        shown
+    }
+}
+
+/// A file or folder as the Shell names it, freed once used.
+pub(crate) struct ShellItem(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
+
+impl ShellItem {
+    pub(crate) fn of(path: &Path) -> Result<Self> {
+        let wide = utf16z(&shell_path(path));
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        let item = unsafe { windows::Win32::UI::Shell::ILCreateFromPathW(windows::core::PCWSTR(wide.as_ptr())) };
+        if item.is_null() { Err(PlatformError::Os(format!("cannot show {}", path.display()))) } else { Ok(Self(item)) }
+    }
+}
+
+impl Drop for ShellItem {
+    fn drop(&mut self) {
+        // SAFETY: made by `ILCreateFromPathW` and freed once.
+        unsafe { windows::Win32::UI::Shell::ILFree(Some(self.0)) };
     }
 }
 

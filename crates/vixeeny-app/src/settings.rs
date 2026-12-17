@@ -680,7 +680,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                     crate::toast::notify_sample(kind);
                 }
                 (Section::About, "github") => {
-                    let _ = vixeeny_platform::open_path(REPO);
+                    let _ = vixeeny_platform::open_address(REPO);
                 }
                 (Section::About, "report") => {
                     if let Err(e) = crate::report::spawn(crate::report::About::Problem) {
@@ -693,22 +693,30 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                         .ok()
                         .and_then(|exe| Some(exe.parent()?.join("THIRD-PARTY-LICENSES.txt")));
                     if let Some(file) = file.filter(|f| f.exists())
-                        && let Err(e) = vixeeny_platform::open_path(&file.display().to_string())
+                        && let Err(e) = vixeeny_platform::open_path(&file)
                     {
                         tracing::error!("{e}");
                     }
                 }
                 (Section::About, "logs") => {
-                    if let Some(dir) = vixeeny_common::paths::log_dir() {
-                        let _ = vixeeny_platform::open_path(&dir.display().to_string());
+                    if let Some(dir) = vixeeny_common::paths::log_dir()
+                        && let Err(e) = vixeeny_platform::open_path(&dir)
+                    {
+                        tracing::error!("{e}");
                     }
                 }
-                (_, "open-folder") => {
-                    if let Some(dir) = vixeeny_common::paths::expand_user_dir(value) {
-                        let _ = std::fs::create_dir_all(&dir);
-                        if let Err(e) = vixeeny_platform::open_path(&dir.display().to_string()) {
-                            tracing::error!("{e}");
-                        }
+                // The folder the files really go to: the default one when the chosen one cannot be used.
+                (_, "open-dir_images" | "open-dir_videos" | "open-dir_replays") => {
+                    use vixeeny_common::paths::{DEFAULT_IMAGES, DEFAULT_REPLAYS, DEFAULT_VIDEOS, ready_dir};
+                    let fallback = match action {
+                        "open-dir_images" => DEFAULT_IMAGES,
+                        "open-dir_videos" => DEFAULT_VIDEOS,
+                        _ => DEFAULT_REPLAYS,
+                    };
+                    if let Some(dir) = ready_dir(value, fallback)
+                        && let Err(e) = vixeeny_platform::open_path(&dir)
+                    {
+                        tracing::error!("{e}");
                     }
                 }
                 _ => {}

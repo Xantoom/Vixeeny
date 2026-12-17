@@ -173,7 +173,7 @@ fn show_crash_dialog(lang: Lang, data_dir: Option<&Path>) {
         && clicked == OPEN_ID
         && let Some(dir) = data_dir
     {
-        let _ = crate::open_path(&dir.display().to_string());
+        let _ = crate::open_path(dir);
     }
 }
 

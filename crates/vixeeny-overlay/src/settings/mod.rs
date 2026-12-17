@@ -889,7 +889,7 @@ impl Inner {
                 if let Some(row) = find_row(&self.rows_cache, &id)
                     && let Value::Text(cur) = row.value(&self.config)
                 {
-                    return Some(Deferred::PageAction(self.section, "open-folder".to_owned(), cur));
+                    return Some(Deferred::PageAction(self.section, format!("open-{id}"), cur));
                 }
             }
             Target::RowExpander(id) => {

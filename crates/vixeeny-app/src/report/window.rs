@@ -117,7 +117,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
                 let view = view.clone();
                 std::thread::spawn(move || {
                     if let Some(report) = view.get() {
-                        let _ = vixeeny_platform::open_path(&report.path.display().to_string());
+                        let _ = vixeeny_platform::open_path(&report.path);
                     }
                 });
             }),

@@ -132,3 +132,32 @@ fn acquire_lock_serializes_access_and_times_out_when_held() {
         std::thread::spawn(move || super::acquire_lock(&name, Duration::from_secs(1)).is_some()).join().unwrap();
     assert!(acquired, "lock is available once dropped");
 }
+
+#[test]
+fn a_path_written_with_slashes_names_the_right_file_for_the_explorer() {
+    use std::path::{Path, PathBuf};
+
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, SHGetPathFromIDListW};
+    use windows::core::PCWSTR;
+
+    let dir = std::env::temp_dir().join(format!("vixeeny shell, {}", std::process::id()));
+    std::fs::create_dir_all(dir.join("Screens")).unwrap();
+    std::fs::write(dir.join("Screens").join("a.png"), b"x").unwrap();
+    let mixed = PathBuf::from(format!("{}/Screens/a.png", dir.display()));
+
+    // What the Shell makes of the same path left as it is.
+    let wide = super::utf16z(&mixed.display().to_string());
+    // SAFETY: a NUL-terminated string living for the call.
+    assert!(unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) }.is_null(), "the Shell reads `/` now");
+
+    let item = super::ShellItem::of(&mixed).unwrap();
+    let mut named = [0u16; 260];
+    // SAFETY: a valid item and a buffer of MAX_PATH.
+    assert!(unsafe { SHGetPathFromIDListW(item.0, &mut named) }.as_bool());
+    let named = String::from_utf16_lossy(&named);
+    assert!(named.trim_end_matches('\0').ends_with("Screens\\a.png"), "{named}");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(super::explorer_argument(&super::shell_path(Path::new("C:/My, clips"))), "\"C:\\My, clips\"");
+    assert_eq!(super::explorer_argument("D:\\"), "D:\\");
+}

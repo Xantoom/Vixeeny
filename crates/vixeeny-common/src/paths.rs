@@ -102,7 +102,7 @@ pub fn data_dir() -> Option<PathBuf> {
 }
 
 /// Expands the `{pictures}` and `{videos}` placeholders of the `[paths]` settings. Unknown placeholders are left alone;
-/// a leading `~` is not special.
+/// a leading `~` is not special. On Windows every `/` becomes `\\`: its Explorer and folder dialogs refuse the others.
 pub fn expand_user_dir(template: &str) -> Option<PathBuf> {
     static USER_DIRS: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
     let (pictures, videos) = USER_DIRS
@@ -114,7 +114,7 @@ pub fn expand_user_dir(template: &str) -> Option<PathBuf> {
         })
         .as_ref()?;
     let expanded = template.replace("{pictures}", pictures).replace("{videos}", videos);
-    Some(PathBuf::from(expanded))
+    Some(PathBuf::from(if cfg!(windows) { expanded.replace('/', "\\") } else { expanded }))
 }
 
 /// The folders files go to when nothing else is set: dedicated subfolders of Windows' Pictures and Videos.
@@ -437,6 +437,11 @@ mod tests {
             assert!(!dir.to_string_lossy().contains('{'));
         }
         assert_eq!(expand_user_dir("/abs/{other}").unwrap_or_default(), PathBuf::from("/abs/{other}"));
+        #[cfg(windows)]
+        for template in [DEFAULT_IMAGES, DEFAULT_VIDEOS, DEFAULT_REPLAYS, "D:/Clips"] {
+            let dir = expand_user_dir(template).unwrap().into_os_string().into_string().unwrap();
+            assert!(!dir.contains('/'), "{dir}");
+        }
     }
 }
 

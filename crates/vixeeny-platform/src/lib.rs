@@ -27,9 +27,9 @@ pub use windows_impl::{
     exe_icon, exe_metadata, focus_tagged_window, foreground_handle, foreground_window, game_page_in_front,
     give_print_screen, gpu_adapters, harden_dll_search, hdr_active, hdr_info, max_refresh_hz, mica, monitor_layout,
     monitors, monotonic_ns, on_click_outside, on_colour_change, on_dir_change, on_foreground_change, on_game_windows,
-    on_process_exit, open_path, peer_is_our_app, print_screen_opens_snipping_tool, process_alive, process_ancestors,
-    process_name, process_path, refresh_shell_icons, reveal, run_in_background, set_app_id, set_exe_icon,
-    single_instance, style_window, system_accent, system_prefers_dark, tag_window, take_print_screen,
+    on_process_exit, open_address, open_path, peer_is_our_app, print_screen_opens_snipping_tool, process_alive,
+    process_ancestors, process_name, process_path, refresh_shell_icons, reveal, run_in_background, set_app_id,
+    set_exe_icon, single_instance, style_window, system_accent, system_prefers_dark, tag_window, take_print_screen,
     top_level_windows, transparency_effects, user_locale, wait_for_composition, wait_process_exit, wallpaper,
     window_client_rect, window_document_rect, window_info, window_shown,
 };
