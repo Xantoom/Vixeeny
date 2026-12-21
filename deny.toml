@@ -5,7 +5,10 @@ targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+  # ttf-parser 0.25.1 (via fontdue 0.9.5) was marked unmaintained; no fontdue update is out yet.
+  { id = "RUSTSEC-2026-0192", reason = "transitive dependency of fontdue 0.9.5 with no upgrade available yet" },
+]
 
 [licenses]
 version = 2
