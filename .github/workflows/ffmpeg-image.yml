@@ -12,6 +12,7 @@ permissions:
 jobs:
   copy:
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     env:
       FROM: ghcr.io/btbn/ffmpeg-builds/win64-gpl-shared-9.0:latest
       TO: ghcr.io/xantoom/vixeeny-ffmpeg-build:9.0-2026-11-21

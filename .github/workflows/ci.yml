@@ -21,6 +21,7 @@ jobs:
   # encoders, their options or native libraries change. Unknown (a new branch) counts as all touched.
   changes:
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
       encoders: ${{ steps.diff.outputs.encoders }}
@@ -55,6 +56,7 @@ jobs:
     needs: [changes, ffmpeg]
     if: needs.changes.outputs.rust != 'false'
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       # No debug information or incremental cache: less to write, link and cache on one-shot CI builds.
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -62,6 +64,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           native: true
@@ -71,6 +75,7 @@ jobs:
     needs: [changes, ffmpeg]
     if: needs.changes.outputs.rust != 'false'
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       # No debug information or incremental cache: less to write and link (a failing test still names its line).
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -80,6 +85,8 @@ jobs:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           native: true
@@ -100,8 +107,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.installer != 'false'
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/inno-setup
       - name: Compile the installer script
         run: |
@@ -121,8 +131,11 @@ jobs:
   deny:
     # cargo-deny runs on Linux; it only reads the Windows dependency graph.
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-deny

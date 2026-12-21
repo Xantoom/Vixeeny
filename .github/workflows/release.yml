@@ -22,11 +22,14 @@ permissions:
 jobs:
   version:
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
     outputs:
       build: ${{ steps.check.outputs.build }}
       warm: ${{ steps.check.outputs.warm }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,12 +60,15 @@ jobs:
     needs: [version, ffmpeg]
     if: needs.version.outputs.build == 'true' || needs.version.outputs.warm == 'true'
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       # Faster linking for LTO release builds and smaller CI cache without incremental metadata.
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           native: true
@@ -87,6 +93,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.exe
+          retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.version.outputs.build == 'true'
         with:
@@ -105,6 +112,7 @@ jobs:
     needs: [version, windows]
     if: needs.version.outputs.build == 'true'
     runs-on: windows-latest
+    timeout-minutes: 10
     continue-on-error: true
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -125,6 +133,7 @@ jobs:
     needs: [version, windows]
     if: needs.version.outputs.build == 'true'
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     environment: release
     permissions:
       contents: write
@@ -141,6 +150,7 @@ jobs:
           sparse-checkout: changelog
           sparse-checkout-cone-mode: true
           path: source
+          persist-credentials: false
       # Built from crates.io (its pinned dependencies) by this job: a program restored from a cache
       # that other jobs can write would hold the signing key.
       - name: Install rsign2
