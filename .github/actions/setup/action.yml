@@ -59,7 +59,8 @@ runs:
         $tmp = "$PWD\native\build\work\ffmpeg-unpack"
         if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
         if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-        Expand-Archive -Path "$PWD\native\build\work\ffmpeg.zip" -DestinationPath $tmp -Force
+        7z x -y "-o$tmp" "$PWD\native\build\work\ffmpeg.zip" | Out-Null
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $inner = (Get-ChildItem -Directory $tmp)[0].FullName
         Move-Item $inner $dir
         Remove-Item $tmp -Recurse -Force
