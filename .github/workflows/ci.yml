@@ -16,14 +16,15 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  ffmpeg:
-    uses: ./.github/workflows/ffmpeg.yml
-  # Whether the push touches the encoders, their options or the native libraries: only then do the exhaustive encoder
-  # tests run (every encoder, container and option value, half a minute). Unknown (a new branch) counts as touched.
+  # Decide what actually needs to run: a deny.toml edit only runs deny; a Rust edit skips the installer.
+  # Exhaustive encoder tests (every encoder, container and option value, half a minute) only run when the
+  # encoders, their options or native libraries change. Unknown (a new branch) counts as all touched.
   changes:
     runs-on: ubuntu-26.04
     outputs:
+      rust: ${{ steps.diff.outputs.rust }}
       encoders: ${{ steps.diff.outputs.encoders }}
+      installer: ${{ steps.diff.outputs.installer }}
     steps:
       - id: diff
         env:
@@ -32,17 +33,27 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --paginate --jq '.files[].filename' 2>/dev/null) \
-            || { echo "encoders=true" >> "$GITHUB_OUTPUT"; exit 0; }
-          if grep -qE '^(crates/vixeeny-encode/|packaging/ffmpeg/|native/|Cargo\.lock$)' <<< "$files"; then
-            echo "encoders=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "encoders=false" >> "$GITHUB_OUTPUT"
-          fi
+            || { printf 'rust=true\nencoders=true\ninstaller=true\n' >> "$GITHUB_OUTPUT"; exit 0; }
+          check() {
+            if grep -qE "$2" <<< "$files"; then
+              echo "$1=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$1=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          check rust '^(crates/|xtask/|native/|packaging/ffmpeg/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|\.github/workflows/(ci|ffmpeg)\.yml$|\.github/actions/setup/)'
+          check encoders '^(crates/vixeeny-encode/|packaging/ffmpeg/|native/|Cargo\.lock$)'
+          check installer '^(packaging/windows/|\.github/workflows/ci\.yml$|\.github/actions/inno-setup/|LICENSE$)'
+  ffmpeg:
+    needs: changes
+    if: needs.changes.outputs.rust != 'false'
+    uses: ./.github/workflows/ffmpeg.yml
   # Lint and tests run side by side (the repository is public: the minutes cost nothing), both
   # with the image codecs built natively, as for a release. The idle measurement, which needs a
   # release build, runs with the releases.
   lint:
-    needs: ffmpeg
+    needs: [changes, ffmpeg]
+    if: needs.changes.outputs.rust != 'false'
     runs-on: windows-latest
     env:
       # No debug information or incremental cache: less to write, link and cache on one-shot CI builds.
@@ -57,7 +68,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --lib --bins --tests --examples --features vixeeny-app/native-codecs -- -D warnings
   test:
-    needs: [ffmpeg, changes]
+    needs: [changes, ffmpeg]
+    if: needs.changes.outputs.rust != 'false'
     runs-on: windows-latest
     env:
       # No debug information or incremental cache: less to write and link (a failing test still names its line).
@@ -79,12 +91,14 @@ jobs:
         run: cargo test --workspace --tests --features vixeeny-app/native-codecs -- --ignored
   caches:
     needs: [lint, test]
-    if: always() && github.ref == 'refs/heads/main'
+    if: always() && github.ref == 'refs/heads/main' && (needs.lint.result != 'skipped' || needs.test.result != 'skipped')
     permissions:
       actions: write
     uses: ./.github/workflows/caches.yml
   installer:
     # The installer script compiles; otherwise its code is only compiled by a release.
+    needs: changes
+    if: needs.changes.outputs.installer != 'false'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
