@@ -22,8 +22,12 @@ runs:
           native/build/work/tools
         key: native-prefix-windows-${{ hashFiles('native/versions.toml', 'xtask/src/native.rs') }}
         restore-keys: native-prefix-windows-
+    # The runner comes with an older stable, which rustup keeps unless told to update it.
     - shell: pwsh
-      run: rustup toolchain install --profile minimal
+      run: |
+        rustup update stable --no-self-update
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        rustup toolchain install --profile minimal
     # Every CARGO*, RUST*, CC*, CFLAGS*, CXX* and CMAKE* variable of the job is part of the key, which no input narrows:
     # one added, removed or changed (by the workflow or by an action) means a build from nothing. Saved from the main
     # branch only, whose caches its pull requests read: another branch's would only push them out of the 10 GB GitHub
