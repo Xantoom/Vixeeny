@@ -554,6 +554,9 @@ impl<W: std::io::Write> Actions<'_, W> {
         while let Some(action) = next {
             next = run_action(action, None, self.config, self.recording);
         }
+        if std::mem::take(&mut self.recording.missed) {
+            ipc::write_msg(self.send, &AppToDaemon::GameMissed)?;
+        }
         // The windows of the actions are gone: what their drawing kept goes too (the replay can keep this process for
         // hours).
         vixeeny_overlay::gfx::release_shared();
@@ -636,6 +639,9 @@ struct Recording {
     pages_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A game whose replay the user stopped by hand: it is not started again for it.
     declined: Option<u32>,
+    /// The last look at the games found none to start the replay for (the daemon tells of it again, see
+    /// [`AppToDaemon::GameMissed`]).
+    missed: bool,
     /// The games announced while they run, the replay on or off: each is told once per run of the game, and again only
     /// when the replay changed.
     announced: Vec<(u32, bool)>,
@@ -722,10 +728,11 @@ impl Recording {
     }
 
     /// Called when the daemon saw a game come to the foreground, when the replay settings changed, and when the
-    /// replay's game closed. With the replay on: starts it for the game in front, stops it when that game closes (or
-    /// the replay was turned off). Tells about each game in a notification, the replay on or off.
+    /// replay's game closed. With the replay on: starts it for the game open (the one in front first), stops it when
+    /// that game closes (or the replay was turned off). Tells about each game in a notification, the replay on or off.
     fn watch(&mut self, config: &Config) {
         self.expire_parked();
+        self.missed = false;
         // The capture ended by itself (it failed): the replay starts again with the game in front, unless it failed as
         // soon as it started (it would fail again, each time with a notification).
         if self.replay.as_ref().is_some_and(record::Handle::finished) {
@@ -740,6 +747,7 @@ impl Recording {
         }
         // A recording runs: the replay waits for its end (see `handle`).
         if self.handle.is_some() {
+            self.missed = self.replay.is_none() && self.declined.is_none();
             return;
         }
         if let Some((pid, exe, window)) = &self.replay_game {
@@ -809,7 +817,14 @@ impl Recording {
             self.parked = None;
             self.stop_replay();
         }
-        let Some(game) = self.games.game_in_front(game_lists(config)) else {
+        // The parked replay of a game that closed goes when another game starts, not for one that was open behind.
+        let game = if self.parked.is_some() {
+            self.games.game_in_front(game_lists(config))
+        } else {
+            self.games.open_game(game_lists(config))
+        };
+        let Some(game) = game else {
+            self.missed = true;
             return;
         };
         if !config.replay.enabled {
@@ -962,12 +977,12 @@ impl Recording {
                     {
                         announce(config, false, &window);
                     }
-                } else if let Some(game) = self.games.game_in_front(game_lists(config)) {
+                } else if let Some(game) = self.games.open_game(game_lists(config)) {
                     if self.start_replay(config, &game) && config.notifications.game_start(true) {
                         announce(config, true, &game);
                     }
                 } else {
-                    tracing::debug!("replay toggle ignored: no full-screen game");
+                    tracing::debug!("replay toggle ignored: no game");
                 }
                 return;
             }

@@ -69,7 +69,7 @@ impl Games for ForegroundGames {
         let lists = vixeeny_platform::games::Lists { always: &config.replay.always, never: &config.replay.never };
         match window {
             Some(w) => self.detector.game_at(vixeeny_platform::WindowId(w), lists),
-            None => self.detector.game_in_front(lists),
+            None => self.detector.open_game(lists),
         }
         .map(|w| w.pid)
     }

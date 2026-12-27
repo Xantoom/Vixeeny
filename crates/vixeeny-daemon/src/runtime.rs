@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use vixeeny_common::config::{Config, ImageKind};
 use vixeeny_common::hotkey::{self, Hotkey, ProblemKind};
 use vixeeny_common::i18n::{Key, Lang, tr};
-use vixeeny_common::ipc::{ActionId, DaemonToApp, Frozen, RecState};
+use vixeeny_common::ipc::{ActionId, AppToDaemon, DaemonToApp, Frozen, RecState};
 
 use crate::autostart;
 use crate::core::{Core, Effect, Event, SpawnId};
@@ -24,7 +24,7 @@ fn watches_games(config: &Config) -> bool {
 pub trait Games {
     /// Has Windows send [`Event::Foreground`] through `tx` at each change in the foreground; `false` when it refused.
     fn hook(&mut self, tx: EventTx) -> bool;
-    /// The process of the full-screen game in `window` (`None`: the foreground now), if it is one.
+    /// The process of the game in `window`, if it is one (`None`: of the game in front, else of one behind).
     fn game(&mut self, window: Option<u64>, config: &Config) -> Option<u32>;
     /// Whether process `pid` is part of the game running as process `game` (its in-game web pages, in a window of
     /// another process).
@@ -290,6 +290,10 @@ impl<T: Tray, S: Spawner> Runtime<T, S> {
         if let Event::Foreground(window) = event {
             self.look_for_game(Some(window));
             return Flow::Continue;
+        }
+        if matches!(event, Event::App(AppToDaemon::GameMissed)) {
+            self.last_game = None;
+            self.front = None;
         }
         let event = match event {
             Event::Action(action) if action.is_capture() => {
@@ -653,6 +657,25 @@ mod tests {
             let expected = if watched { vec![(1, ActionId::ReplayWatch)] } else { Vec::new() };
             assert_eq!(*spawned.lock().unwrap(), expected, "{enabled} {notify}");
         }
+    }
+
+    /// The game left the front before the app looked for it: it is told of again when it is back, not in a loop.
+    #[test]
+    fn a_game_the_app_missed_is_told_again_when_it_comes_back() {
+        let mut config = Config::default();
+        config.replay.enabled = true;
+        let (rt, events, _, spawned) = runtime(false, config);
+        let mut rt = rt.with_games(Box::new(FakeGames(Arc::new(Mutex::new(true)))));
+        rt.start_replay_if_configured();
+        events.send(Event::App(AppToDaemon::GameMissed));
+        events.send(Event::AppExited { id: 1, crashed: false });
+        rt.pump();
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        for _ in 0..2 {
+            events.send(Event::Foreground(1));
+            rt.pump();
+        }
+        assert_eq!(*spawned.lock().unwrap(), vec![(1, ActionId::ReplayWatch), (2, ActionId::ReplayWatch)]);
     }
 
     #[test]

@@ -215,6 +215,8 @@ impl Core {
                 self.exit_expected = true;
                 self.ready = false;
             }
+            // For the watch of the games (see `Runtime::dispatch`).
+            AppToDaemon::GameMissed => {}
         }
     }
 

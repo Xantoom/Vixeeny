@@ -44,6 +44,37 @@ const LAUNCHERS: &[&str] = &[
     "heroic.exe",
 ];
 
+/// Programs that fill the screen, or that a launcher installs or Windows takes for games, and are none: chats,
+/// browsers, players, recorders, tools shown over games. Games only when the user lists them.
+const OTHER_PROGRAMS: &[&str] = &[
+    "discord.exe",
+    "discordptb.exe",
+    "discordcanary.exe",
+    "discorddevelopment.exe",
+    "vesktop.exe",
+    "ts3client_win64.exe",
+    "teamspeak.exe",
+    "ms-teams.exe",
+    "slack.exe",
+    "zoom.exe",
+    "telegram.exe",
+    "whatsapp.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "spotify.exe",
+    "vlc.exe",
+    "mpv.exe",
+    "mpc-hc64.exe",
+    "obs64.exe",
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "losslessscaling.exe",
+];
+
 /// The signs are read again, when next needed, after this long (a game installed meanwhile).
 const READ_AGAIN: Duration = Duration::from_secs(5 * 60);
 
@@ -58,6 +89,14 @@ pub struct Facts {
     pub installed_game: bool,
     /// Windows will not say where its executable is: an anti-cheat protects it.
     pub protected: bool,
+}
+
+impl Facts {
+    /// What still tells a game when its window is not in front: where it is installed. Exclusive full screen is not its
+    /// own then, and other programs than games hide their path.
+    fn behind(self) -> Self {
+        Self { exclusive: false, protected: false, ..self }
+    }
 }
 
 /// The user's word: programs that are games even without a sign of it, and programs that never are (executable names,
@@ -79,7 +118,7 @@ pub fn is_game(exe: &str, facts: Facts, lists: Lists<'_>) -> bool {
     if listed(lists.always) {
         return true;
     }
-    if LAUNCHERS.contains(&exe) {
+    if LAUNCHERS.contains(&exe) || OTHER_PROGRAMS.contains(&exe) {
         return false;
     }
     if facts.full_screen { facts.exclusive || facts.installed_game || facts.protected } else { facts.installed_game }
@@ -164,7 +203,7 @@ pub fn is_full_screen(window: &WindowInfo, monitors: &[MonitorInfo]) -> bool {
     })
 }
 
-/// Finds the game in the foreground; keeps the signs between calls.
+/// Finds the games running; keeps the signs between calls.
 #[derive(Default)]
 pub struct Detector {
     signals: GameSignals,
@@ -214,18 +253,28 @@ impl Detector {
     /// The full-screen game in the foreground, if there is one.
     pub fn game_in_front(&mut self, lists: Lists<'_>) -> Option<WindowInfo> {
         let window = crate::foreground_window().ok()??;
-        self.game(window, lists)
+        self.game(window, true, lists)
+    }
+
+    /// The game in the foreground, else the first one, front to back, whose window shows behind the others or on
+    /// another screen. Not a minimized one: nothing of it can be filmed.
+    pub fn open_game(&mut self, lists: Lists<'_>) -> Option<WindowInfo> {
+        if let Some(game) = self.game_in_front(lists) {
+            return Some(game);
+        }
+        let windows = crate::top_level_windows().ok()?;
+        windows.into_iter().filter(|w| crate::window_shown(w.id)).find_map(|w| self.game(w, false, lists))
     }
 
     /// `window` if it is a full-screen game (the window Windows reported in the foreground).
     pub fn game_at(&mut self, window: WindowId, lists: Lists<'_>) -> Option<WindowInfo> {
         let window = crate::window_info(window).ok()??;
-        self.game(window, lists)
+        self.game(window, true, lists)
     }
 
-    /// A game protected by an anti-cheat hides its executable's path: it is then known by its file name alone (in
-    /// `exe_path` too).
-    fn game(&mut self, mut window: WindowInfo, lists: Lists<'_>) -> Option<WindowInfo> {
+    /// `window` if it is a game, `front` or behind other windows. A game protected by an anti-cheat hides its
+    /// executable's path: it is then known by its file name alone (in `exe_path` too).
+    fn game(&mut self, mut window: WindowInfo, front: bool, lists: Lists<'_>) -> Option<WindowInfo> {
         if is_ours(&window) {
             return None;
         }
@@ -237,7 +286,7 @@ impl Detector {
         }
         let protected = window.exe_path.is_none();
         if protected {
-            if !named_by_process(full_screen, lists) {
+            if !named_by_process(front && full_screen, lists) {
                 return None;
             }
             window.exe_path = Some(crate::process_name(window.pid)?);
@@ -265,6 +314,7 @@ impl Detector {
             installed_game: !protected && self.signals.installed_game(&path),
             protected,
         };
+        let facts = if front { facts } else { facts.behind() };
         is_game(&exe, facts, lists).then_some(window)
     }
 }
@@ -672,6 +722,29 @@ mod tests {
         assert!(maximized_below_others(true, 0));
         assert!(!maximized_below_others(true, topmost));
         assert!(!maximized_below_others(false, 0));
+    }
+
+    /// Discord got the replay in place of the game: neither full screen nor what Windows knows makes it a game.
+    #[test]
+    fn a_chat_is_never_a_game_unless_listed() {
+        let all = Facts { protected: true, ..facts(true, true, true) };
+        for exe in ["discord.exe", "discordptb.exe", "chrome.exe"] {
+            assert!(!is_game(exe, all, NONE), "{exe}");
+            assert!(!is_game(exe, facts(false, false, true), NONE), "{exe}");
+        }
+        let always = ["discord.exe".to_owned()];
+        assert!(is_game("discord.exe", all, Lists { always: &always, never: &[] }));
+    }
+
+    /// Behind other windows, a game is known by where it is installed or by the user's list.
+    #[test]
+    fn a_game_behind_other_windows_needs_a_sign_of_its_own() {
+        let protected = Facts { protected: true, ..facts(true, true, false) };
+        assert!(!is_game("tool.exe", protected.behind(), NONE));
+        assert!(is_game("hades.exe", facts(true, false, true).behind(), NONE));
+        assert!(is_game("hades.exe", facts(false, false, true).behind(), NONE));
+        let always = ["tool.exe".to_owned()];
+        assert!(is_game("tool.exe", protected.behind(), Lists { always: &always, never: &[] }));
     }
 
     #[test]

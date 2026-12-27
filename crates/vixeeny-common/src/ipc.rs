@@ -106,6 +106,9 @@ pub enum AppToDaemon {
     RecordingStateChanged(RecState),
     /// The app is about to exit.
     Idle,
+    /// The game the daemon told of has no replay: it could not be found any more (minimized since), or a recording
+    /// runs. To be told of again when it is back in front.
+    GameMissed,
 }
 
 /// One-shot requests from short-lived processes, e.g. a second launch of Vixeeny.
