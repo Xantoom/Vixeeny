@@ -6,14 +6,16 @@
 //! (its input closes), once its card is gone. A capture's thumbnail goes along, made from the picture in memory: the
 //! card process does not read the file again.
 //!
-//! A card over a game in exclusive full screen would send the game back to the desktop: none is shown until the game
-//! gives the screen back (see [`Timing`]).
+//! A card over a game in exclusive full screen sends the game back to the desktop (measured by the example
+//! `exclusive_screen` of `vixeeny-overlay`): it goes on another screen, or waits until the game gives the only one back
+//! (see [`Timing`]).
 
 use std::path::PathBuf;
 
 use vixeeny_common::config::Config;
 use vixeeny_common::i18n::Key;
 use vixeeny_overlay::toast::{ToastContent, ToastEvent, Toasts};
+use vixeeny_platform::{MonitorInfo, PhysicalRect};
 
 /// What the card announces.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -598,8 +600,8 @@ enum Timing {
     Never,
 }
 
-/// When to show `toast`, a program having the screen to itself (`exclusive`) or not: any window over such a program
-/// makes it lose the screen, and most games then go back to the desktop.
+/// When to show `toast`, a program having the only screen to itself (`exclusive`) or not: any window over such a
+/// program makes it lose the screen, and most games then go back to the desktop.
 fn timing(toast: &Toast, exclusive: bool) -> Timing {
     match toast {
         _ if !exclusive => Timing::Now,
@@ -661,9 +663,14 @@ impl Cards {
                 None => return,
             },
         };
-        match timing(&toast, vixeeny_platform::games::exclusive_full_screen()) {
+        let exclusive = vixeeny_platform::games::exclusive_full_screen();
+        let monitors = vixeeny_platform::monitor_layout().unwrap_or_default();
+        let game = if exclusive { vixeeny_platform::foreground_window().ok().flatten().map(|w| w.rect) } else { None };
+        // A card on another screen leaves the game alone.
+        let place = card_monitor(&monitors, exclusive, game);
+        match timing(&toast, exclusive && place.is_none()) {
             Timing::Now => {
-                if let Err(e) = show_prepared(&self.toasts, toast, &content) {
+                if let Err(e) = show_prepared(&self.toasts, toast, &content, place) {
                     tracing::error!("notification: {e:#}");
                 }
             }
@@ -725,15 +732,26 @@ fn run_cards(feed: impl FnOnce(&vixeeny_overlay::popup::Sender<Mail>) + Send + '
     Ok(())
 }
 
-/// Shows the card for `toast` at its place on the main monitor (see [`ToastContent::place`]); `act` runs once it is
-/// gone. Only window/device work runs on the UI thread; file decoding and shell icons are prepared by the reader.
-fn show_prepared(toasts: &Toasts, toast: Toast, content: &ToastContent) -> anyhow::Result<()> {
-    let monitors = vixeeny_platform::monitor_layout()?;
-    let monitor = monitors
-        .iter()
-        .find(|m| m.primary)
-        .or_else(|| monitors.first())
-        .ok_or_else(|| anyhow::anyhow!("no monitor"))?;
+/// The monitor for the cards: the main one, or while a program has a screen to itself (`exclusive`), another than that
+/// of its window `game`. `None` when no screen is free.
+fn card_monitor(monitors: &[MonitorInfo], exclusive: bool, game: Option<PhysicalRect>) -> Option<&MonitorInfo> {
+    let mut main_first = monitors.iter().filter(|m| m.primary).chain(monitors.iter().filter(|m| !m.primary));
+    if !exclusive {
+        return main_first.next();
+    }
+    let taken = vixeeny_platform::monitor_for_rect(monitors, &game?)?;
+    main_first.find(|m| m.rect != taken.rect)
+}
+
+/// Shows the card for `toast` at its place on `monitor` (see [`ToastContent::place`]); `act` runs once it is gone. Only
+/// window/device work runs on the UI thread; file decoding and shell icons are prepared by the reader.
+fn show_prepared(
+    toasts: &Toasts,
+    toast: Toast,
+    content: &ToastContent,
+    monitor: Option<&MonitorInfo>,
+) -> anyhow::Result<()> {
+    let monitor = monitor.ok_or_else(|| anyhow::anyhow!("no monitor"))?;
     toasts.show(content, monitor.work, monitor.dpi, vixeeny_platform::animations_enabled(), move |event| {
         act(event, &toast)
     })?;
@@ -877,6 +895,27 @@ mod tests {
             let got = thumbnail_for(&toast, Some(thumb), |_, _| panic!("must not read the file"));
             assert_eq!(got, Some(expected));
         }
+    }
+
+    /// Nothing over the game; a card on another screen leaves it alone.
+    #[test]
+    fn a_card_goes_on_a_screen_without_the_game() {
+        let screen = |x, primary| MonitorInfo {
+            id: vixeeny_platform::MonitorId(x as _),
+            name: String::new(),
+            rect: PhysicalRect::new(x, 0, 1920, 1080),
+            work: PhysicalRect::new(x, 0, 1920, 1032),
+            primary,
+            dpi: 96,
+            hdr: None,
+        };
+        let two = [screen(0, false), screen(1920, true)];
+        let on = |monitors: &[MonitorInfo], exclusive, game| card_monitor(monitors, exclusive, game).map(|m| m.rect.x);
+        assert_eq!(on(&two, false, None), Some(1920), "the main one");
+        assert_eq!(on(&two, true, Some(two[1].rect)), Some(0));
+        assert_eq!(on(&two, true, Some(two[0].rect)), Some(1920));
+        assert_eq!(on(&two, true, None), None, "the game's screen is unknown");
+        assert_eq!(on(&two[1..], true, Some(two[1].rect)), None);
     }
 
     #[test]
