@@ -5,6 +5,9 @@
 //! process, and only a host far behind can make the sender wait on the pipe. It ends with the process that started it
 //! (its input closes), once its card is gone. A capture's thumbnail goes along, made from the picture in memory: the
 //! card process does not read the file again.
+//!
+//! A card over a game in exclusive full screen would send the game back to the desktop: none is shown until the game
+//! gives the screen back (see [`Timing`]).
 
 use std::path::PathBuf;
 
@@ -585,22 +588,130 @@ fn clickable(toast: &Toast) -> bool {
     }
 }
 
-/// Shows the card for `toast` at its place on the main monitor (see [`ToastContent::place`]); `act` runs once it is
-/// gone.
-fn show(toasts: &Toasts, toast: Toast, thumb: Option<Thumb>) -> anyhow::Result<()> {
-    let content = content_of(&toast, thumb);
-    show_prepared(toasts, toast, content)
+/// What becomes of a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timing {
+    Now,
+    /// Once the game gives the screen back.
+    Later,
+    /// It tells of the moment only.
+    Never,
 }
 
-/// Only window/device work runs on the UI thread; file decoding and shell icons are prepared by the reader.
-fn show_prepared(toasts: &Toasts, toast: Toast, content: ToastContent) -> anyhow::Result<()> {
+/// When to show `toast`, a program having the screen to itself (`exclusive`) or not: any window over such a program
+/// makes it lose the screen, and most games then go back to the desktop.
+fn timing(toast: &Toast, exclusive: bool) -> Timing {
+    match toast {
+        _ if !exclusive => Timing::Now,
+        // Asked for in the settings.
+        Toast::Sample(_) => Timing::Now,
+        // Of no use once the zone read is forgotten.
+        Toast::Failed(Failed::NoText, _) => Timing::Never,
+        Toast::Failed(..) | Toast::Update(_) => Timing::Later,
+        Toast::Saved(..) | Toast::Lossy(..) | Toast::TextCopied(_) | Toast::Replay(..) => Timing::Never,
+    }
+}
+
+/// What the thread that shows the cards is told.
+enum Mail {
+    Card(Toast, Box<ToastContent>),
+    /// Another window is in front, or went full screen: a game may have given the screen back.
+    Front,
+    /// No card comes any more.
+    Closed,
+}
+
+/// The cards of this process: the one on screen, and the one that waits for a game to give the screen back.
+struct Cards {
+    toasts: Toasts,
+    /// The latest card to show later.
+    held: std::cell::RefCell<Option<(Toast, Box<ToastContent>)>>,
+    /// Windows tells when the window in front changes (asked at the first card held).
+    watching: std::cell::Cell<bool>,
+    closed: std::cell::Cell<bool>,
+}
+
+impl Cards {
+    fn take(&self, mail: Mail, sender: &vixeeny_overlay::popup::Sender<Mail>) {
+        let (toast, content) = match mail {
+            Mail::Closed => return self.closed.set(true),
+            Mail::Card(toast, content) => (toast, content),
+            Mail::Front => match self.held.take() {
+                Some(card) => card,
+                None => return,
+            },
+        };
+        match timing(&toast, vixeeny_platform::games::exclusive_full_screen()) {
+            Timing::Now => {
+                if let Err(e) = show_prepared(&self.toasts, toast, &content) {
+                    tracing::error!("notification: {e:#}");
+                }
+            }
+            Timing::Later => {
+                if !self.watching.get() {
+                    let front = sender.clone();
+                    self.watching.set(vixeeny_platform::on_foreground_change(move |_| {
+                        front.send(Mail::Front);
+                    }));
+                    // The game may have left before the watch began.
+                    sender.send(Mail::Front);
+                }
+                if self.watching.get() {
+                    self.held.replace(Some((toast, content)));
+                } else {
+                    tracing::warn!("a notification is left out: a game has the screen");
+                }
+            }
+            Timing::Never => tracing::debug!("a notification is left out: a game has the screen"),
+        }
+    }
+
+    /// No card comes, shows or waits.
+    fn done(&self) -> bool {
+        self.closed.get() && self.toasts.is_empty() && self.held.borrow().is_none()
+    }
+}
+
+/// Shows the cards `feed` sends from a thread of its own, until it ends and no card is left.
+fn run_cards(feed: impl FnOnce(&vixeeny_overlay::popup::Sender<Mail>) + Send + 'static) -> anyhow::Result<()> {
+    use std::rc::Rc;
+
+    vixeeny_platform::ensure_dpi_aware();
+    let cards = Rc::new(Cards {
+        toasts: Toasts::new()?,
+        held: std::cell::RefCell::default(),
+        watching: std::cell::Cell::new(false),
+        closed: std::cell::Cell::new(false),
+    });
+    let own_sender = Rc::new(std::cell::OnceCell::new());
+    let (_mailbox, sender) = vixeeny_overlay::popup::mailbox({
+        let (cards, own_sender) = (Rc::clone(&cards), Rc::clone(&own_sender));
+        move |mail| {
+            if let Some(sender) = own_sender.get() {
+                cards.take(mail, sender);
+            }
+        }
+    })?;
+    // Mail is handled on this thread's message loop only, which starts below.
+    let _ = own_sender.set(sender.clone());
+    std::thread::Builder::new().name("toast-input".into()).spawn(move || {
+        feed(&sender);
+        sender.send(Mail::Closed);
+    })?;
+    vixeeny_overlay::popup::pump_while(|| !cards.done());
+    Ok(())
+}
+
+/// Shows the card for `toast` at its place on the main monitor (see [`ToastContent::place`]); `act` runs once it is
+/// gone. Only window/device work runs on the UI thread; file decoding and shell icons are prepared by the reader.
+fn show_prepared(toasts: &Toasts, toast: Toast, content: &ToastContent) -> anyhow::Result<()> {
     let monitors = vixeeny_platform::monitor_layout()?;
     let monitor = monitors
         .iter()
         .find(|m| m.primary)
         .or_else(|| monitors.first())
         .ok_or_else(|| anyhow::anyhow!("no monitor"))?;
-    toasts.show(&content, monitor.work, monitor.dpi, vixeeny_platform::animations_enabled(), move |event| {
+    toasts.show(content, monitor.work, monitor.dpi, vixeeny_platform::animations_enabled(), move |event| {
         act(event, &toast)
     })?;
     Ok(())
@@ -650,36 +761,18 @@ pub fn run_child(args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!("usage: --toast <kind> <text>");
     };
     let toast = Toast::from_args(kind, text).ok_or_else(|| anyhow::anyhow!("unknown toast `{kind}`"))?;
-    vixeeny_platform::ensure_dpi_aware();
-    let toasts = Toasts::new()?;
-    show(&toasts, toast, None)?;
-    vixeeny_overlay::popup::pump_while(|| !toasts.is_empty());
-    Ok(())
+    run_cards(move |sender| {
+        let content = content_of(&toast, None);
+        sender.send(Mail::Card(toast, Box::new(content)));
+    })
 }
 
 /// `--toast-host`: shows the cards read on standard input, a new one replacing the one on screen. Ends once the input
 /// is closed and no card is left.
 pub fn run_host() -> anyhow::Result<()> {
-    use std::cell::Cell;
     use std::io::{BufRead, Read};
-    use std::rc::Rc;
 
-    vixeeny_platform::ensure_dpi_aware();
-    let toasts = Rc::new(Toasts::new()?);
-    let closed = Rc::new(Cell::new(false));
-    // `None`: the input is closed.
-    let (_mailbox, sender) = vixeeny_overlay::popup::mailbox({
-        let (toasts, closed) = (toasts.clone(), closed.clone());
-        move |mail: Option<(Toast, ToastContent)>| match mail {
-            Some((toast, content)) => {
-                if let Err(e) = show_prepared(&toasts, toast, content) {
-                    tracing::error!("notification: {e:#}");
-                }
-            }
-            None => closed.set(true),
-        }
-    })?;
-    std::thread::Builder::new().name("toast-input".into()).spawn(move || {
+    run_cards(|sender| {
         let mut input = std::io::stdin().lock();
         let mut line = Vec::new();
         loop {
@@ -703,17 +796,31 @@ pub fn run_host() -> anyhow::Result<()> {
                 None => None,
             };
             let content = content_of(&toast, thumb);
-            sender.send(Some((toast, content)));
+            sender.send(Mail::Card(toast, Box::new(content)));
         }
-        sender.send(None);
-    })?;
-    vixeeny_overlay::popup::pump_while(|| !(closed.get() && toasts.is_empty()));
-    Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A card over a game in exclusive full screen sends the game back to the desktop.
+    #[test]
+    fn no_card_shows_over_a_game_that_has_the_screen() {
+        let game = Toast::Replay(true, PathBuf::from("game.exe"), "Game".into());
+        let saved = Toast::Saved(Saved::Replay, PathBuf::from("r.mp4"));
+        let failed = Toast::Failed(Failed::Recording, "disk full".into());
+        let update = Toast::Update("1.2".into());
+        for toast in [&game, &saved, &failed, &update] {
+            assert_eq!(timing(toast, false), Timing::Now);
+        }
+        assert_eq!(timing(&game, true), Timing::Never);
+        assert_eq!(timing(&saved, true), Timing::Never);
+        // What the user must know waits for the end of the game.
+        assert_eq!(timing(&failed, true), Timing::Later);
+        assert_eq!(timing(&update, true), Timing::Later);
+    }
 
     /// A process that ends right after a card waits until the card process has it.
     #[test]
