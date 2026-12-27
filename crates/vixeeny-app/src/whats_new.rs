@@ -116,8 +116,13 @@ pub fn overlay_notes(notes: &str) -> Vec<UiNoteLine> {
         .collect()
 }
 
+/// `--whats-new`: the window comes by itself and takes the keyboard, so never over a game.
 pub fn run_child(config: &Config) -> anyhow::Result<()> {
     vixeeny_platform::ensure_dpi_aware();
+    if !crate::screen::wait_while(crate::screen::is_taken) {
+        tracing::warn!("what's new is left out: a program has the screen");
+        return Ok(());
+    }
     let lang = crate::lang(&config.general.language);
     let look = crate::settings::look_of(config);
     let (place, scale) = crate::centered((560.0, 520.0));

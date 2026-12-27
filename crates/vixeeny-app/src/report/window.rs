@@ -41,22 +41,6 @@ pub fn offer_after_crash(lang: Lang) {
     }
 }
 
-/// The program in front has the whole screen: a window would come over a game or a film.
-fn screen_is_taken() -> bool {
-    use vixeeny_platform::games::{exclusive_full_screen, is_full_screen};
-    exclusive_full_screen()
-        || match (vixeeny_platform::foreground_window(), vixeeny_platform::monitors()) {
-            (Ok(Some(front)), Ok(monitors)) => !is_desktop(&front) && is_full_screen(&front, &monitors),
-            _ => false,
-        }
-}
-
-/// The desktop covers the screen too.
-fn is_desktop(window: &vixeeny_platform::WindowInfo) -> bool {
-    let exe = window.exe_path.as_deref().and_then(|exe| exe.rsplit('\\').next());
-    exe.is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
-}
-
 /// The report, gathered once in the background; whoever needs it first waits for it.
 #[derive(Clone)]
 struct Pending {
@@ -102,7 +86,7 @@ pub fn run_child(config: Config, args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     };
     let asked = about == About::Problem || args.get(1).is_some_and(|a| a == ASKED);
-    if !asked && screen_is_taken() {
+    if !asked && crate::screen::is_taken() {
         let text = tr(Key::ReportLater, lang).to_owned();
         toast::notify(&config, &Toast::Failed(Failed::Crash, text));
         return Ok(());

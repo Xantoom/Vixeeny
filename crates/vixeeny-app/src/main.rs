@@ -16,6 +16,7 @@ mod probe;
 mod record;
 mod region;
 mod report;
+mod screen;
 mod scroll;
 mod settings;
 mod side;

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The recording widget as a process of its own: `vixeeny-app --widget …`. The recorder starts it and talks to it over
 //! its standard input and output (see `widget_math`), so the app's action loop stays free while the pill is on screen.
-//! The widget window is excluded from every screen capture and never takes the focus.
+//! The widget window is excluded from every screen capture and never takes the focus. Over a game in exclusive full
+//! screen, which it would send back to the desktop, it waits until the game gives the screen back.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use vixeeny_common::config::RecordingWidget;
@@ -86,6 +88,46 @@ impl Drop for Widget {
     }
 }
 
+/// What the widget process is told.
+enum Told {
+    /// By the recorder ([`ToWidget::Quit`] when it is gone too).
+    Recorder(ToWidget),
+    /// Another window is in front: a game may have given the screen back.
+    Front,
+}
+
+/// What the recorder said last while the widget waited.
+#[derive(Default)]
+struct Before {
+    state: Option<(bool, Duration, Instant)>,
+    alert: Option<(Alert, String)>,
+}
+
+impl Before {
+    /// The state as of `now`: the recorded time went on while the widget waited.
+    fn state_at(&self, now: Instant) -> Option<(bool, Duration)> {
+        self.state.map(|(paused, elapsed, told)| {
+            (paused, if paused { elapsed } else { elapsed + now.saturating_duration_since(told) })
+        })
+    }
+}
+
+/// Waits while a game has the screen (`taken`); `None` when the recording ends first.
+fn wait_for_the_screen(taken: impl Fn() -> bool, rx: &Receiver<Told>) -> Option<Before> {
+    let mut before = Before::default();
+    while taken() {
+        match rx.recv() {
+            Ok(Told::Front) => {}
+            Ok(Told::Recorder(ToWidget::State { paused, elapsed_ms })) => {
+                before.state = Some((paused, Duration::from_millis(elapsed_ms), Instant::now()));
+            }
+            Ok(Told::Recorder(ToWidget::Alert(level, text))) => before.alert = Some((level, text)),
+            Ok(Told::Recorder(ToWidget::Quit)) | Err(_) => return None,
+        }
+    }
+    Some(before)
+}
+
 /// `--widget <x> <y> <width> <height> <always|fade|alerts> <dpi> <across> <down>`: the widget process (`across`,
 /// `down`: where it is on the screen, 0 left or top to 1 right or bottom).
 pub fn run_child(config: &vixeeny_common::config::Config, args: &[String]) -> anyhow::Result<()> {
@@ -102,6 +144,35 @@ pub fn run_child(config: &vixeeny_common::config::Config, args: &[String]) -> an
     let anchor = (fraction(6), fraction(7));
 
     vixeeny_platform::ensure_dpi_aware();
+    let (tx, rx) = channel();
+    let front = tx.clone();
+    std::thread::Builder::new().name("widget-stdin".into()).spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            match ToWidget::parse(&line) {
+                Some(ToWidget::Quit) => break,
+                Some(msg) => {
+                    let _ = tx.send(Told::Recorder(msg));
+                }
+                None => {}
+            }
+        }
+        let _ = tx.send(Told::Recorder(ToWidget::Quit));
+    })?;
+    let taken = vixeeny_platform::games::exclusive_full_screen;
+    // Asked once: a wait begins only with the watch that ends it.
+    let before = if taken() {
+        if !vixeeny_platform::on_foreground_change(move |_| {
+            let _ = front.send(Told::Front);
+        }) {
+            anyhow::bail!("a game has the screen, and Windows does not tell when it gives it back");
+        }
+        match wait_for_the_screen(taken, &rx) {
+            Some(before) => before,
+            None => return Ok(()),
+        }
+    } else {
+        Before::default()
+    };
     let look = vixeeny_overlay::Look::new(
         crate::dark(config),
         vixeeny_platform::system_accent(),
@@ -119,6 +190,13 @@ pub fn run_child(config: &vixeeny_common::config::Config, args: &[String]) -> an
         let _ = out.flush();
     });
 
+    if let Some((paused, elapsed)) = before.state_at(Instant::now()) {
+        bar.set_state(paused, elapsed);
+    }
+    if let Some((level, text)) = &before.alert {
+        bar.set_alert(*level, text);
+    }
+
     // Messages from the recorder arrive on a thread and are applied on the widget's; when the recorder is gone (or says
     // quit) the widget closes.
     let (_mailbox, sender) = vixeeny_overlay::popup::mailbox({
@@ -131,18 +209,45 @@ pub fn run_child(config: &vixeeny_common::config::Config, args: &[String]) -> an
             ToWidget::Quit => bar.close(),
         }
     })?;
-    std::thread::Builder::new().name("widget-stdin".into()).spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            match ToWidget::parse(&line) {
-                Some(ToWidget::Quit) => break,
-                Some(msg) => {
-                    sender.send(msg);
-                }
-                None => {}
+    std::thread::Builder::new().name("widget-messages".into()).spawn(move || {
+        for told in rx {
+            if let Told::Recorder(msg) = told {
+                sender.send(msg);
             }
         }
-        sender.send(ToWidget::Quit);
     })?;
     bar.run()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bar over a game in exclusive full screen sends the game back to the desktop: it comes after, up to date.
+    #[test]
+    fn the_bar_waits_for_the_game_and_keeps_the_time() {
+        let (tx, rx) = channel();
+        for paused in [true, false] {
+            tx.send(Told::Recorder(ToWidget::State { paused, elapsed_ms: 5000 })).unwrap();
+        }
+        tx.send(Told::Recorder(ToWidget::Alert(Alert::Warning, "disk".into()))).unwrap();
+        tx.send(Told::Front).unwrap();
+        let left = std::cell::Cell::new(5);
+        let taken = || {
+            left.set(left.get() - 1);
+            left.get() > 0
+        };
+        let before = wait_for_the_screen(taken, &rx).expect("the recording goes on");
+        assert_eq!(before.alert, Some((Alert::Warning, "disk".into())));
+        let (paused, elapsed) = before.state_at(Instant::now() + Duration::from_secs(60)).expect("a state");
+        assert!(!paused && elapsed >= Duration::from_secs(65));
+    }
+
+    #[test]
+    fn the_bar_never_comes_when_the_recording_ends_during_the_game() {
+        let (tx, rx) = channel();
+        tx.send(Told::Recorder(ToWidget::Quit)).unwrap();
+        assert!(wait_for_the_screen(|| true, &rx).is_none());
+    }
 }

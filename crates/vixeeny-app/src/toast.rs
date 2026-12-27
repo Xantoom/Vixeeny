@@ -607,9 +607,25 @@ fn timing(toast: &Toast, exclusive: bool) -> Timing {
         Toast::Sample(_) => Timing::Now,
         // Of no use once the zone read is forgotten.
         Toast::Failed(Failed::NoText, _) => Timing::Never,
-        Toast::Failed(..) | Toast::Update(_) => Timing::Later,
-        Toast::Saved(..) | Toast::Lossy(..) | Toast::TextCopied(_) | Toast::Replay(..) => Timing::Never,
+        Toast::Failed(..) | Toast::Update(_) | Toast::Saved(..) | Toast::Lossy(..) => Timing::Later,
+        Toast::TextCopied(_) | Toast::Replay(..) => Timing::Never,
     }
+}
+
+/// Which of the cards that wait is kept, the only one shown after the game: a failure before an update, an update
+/// before a file saved; of two alike, the latest.
+fn weight(toast: &Toast) -> u8 {
+    match toast {
+        Toast::Failed(..) => 2,
+        Toast::Update(_) => 1,
+        _ => 0,
+    }
+}
+
+/// Whether the card that waits is worth a process of its own once the one that sent it is gone: a file saved is not, or
+/// each capture of a long game could leave one behind.
+fn outlives_its_sender(toast: &Toast) -> bool {
+    weight(toast) > 0
 }
 
 /// What the thread that shows the cards is told.
@@ -624,7 +640,7 @@ enum Mail {
 /// The cards of this process: the one on screen, and the one that waits for a game to give the screen back.
 struct Cards {
     toasts: Toasts,
-    /// The latest card to show later.
+    /// The card to show later (see [`weight`]).
     held: std::cell::RefCell<Option<(Toast, Box<ToastContent>)>>,
     /// Windows tells when the window in front changes (asked at the first card held).
     watching: std::cell::Cell<bool>,
@@ -634,7 +650,11 @@ struct Cards {
 impl Cards {
     fn take(&self, mail: Mail, sender: &vixeeny_overlay::popup::Sender<Mail>) {
         let (toast, content) = match mail {
-            Mail::Closed => return self.closed.set(true),
+            Mail::Closed => {
+                self.closed.set(true);
+                self.held.borrow_mut().take_if(|(toast, _)| !outlives_its_sender(toast));
+                return;
+            }
             Mail::Card(toast, content) => (toast, content),
             Mail::Front => match self.held.take() {
                 Some(card) => card,
@@ -657,7 +677,10 @@ impl Cards {
                     sender.send(Mail::Front);
                 }
                 if self.watching.get() {
-                    self.held.replace(Some((toast, content)));
+                    let mut held = self.held.borrow_mut();
+                    if held.as_ref().is_none_or(|(waiting, _)| weight(&toast) >= weight(waiting)) {
+                        *held = Some((toast, content));
+                    }
                 } else {
                     tracing::warn!("a notification is left out: a game has the screen");
                 }
@@ -816,10 +839,13 @@ mod tests {
             assert_eq!(timing(toast, false), Timing::Now);
         }
         assert_eq!(timing(&game, true), Timing::Never);
-        assert_eq!(timing(&saved, true), Timing::Never);
         // What the user must know waits for the end of the game.
+        assert_eq!(timing(&saved, true), Timing::Later);
         assert_eq!(timing(&failed, true), Timing::Later);
         assert_eq!(timing(&update, true), Timing::Later);
+        // One card is kept: a file saved does not hide a failure.
+        assert!(weight(&failed) > weight(&update) && weight(&update) > weight(&saved));
+        assert!(outlives_its_sender(&failed) && !outlives_its_sender(&saved));
     }
 
     /// A process that ends right after a card waits until the card process has it.
