@@ -180,6 +180,18 @@ impl Popup {
         Ok(())
     }
 
+    /// The clicks go to what is under the window, from before it is first shown.
+    pub fn let_clicks_through(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+        // SAFETY: plain calls on a window of this thread.
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex | (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as i32);
+        }
+    }
+
     /// Hides the window at once (it stays until dropped).
     pub fn hide(&self) {
         window::set_cloak(self.hwnd, true);

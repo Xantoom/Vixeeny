@@ -51,6 +51,9 @@ pub struct ToastContent {
     pub app_icon: Option<RgbaImage>,
     /// A click on the card does something (opens the file, the settings): it lights under the pointer.
     pub clickable: bool,
+    /// A game has the screen to itself: the card lets the clicks through. Windows ends the exclusive full screen of a
+    /// game under a window that takes them (measured by the example `exclusive_screen`), never under one that does not.
+    pub over_game: bool,
     /// How long the card stays visible in milliseconds (`0` uses [`LIFETIME_MS`]).
     pub lifetime_ms: u32,
 }
@@ -833,6 +836,9 @@ impl Toasts {
         let (x, y) = corner(work, layout.size, (12.0 * u) as u32, content.place);
         // Out of captures and recordings unless the settings want Vixeeny's windows in them.
         let popup = Popup::new(gfx, PhysicalRect::new(x, y, layout.size.0, layout.size.1), Focus::Never, Capture::Own)?;
+        if content.over_game {
+            popup.let_clicks_through();
+        }
         let piece = Piece::new(gfx, true)?;
         scene::add(&popup.root, &piece.visual)?;
         let bitmap = |picture: &Option<RgbaImage>| match picture {
@@ -986,6 +992,21 @@ mod tests {
         assert!(!toasts.is_empty());
         toasts.shared.message(id, hold, WPARAM(0), LPARAM(0));
         assert!(toasts.is_empty());
+    }
+
+    /// Over a game in exclusive full screen, a card that takes the clicks sends the game back to the desktop.
+    #[test]
+    fn a_card_over_a_game_lets_the_clicks_through() {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TRANSPARENT};
+        let toasts = Toasts::new().expect("devices");
+        for over_game in [true, false] {
+            let content = ToastContent { heading: "Test".into(), over_game, ..Default::default() };
+            toasts.show(&content, PhysicalRect::new(0, 0, 800, 600), 96, false, |_| {}).expect("card");
+            let (_, card) = toasts.shared.current.borrow().as_ref().expect("current").clone();
+            // SAFETY: a plain query on a window of this thread.
+            let ex = unsafe { GetWindowLongW(card.popup.hwnd, GWL_EXSTYLE) } as u32;
+            assert_eq!(ex & WS_EX_TRANSPARENT.0 != 0, over_game);
+        }
     }
 
     #[test]
