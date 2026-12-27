@@ -261,7 +261,7 @@ impl Detector {
         }
         let facts = Facts {
             full_screen,
-            exclusive: exclusive_full_screen(),
+            exclusive: exclusive_full_screen() && !only_maximized(window.id),
             installed_game: !protected && self.signals.installed_game(&path),
             protected,
         };
@@ -347,6 +347,23 @@ pub fn exclusive_full_screen() -> bool {
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     // SAFETY: no arguments.
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Whether `window` is an ordinary maximized window. [`exclusive_full_screen`] tells of the whole session, not of a
+/// window: with a game on one monitor, a chat maximized on another one without a taskbar covers it all, and must not
+/// pass for the game.
+fn only_maximized(window: WindowId) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, IsZoomed};
+    let hwnd = HWND(window.0 as usize as *mut _);
+    // SAFETY: plain queries; a stale handle answers 0.
+    let (zoomed, ex) = unsafe { (IsZoomed(hwnd).as_bool(), GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) };
+    maximized_below_others(zoomed, ex)
+}
+
+/// Direct3D puts a window that takes the screen above all others: one that is maximized and not topmost did not.
+fn maximized_below_others(zoomed: bool, ex_style: u32) -> bool {
+    zoomed && ex_style & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0 == 0
 }
 
 /// A folder as compared: lower case, backslashes, one trailing backslash.
@@ -646,6 +663,15 @@ mod tests {
         assert!(is_game("client-win64-shipping.exe", protected, NONE));
         let protected_windowed = Facts { protected: true, ..facts(false, false, false) };
         assert!(!is_game("taskmgr.exe", protected_windowed, NONE));
+    }
+
+    /// A chat maximized on the second monitor while a game has the first one to itself.
+    #[test]
+    fn a_maximized_window_does_not_have_the_screen_to_itself() {
+        let topmost = windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0;
+        assert!(maximized_below_others(true, 0));
+        assert!(!maximized_below_others(true, topmost));
+        assert!(!maximized_below_others(false, 0));
     }
 
     #[test]
